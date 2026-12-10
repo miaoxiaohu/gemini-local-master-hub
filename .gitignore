@@ -12,6 +12,8 @@ hub/start-hub-daemon.cmd
 hub/start-hub-daemon.vbs
 hub/start-hub-tray.vbs
 hub/hub-daemon.lock
+hub/checkpoints/
+hub/client-sync-state.json
 *.secret
 *.env
 .env*

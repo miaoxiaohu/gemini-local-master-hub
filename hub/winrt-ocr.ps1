@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)][string]$ImagePath,
-  [string]$Query = ""
+  [AllowEmptyString()][string]$Query = ""
 )
 
 $ErrorActionPreference = "Stop"

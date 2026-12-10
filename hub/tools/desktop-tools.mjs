@@ -13,6 +13,9 @@ export function registerDesktopTools(server, ctx) {
     execFileAsync,
     execPowershellAsync,
     callCuaTool,
+    getCuaStatus,
+    canUseWin32DesktopFallback,
+    runWin32DesktopFallback,
     captureToTempPng,
     clickWithFallback,
     visionInspectGemini
@@ -30,6 +33,18 @@ export function registerDesktopTools(server, ctx) {
     },
     async ({ app, pid, on_screen_only }) => {
       audit("desktop_list_windows", { app, pid, on_screen_only });
+      if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
+        try {
+          const psArgs = ["-Action", "list_windows"];
+          if (app) psArgs.push("-AppFilter", app);
+          if (pid) psArgs.push("-Pid", String(pid));
+          if (on_screen_only === false) psArgs.push("-IncludeOffscreen");
+          const parsed = await runWin32DesktopFallback(psArgs, 15000);
+          return { content: [{ type: "text", text: JSON.stringify(parsed, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_list_windows win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("list_windows", { app, pid, on_screen_only });
     }
   );
@@ -63,6 +78,15 @@ export function registerDesktopTools(server, ctx) {
     },
     async ({ max_image_dimension }) => {
       audit("desktop_get_desktop_state", { max_image_dimension });
+      if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
+        try {
+          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${Date.now()}.png`);
+          const info = await runWin32DesktopFallback(["-Action", "capture", "-OutFile", outFile], 20000);
+          return { content: [{ type: "text", text: JSON.stringify({ ...info, imagePath: outFile, backend: "win32-fallback" }, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_get_desktop_state win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("get_desktop_state", { max_image_dimension });
     }
   );
@@ -77,6 +101,16 @@ export function registerDesktopTools(server, ctx) {
     },
     async ({ pid, window_id }) => {
       audit("desktop_bring_to_front", { pid, window_id });
+      if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
+        try {
+          const psArgs = ["-Action", "bring_to_front", "-Pid", String(pid)];
+          if (window_id) psArgs.push("-WindowId", String(window_id));
+          const res = await runWin32DesktopFallback(psArgs, 10000);
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_bring_to_front win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("bring_to_front", { pid, window_id });
     }
   );
@@ -98,6 +132,19 @@ export function registerDesktopTools(server, ctx) {
     },
     async (args) => {
       audit("desktop_click", args);
+      if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback() && !args.element_token && args.x !== undefined && args.y !== undefined) {
+        try {
+          const psArgs = ["-Action", "click", "-X", String(Math.round(args.x)), "-Y", String(Math.round(args.y))];
+          if (args.pid) psArgs.push("-Pid", String(args.pid));
+          if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
+          if (args.button) psArgs.push("-Button", args.button);
+          if (args.count) psArgs.push("-Count", String(args.count));
+          const res = await runWin32DesktopFallback(psArgs, 15000);
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_click win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("click", args);
     }
   );

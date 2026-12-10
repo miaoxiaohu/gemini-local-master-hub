@@ -131,8 +131,64 @@ function execFileAsync(exe, args, opts = {}) {
   });
 }
 
+const WIN32_DESKTOP_SCRIPT = path.join(ROOT_DIR, "win32-desktop.ps1");
+const EADDRINUSE_EXIT_CODE = 42;
+
+function getIconBuffer(kind) {
+  const filename = kind === "ico" ? "favicon.ico" : "app-icon.png";
+  const p = path.resolve(ROOT_DIR, "..", "assets", filename);
+  try {
+    return fs.existsSync(p) ? fs.readFileSync(p) : null;
+  } catch {
+    return null;
+  }
+}
+
+function canUseWin32DesktopFallback() {
+  return IS_WIN && fs.existsSync(WIN32_DESKTOP_SCRIPT);
+}
+
+async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
+  const { stdout } = await execPowershellAsync(
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WIN32_DESKTOP_SCRIPT, ...psArgs],
+    { timeout: timeoutMs }
+  );
+  const trimmed = String(stdout || "").trim();
+  if (!trimmed) throw new Error("win32-desktop.ps1 returned empty output");
+  return JSON.parse(trimmed);
+}
+
+function isWindowsAppsStoreStub(filePath) {
+  return IS_WIN && /[\\/]Microsoft[\\/]WindowsApps[\\/]python/i.test(String(filePath || ""));
+}
+
+function resolvePythonExecutable(liveCfg = config) {
+  const explicit = String(liveCfg?.pythonPath || "").trim();
+  if (explicit) return explicit;
+  if (!IS_WIN) return "python3";
+  try {
+    const res = spawnSync("where.exe", ["python"], { encoding: "utf8", windowsHide: true, timeout: 4000 });
+    if (res.status === 0 && res.stdout) {
+      const candidates = res.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const real = candidates.find((p) => !isWindowsAppsStoreStub(p) && fs.existsSync(p));
+      if (real) return real;
+    }
+  } catch {}
+  return "python";
+}
+
 async function captureToTempPng({ pid, window_id }) {
   const file = path.join(TMP_CAPTURES_DIR, `cap_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
+  if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+    const psArgs = pid && window_id
+      ? ["-Action", "capture", "-OutFile", file, "-Pid", String(pid), "-WindowId", String(window_id)]
+      : ["-Action", "capture", "-OutFile", file];
+    await runWin32DesktopFallback(psArgs, 20000);
+    if (!fs.existsSync(file)) {
+      throw new Error("Win32 native screenshot capture completed without producing output image");
+    }
+    return file;
+  }
   let res;
   if (pid && window_id) {
     res = await callCuaTool("get_window_state", {
@@ -158,6 +214,18 @@ async function captureToTempPng({ pid, window_id }) {
 
 async function clickWithFallback({ pid, window_id, x, y, delivery_mode }) {
   const isWindow = Boolean(pid && window_id);
+  if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+    try {
+      const psArgs = ["-Action", "click", "-X", String(Math.round(x)), "-Y", String(Math.round(y))];
+      if (isWindow) {
+        psArgs.push("-Pid", String(pid), "-WindowId", String(window_id));
+      }
+      const res = await runWin32DesktopFallback(psArgs, 15000);
+      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+    } catch (err) {
+      return { content: [{ type: "text", text: `[win32-desktop click error] ${err?.message || err}` }], isError: true };
+    }
+  }
   const baseArgs = isWindow
     ? { pid, window_id, x, y, scope: "window", delivery_mode: delivery_mode || "background" }
     : { x, y, scope: "desktop", delivery_mode: delivery_mode || "foreground" };
@@ -2051,6 +2119,9 @@ function createMcpServer(requestContext = {}) {
     isValidTaskId,
     detectProxyUrl,
     callCuaTool,
+    getCuaStatus,
+    canUseWin32DesktopFallback,
+    runWin32DesktopFallback,
     callDevtoolsTool,
     getDevtoolsStatus,
     reconnectDevtoolsBridge,
@@ -2302,7 +2373,7 @@ function createMcpServer(requestContext = {}) {
       audit("run_script", { runtime, cwd: resolvedCwd, esm, asyncMode, argCount: args.length, codeLen: code.length });
       const tmp = prepareTempScriptFile({ runtime, code, esm, tmpDir: TMP_CAPTURES_DIR });
 
-      const rawExe = runtime === "node" ? process.execPath : (config.pythonPath || (IS_WIN ? "python" : "python3"));
+      const rawExe = runtime === "node" ? process.execPath : resolvePythonExecutable(config);
       const rawArgs = [tmp.filePath, ...args];
       const extraEnv = runtime === "node"
         ? {
@@ -3295,6 +3366,22 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
+  if ((url.pathname === "/icon.png" || url.pathname === "/favicon.ico") && req.method === "GET") {
+    const isIco = url.pathname === "/favicon.ico";
+    const buf = getIconBuffer(isIco ? "ico" : "png");
+    if (!buf) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": isIco ? "image/x-icon" : "image/png",
+      "Cache-Control": "public, max-age=86400"
+    });
+    res.end(buf);
+    return;
+  }
+
   if (url.pathname === "/health" && req.method === "GET") {
     const mcpPort = config.port || 28790;
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -3312,6 +3399,7 @@ const httpServer = http.createServer(async (req, res) => {
       pauseWrites: Boolean(config.pauseWrites),
       enabledToolGroups: normalizeToolGroups(config.enabledToolGroups) || ALL_TOOL_GROUP_NAMES,
       cuaSocket: getCuaStatus().attachedSocket || null,
+      win32DesktopFallback: canUseWin32DesktopFallback(),
       multiClientCount: (config.clientPaths && typeof config.clientPaths === "object") ? Object.keys(config.clientPaths).length : 0,
       sharedMemorySync: config.sharedMemorySync !== false,
       activeLocks: resourceLocker.getLocks(),
@@ -3619,6 +3707,14 @@ if (IS_STDIO_MODE) {
 } else {
   const listenHost = config.host || "127.0.0.1";
   const listenPort = config.port || 28790;
+  httpServer.on("error", (err) => {
+    if (err?.code === "EADDRINUSE") {
+      console.error(`[gemini-local-master-hub] Port ${listenHost}:${listenPort} is already in use. Exiting with code ${EADDRINUSE_EXIT_CODE}.`);
+      process.exit(EADDRINUSE_EXIT_CODE);
+    }
+    console.error("[gemini-local-master-hub] HTTP server error:", err?.stack || err);
+    process.exit(1);
+  });
   httpServer.listen(listenPort, listenHost, () => {
     const mode = resolveEffectiveAuthMode(config);
     if (mode === "oauth2") {
@@ -3668,9 +3764,11 @@ if (IS_STDIO_MODE) {
         return { secretPath: nextSecretPath, masked: maskSecretPath(nextSecretPath) };
       },
       getOAuthStatus: () => oauth2.getStatus(),
-      rotatePin: () => oauth2.rotatePin(),
+      rotatePin: (note) => oauth2.rotatePin(note),
+      setPinNote: (note) => oauth2.setPinNote(note),
       revokeAllTokens: () => oauth2.revokeAllTokens(),
       revokeToken: (id) => oauth2.revokeTokenByHash(id),
+      updateTokenNote: (id, note) => oauth2.updateTokenNote(id, note),
       getAgents: () => Object.values(buildAgentRegistry().entries),
       setAgentEnabled: (id, enabled) => {
         const curAgents = (config.agents && typeof config.agents === "object") ? { ...config.agents } : {};

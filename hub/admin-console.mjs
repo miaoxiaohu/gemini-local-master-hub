@@ -849,8 +849,10 @@ export function startAdminConsole({
   rotateSecretPath,
   getOAuthStatus,
   rotatePin,
+  setPinNote = () => "",
   revokeAllTokens,
   revokeToken,
+  updateTokenNote = () => ({ ok: false }),
   getAgents,
   setAgentEnabled,
   readAuditRecent,
@@ -915,6 +917,22 @@ export function startAdminConsole({
     }
 
     const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+
+    if ((url.pathname === "/icon.png" || url.pathname === "/favicon.ico") && req.method === "GET") {
+      const isIco = url.pathname === "/favicon.ico";
+      const iconPath = path.resolve(import.meta.dirname, "..", "assets", isIco ? "favicon.ico" : "app-icon.png");
+      if (fs.existsSync(iconPath)) {
+        res.writeHead(200, {
+          "Content-Type": isIco ? "image/x-icon" : "image/png",
+          "Cache-Control": "public, max-age=86400"
+        });
+        res.end(fs.readFileSync(iconPath));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+      return;
+    }
 
     if (url.pathname === "/" && req.method === "GET") {
       res.writeHead(200, {
@@ -1036,8 +1054,50 @@ export function startAdminConsole({
       }
 
       if (url.pathname === "/api/oauth/rotate-pin" && req.method === "POST") {
-        const pin = rotatePin();
+        const body = await readJsonBody(req).catch(() => ({}));
+        const pin = rotatePin(String(body?.note || ""));
         writeJson(res, 200, { ok: true, pin });
+        return;
+      }
+
+      if (url.pathname === "/api/oauth/pin-note" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const note = setPinNote(String(body?.note || ""));
+        writeJson(res, 200, { ok: true, note });
+        return;
+      }
+
+      if (url.pathname === "/api/oauth/token-note" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const r = updateTokenNote(String(body?.id || ""), String(body?.note || ""));
+        writeJson(res, 200, r);
+        return;
+      }
+
+      if (url.pathname === "/api/fs-dirs" && req.method === "GET") {
+        const reqDir = String(url.searchParams.get("dir") || "").trim();
+        if (!reqDir && process.platform === "win32") {
+          const drives = [];
+          for (let c = 65; c <= 90; c++) {
+            const d = `${String.fromCharCode(c)}:\\`;
+            try { if (fs.existsSync(d)) drives.push({ name: d, path: d }); } catch {}
+          }
+          writeJson(res, 200, { ok: true, current: "", parent: "", dirs: drives });
+          return;
+        }
+        const resolved = path.resolve(reqDir || "/");
+        try {
+          const entries = fs.readdirSync(resolved, { withFileTypes: true })
+            .filter((e) => e.isDirectory())
+            .map((e) => ({ name: e.name, path: path.join(resolved, e.name) }))
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .slice(0, 300);
+          const isRoot = path.dirname(resolved) === resolved;
+          const parent = process.platform === "win32" && isRoot ? "" : (isRoot ? "" : path.dirname(resolved));
+          writeJson(res, 200, { ok: true, current: resolved, parent, dirs: entries });
+        } catch (err) {
+          writeJson(res, 400, { ok: false, error: err?.message || "Cannot read directory" });
+        }
         return;
       }
 

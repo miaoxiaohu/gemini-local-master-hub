@@ -49,6 +49,23 @@ import { startAdminConsole } from "./admin-console.mjs";
 
 const IS_WIN = process.platform === "win32";
 const ROOT_DIR = path.resolve(import.meta.dirname);
+const ASSETS_DIR = path.resolve(ROOT_DIR, "..", "assets");
+const APP_ICON_PNG_PATH = path.join(ASSETS_DIR, "app-icon.png");
+const FAVICON_ICO_PATH = path.join(ASSETS_DIR, "favicon.ico");
+let appIconPngCache = null;
+let faviconIcoCache = null;
+function getIconBuffer(kind) {
+  try {
+    if (kind === "png") {
+      if (!appIconPngCache && fs.existsSync(APP_ICON_PNG_PATH)) appIconPngCache = fs.readFileSync(APP_ICON_PNG_PATH);
+      return appIconPngCache;
+    }
+    if (!faviconIcoCache && fs.existsSync(FAVICON_ICO_PATH)) faviconIcoCache = fs.readFileSync(FAVICON_ICO_PATH);
+    return faviconIcoCache;
+  } catch {
+    return null;
+  }
+}
 let HUB_VERSION = "1.7.0";
 try {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8").replace(/^\uFEFF/, ""));
@@ -91,32 +108,79 @@ function execFileAsync(exe, args, opts = {}) {
   });
 }
 
+const WIN32_DESKTOP_SCRIPT = path.join(ROOT_DIR, "win32-desktop.ps1");
+
+function canUseWin32DesktopFallback() {
+  return IS_WIN && fs.existsSync(WIN32_DESKTOP_SCRIPT);
+}
+
+async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WIN32_DESKTOP_SCRIPT, ...psArgs],
+    { timeout: timeoutMs }
+  );
+  const trimmed = String(stdout || "").trim();
+  if (!trimmed) {
+    throw new Error("win32-desktop.ps1 returned empty output");
+  }
+  return JSON.parse(trimmed);
+}
+
 async function captureToTempPng({ pid, window_id }) {
   const file = path.join(TMP_CAPTURES_DIR, `cap_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
-  let res;
-  if (pid && window_id) {
-    res = await callCuaTool("get_window_state", {
-      pid,
-      window_id,
-      include_accessibility_tree: false,
-      include_screenshot: true,
-      max_image_dimension: 0,
-      screenshot_out_file: file
-    });
-  } else {
-    res = await callCuaTool("get_desktop_state", {
-      max_image_dimension: 0,
-      screenshot_out_file: file
-    });
+  const useCua = getCuaStatus().binaryExists;
+  if (useCua) {
+    let res;
+    if (pid && window_id) {
+      res = await callCuaTool("get_window_state", {
+        pid,
+        window_id,
+        include_accessibility_tree: false,
+        include_screenshot: true,
+        max_image_dimension: 0,
+        screenshot_out_file: file
+      });
+    } else {
+      res = await callCuaTool("get_desktop_state", {
+        max_image_dimension: 0,
+        screenshot_out_file: file
+      });
+    }
+    if (!res.isError && fs.existsSync(file)) {
+      return file;
+    }
+    if (!canUseWin32DesktopFallback()) {
+      const errText = res.content?.map((c) => c.text).filter(Boolean).join(" ") || "Screenshot capture failed";
+      throw new Error(errText);
+    }
   }
-  if (res.isError || !fs.existsSync(file)) {
-    const errText = res.content?.map((c) => c.text).filter(Boolean).join(" ") || "Screenshot capture failed";
-    throw new Error(errText);
+
+  if (canUseWin32DesktopFallback()) {
+    const psArgs = ["-Action", "capture", "-OutPath", file];
+    if (pid) psArgs.push("-TargetPid", String(pid));
+    if (window_id) psArgs.push("-WindowId", String(window_id));
+    await runWin32DesktopFallback(psArgs, 20000);
+    if (fs.existsSync(file)) return file;
+    throw new Error("Win32 native screenshot capture completed without producing output image");
   }
-  return file;
+
+  throw new Error(`cua-driver binary not found at: ${getCuaStatus().binaryPath}`);
 }
 
 async function clickWithFallback({ pid, window_id, x, y, delivery_mode }) {
+  if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+    try {
+      const psArgs = ["-Action", "click", "-X", String(x), "-Y", String(y), "-Button", "left", "-Count", "1"];
+      if (pid) psArgs.push("-TargetPid", String(pid));
+      if (window_id) psArgs.push("-WindowId", String(window_id));
+      const res = await runWin32DesktopFallback(psArgs, 15000);
+      return { content: [{ type: "text", text: JSON.stringify(res) }], isError: false };
+    } catch (err) {
+      return { content: [{ type: "text", text: `[win32-desktop click error] ${err?.message || err}` }], isError: true };
+    }
+  }
+
   const isWindow = Boolean(pid && window_id);
   const baseArgs = isWindow
     ? { pid, window_id, x, y, scope: "window", delivery_mode: delivery_mode || "background" }
@@ -177,6 +241,22 @@ let lastConfigMtimeMs = 0;
 let lastConfigStatCheckMs = 0;
 try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
 
+function applyBridgeConfig(cfg = config) {
+  configureCuaBridge(cfg.cuaDriverPath || "");
+  configureDevtoolsBridge({
+    scriptPath: cfg.chromeDevtoolsScript || "",
+    browserUrl: cfg.chromeDevtoolsBrowserUrl ?? "auto",
+    wsEndpoint: cfg.chromeDevtoolsWsEndpoint || "",
+    autoConnect: Boolean(cfg.chromeDevtoolsAutoConnect),
+    channel: cfg.chromeDevtoolsChannel || "stable",
+    executablePath: cfg.chromeDevtoolsExecutablePath || "",
+    fallbackToLaunch: cfg.chromeDevtoolsFallbackToLaunch !== false,
+    userDataDir: cfg.chromeDevtoolsUserDataDir || "",
+    isolated: Boolean(cfg.chromeDevtoolsIsolated),
+    pageIdRouting: Boolean(cfg.chromeDevtoolsPageIdRouting)
+  });
+}
+
 function syncConfigFromDiskIfChanged() {
   const now = Date.now();
   if (now - lastConfigStatCheckMs < 2000) return config;
@@ -187,6 +267,7 @@ function syncConfigFromDiskIfChanged() {
       const fresh = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
       Object.assign(config, fresh);
       lastConfigMtimeMs = st.mtimeMs;
+      applyBridgeConfig(config);
     }
   } catch {}
   return config;
@@ -212,23 +293,14 @@ function updateConfigLive(patch = {}) {
   fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
   fs.renameSync(tmp, CONFIG_PATH);
   try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
+  applyBridgeConfig(config);
   return config;
 }
 
-configureCuaBridge(config.cuaDriverPath);
-configureDevtoolsBridge({
-  scriptPath: config.chromeDevtoolsScript || "",
-  browserUrl: config.chromeDevtoolsBrowserUrl ?? "auto",
-  wsEndpoint: config.chromeDevtoolsWsEndpoint || "",
-  autoConnect: Boolean(config.chromeDevtoolsAutoConnect),
-  channel: config.chromeDevtoolsChannel || "",
-  fallbackToLaunch: config.chromeDevtoolsFallbackToLaunch !== false,
-  userDataDir: config.chromeDevtoolsUserDataDir || "",
-  isolated: Boolean(config.chromeDevtoolsIsolated)
-});
+applyBridgeConfig(config);
 const DEFAULT_WORKSPACE = config.defaultWorkspaceDir || (config.allowedRoots?.[0]) || USER_HOME || process.cwd();
 const DEFAULT_CWD = config.defaultCwd || DEFAULT_WORKSPACE;
-const AGY_BIN = config.agyPath || (IS_WIN ? path.join(LOCAL_APPDATA, "agy", "bin", "agy.exe") : "agy");
+const AGY_BIN = config.agyPath || "";
 const GEMINI_CLI_BIN = config.geminiCliPath || (IS_WIN ? "gemini.cmd" : "gemini");
 
 // ---- Automatic GitHub Release Update Checker (non-blocking, every 24h) ----
@@ -579,12 +651,24 @@ function resolveExecutablePath(cmdOrPath) {
   return value;
 }
 
+function isWindowsAppsStoreStub(filePath) {
+  if (!IS_WIN || !filePath) return false;
+  const lower = String(filePath).toLowerCase();
+  if (!lower.includes("\\microsoft\\windowsapps\\")) return false;
+  try {
+    const st = fs.statSync(filePath);
+    return st.size === 0;
+  } catch {
+    return true;
+  }
+}
+
 function resolveExecutablePathUncached(cmdOrPath) {
   const raw = String(cmdOrPath || "").trim();
   if (!raw) return null;
   if (/[\\/]/.test(raw)) {
     const abs = path.resolve(raw);
-    return fs.existsSync(abs) ? abs : null;
+    return (fs.existsSync(abs) && !isWindowsAppsStoreStub(abs)) ? abs : null;
   }
   try {
     const locator = process.platform === "win32" ? "where.exe" : "which";
@@ -592,7 +676,7 @@ function resolveExecutablePathUncached(cmdOrPath) {
     if (res.status === 0 && res.stdout) {
       const lines = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const runnable = process.platform === "win32"
-        ? lines.filter((p) => /\.(exe|cmd|bat|com)$/i.test(p))
+        ? lines.filter((p) => /\.(exe|cmd|bat|com)$/i.test(p) && !isWindowsAppsStoreStub(p))
         : lines;
       const found = runnable.find((p) => fs.existsSync(p));
       if (found) return found;
@@ -604,7 +688,7 @@ function resolveExecutablePathUncached(cmdOrPath) {
     for (const dir of getFreshPathDirs()) {
       for (const ext of exts) {
         const candidate = path.join(dir, raw + ext);
-        if (/\.(exe|cmd|bat|com)$/i.test(candidate) && fs.existsSync(candidate)) return candidate;
+        if (/\.(exe|cmd|bat|com)$/i.test(candidate) && fs.existsSync(candidate) && !isWindowsAppsStoreStub(candidate)) return candidate;
       }
     }
   } else {
@@ -622,6 +706,28 @@ function resolveExecutablePathUncached(cmdOrPath) {
     }
   }
   return null;
+}
+
+function resolvePythonExecutable(liveCfg = config) {
+  const configured = String(liveCfg?.pythonPath || "").trim();
+  if (configured && fs.existsSync(configured) && !isWindowsAppsStoreStub(configured)) {
+    return configured;
+  }
+  for (const name of IS_WIN ? ["python", "python3"] : ["python3", "python"]) {
+    const hit = resolveExecutablePath(name);
+    if (hit) return hit;
+  }
+  if (IS_WIN) {
+    const globHit = resolveGlobCandidate([
+      "D:\\programs\\Python\\Python*\\python.exe",
+      "D:\\Python*\\python.exe",
+      path.join(LOCAL_APPDATA, "Programs", "Python", "Python*", "python.exe"),
+      "C:\\Python*\\python.exe",
+      "C:\\Program Files\\Python*\\python.exe"
+    ]);
+    if (globHit) return globHit;
+  }
+  return IS_WIN ? "python" : "python3";
 }
 
 function resolveCmdShimTarget(resolvedBin, knownRelJsPaths = []) {
@@ -984,9 +1090,13 @@ async function launchAntigravityTask({ prompt, workspaceDir, tier = "standard", 
     : null;
   const effortDecision = resolveAgyEffort(resolvedModel, effort);
 
-  const agyBin = resolveExecutablePath(agyBinOverride || liveCfg.agyPath || AGY_BIN);
+  const agyCandidate = agyBinOverride || liveCfg.agyPath || AGY_BIN || (IS_WIN ? "agy.exe" : "agy");
+  const agyBin = resolveExecutablePath(agyCandidate);
   if (!agyBin) {
-    return { content: [{ type: "text", text: `agy.exe not found at ${agyBinOverride || liveCfg.agyPath || AGY_BIN}` }], isError: true };
+    return {
+      content: [{ type: "text", text: `Antigravity CLI (agy) is not installed on this machine (checked: ${agyCandidate}).` }],
+      isError: true
+    };
   }
 
   const args = ["-p", prompt];
@@ -1856,11 +1966,30 @@ function startCocosBuildJob({
   return { task, outputDir };
 }
 
+const DAEMON_LOG = path.join(DATA_DIR, "hub-daemon.log");
+const RECEIPTS_LOG = path.join(DATA_DIR, "file-receipts.jsonl");
+
+function runHubPrune() {
+  return pruneHubStorage({
+    auditLog: AUDIT_LOG,
+    daemonLog: DAEMON_LOG,
+    receiptsLog: RECEIPTS_LOG,
+    tasksDir: TASKS_DIR,
+    trashDir: TRASH_DIR,
+    spillDir: SPILL_DIR,
+    tmpCapturesDir: TMP_CAPTURES_DIR,
+    maxDaemonLogBytes: Number(config.maxDaemonLogBytes) > 0 ? Number(config.maxDaemonLogBytes) : 2 * 1024 * 1024,
+    maxEditBackups: Number(config.maxEditBackups) > 0 ? Number(config.maxEditBackups) : 40,
+    maxEditBackupAgeDays: Number(config.maxEditBackupAgeDays) > 0 ? Number(config.maxEditBackupAgeDays) : 7,
+    maxTmpCaptureAgeHours: Number(config.maxTmpCaptureAgeHours) > 0 ? Number(config.maxTmpCaptureAgeHours) : 24
+  });
+}
+
 reconcileOrphanedTasks();
-pruneHubStorage({ auditLog: AUDIT_LOG, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR });
+runHubPrune();
 if (!IS_STDIO_MODE) {
   setInterval(() => {
-    try { pruneHubStorage({ auditLog: AUDIT_LOG, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR }); } catch {}
+    try { runHubPrune(); } catch {}
   }, 6 * 60 * 60 * 1000).unref();
   checkForUpdates().catch(() => {});
   setInterval(() => checkForUpdates().catch(() => {}), 24 * 60 * 60 * 1000).unref();
@@ -1868,9 +1997,13 @@ if (!IS_STDIO_MODE) {
 
 function createMcpServer(requestContext = {}) {
   const requestPrincipal = requestContext.principal || (IS_STDIO_MODE ? "stdio" : "http");
+  const iconOrigin = config?.publicDomain
+    ? `https://${String(config.publicDomain).trim()}`
+    : `http://${config?.host || "127.0.0.1"}:${config?.port || 28790}`;
   const server = new McpServer({
     name: "gemini-local-master-hub",
-    version: HUB_VERSION
+    version: HUB_VERSION,
+    icons: [{ src: `${iconOrigin}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }]
   });
 
   // 1. Full filesystem: list
@@ -2052,7 +2185,7 @@ function createMcpServer(requestContext = {}) {
       audit("run_script", { runtime, cwd: resolvedCwd, esm, asyncMode, argCount: args.length, codeLen: code.length });
       const tmp = prepareTempScriptFile({ runtime, code, esm, tmpDir: TMP_CAPTURES_DIR });
 
-      const rawExe = runtime === "node" ? process.execPath : (config.pythonPath || (IS_WIN ? "python" : "python3"));
+      const rawExe = runtime === "node" ? process.execPath : resolvePythonExecutable(config);
       const rawArgs = [tmp.filePath, ...args];
       const extraEnv = runtime === "node"
         ? {
@@ -2543,6 +2676,17 @@ function createMcpServer(requestContext = {}) {
     },
     async ({ app, pid, on_screen_only }) => {
       audit("desktop_list_windows", { app, pid, on_screen_only });
+      if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+        try {
+          const psArgs = ["-Action", "list-windows", "-OnScreenOnly", on_screen_only ? "1" : "0"];
+          if (app) psArgs.push("-App", app);
+          if (pid) psArgs.push("-TargetPid", String(pid));
+          const parsed = await runWin32DesktopFallback(psArgs, 15000);
+          return { content: [{ type: "text", text: JSON.stringify(parsed, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_list_windows win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("list_windows", { app, pid, on_screen_only });
     }
   );
@@ -2576,6 +2720,26 @@ function createMcpServer(requestContext = {}) {
     },
     async ({ max_image_dimension }) => {
       audit("desktop_get_desktop_state", { max_image_dimension });
+      if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+        const tmpPng = path.join(TMP_CAPTURES_DIR, `desk_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
+        try {
+          const info = await runWin32DesktopFallback(
+            ["-Action", "capture", "-OutPath", tmpPng, "-MaxDimension", String(max_image_dimension || 0)],
+            20000
+          );
+          const b64 = fs.readFileSync(tmpPng).toString("base64");
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ ...info, outPath: undefined }, null, 2) },
+              { type: "image", data: b64, mimeType: "image/png" }
+            ]
+          };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_get_desktop_state win32 fallback error] ${err?.message || err}` }], isError: true };
+        } finally {
+          fs.rmSync(tmpPng, { force: true });
+        }
+      }
       return await callCuaTool("get_desktop_state", { max_image_dimension });
     }
   );
@@ -2590,6 +2754,16 @@ function createMcpServer(requestContext = {}) {
     },
     async ({ pid, window_id }) => {
       audit("desktop_bring_to_front", { pid, window_id });
+      if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
+        try {
+          const psArgs = ["-Action", "bring-to-front", "-TargetPid", String(pid)];
+          if (window_id) psArgs.push("-WindowId", String(window_id));
+          const res = await runWin32DesktopFallback(psArgs, 10000);
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_bring_to_front win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("bring_to_front", { pid, window_id });
     }
   );
@@ -2611,6 +2785,25 @@ function createMcpServer(requestContext = {}) {
     },
     async (args) => {
       audit("desktop_click", args);
+      if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback() && !args.element_token && args.x !== undefined && args.y !== undefined) {
+        try {
+          const psArgs = [
+            "-Action", "click",
+            "-X", String(args.x),
+            "-Y", String(args.y),
+            "-Button", String(args.button || "left"),
+            "-Count", String(args.count || 1)
+          ];
+          if (args.scope !== "desktop") {
+            if (args.pid) psArgs.push("-TargetPid", String(args.pid));
+            if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
+          }
+          const res = await runWin32DesktopFallback(psArgs, 15000);
+          return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_click win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("click", args);
     }
   );
@@ -2789,9 +2982,13 @@ function createMcpServer(requestContext = {}) {
       try {
         tmpPng = await captureToTempPng({ pid, window_id });
         const scriptPath = path.join(ROOT_DIR, "winrt-ocr.ps1");
+        const ocrArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-ImagePath", tmpPng];
+        if (query && String(query).length > 0) {
+          ocrArgs.push("-Query", String(query));
+        }
         const { stdout } = await execFileAsync(
           "powershell.exe",
-          ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, "-ImagePath", tmpPng, "-Query", query || ""],
+          ocrArgs,
           { timeout: 20000 }
         );
         const parsed = JSON.parse(stdout.trim());
@@ -2930,7 +3127,7 @@ function createMcpServer(requestContext = {}) {
         cocosProjectLocks.delete(lockKey);
       }
 
-      const pyExe = config.pythonPath || "python";
+      const pyExe = resolvePythonExecutable(config);
       const postScript = path.join(resolvedProject, "tools", "postbuild_wechat.py");
       const { task, outputDir } = startCocosBuildJob({
         cocosExe,
@@ -3214,7 +3411,7 @@ function createMcpServer(requestContext = {}) {
       imagePath: z.string().optional().describe("Optional absolute path to a local PNG/JPG to inspect (omit to capture live window or desktop)"),
       pid: z.number().int().optional().describe("Target window PID for live capture (pair with window_id; omit both to capture full desktop)"),
       window_id: z.number().int().optional().describe("Target window HWND for live capture"),
-      model: z.string().optional().default("gemini-3.5-flash-lite"),
+      model: z.string().optional().describe("Optional Gemini vision model override (defaults to config.visionDefaultModel or gemini-2.5-flash, with automatic 404 fallback)"),
       maxDimension: z.number().int().min(256).max(2048).optional().default(1280),
       crop: z.object({
         x: z.number().min(0),
@@ -3226,19 +3423,34 @@ function createMcpServer(requestContext = {}) {
       delivery_mode: z.enum(["background", "foreground"]).optional()
     },
     async ({ prompt, imagePath, pid, window_id, model, maxDimension, crop, click, delivery_mode }) => {
-      audit("vision_inspect", { imagePath, pid, window_id, model, crop, click, prompt: prompt.slice(0, 120) });
+      const effectiveModel = (model && String(model).trim()) || config.visionDefaultModel || "gemini-2.5-flash";
+      audit("vision_inspect", { imagePath, pid, window_id, model: effectiveModel, crop, click, prompt: prompt.slice(0, 120) });
       let tmpPng = null;
       try {
+        const visionKey =
+          config.visionGeminiApiKey ||
+          process.env.VISION_GEMINI_API_KEY ||
+          config.geminiApiKey ||
+          process.env.GEMINI_API_KEY ||
+          process.env.GOOGLE_API_KEY ||
+          "";
+        const fallbackUrl = config.visionFallbackUrl || process.env.VISION_FALLBACK_URL || "";
+        if (!String(visionKey).trim() && !String(fallbackUrl).trim()) {
+          throw new Error(
+            "vision_inspect is not configured: set config.visionGeminiApiKey / config.geminiApiKey (or env GEMINI_API_KEY / GOOGLE_API_KEY) or config.visionFallbackUrl in hub/config.json."
+          );
+        }
         const targetImg = imagePath ? resolvePathSafe(imagePath) : (tmpPng = await captureToTempPng({ pid, window_id }));
         const res = await visionInspectGemini({
           imagePath: targetImg,
           prompt,
           tmpDir: TMP_CAPTURES_DIR,
-          model,
+          model: effectiveModel,
           maxDimension,
           crop: crop || null,
-          apiKey: config.visionGeminiApiKey || process.env.VISION_GEMINI_API_KEY || config.geminiApiKey || process.env.GEMINI_API_KEY,
-          fallbackUrl: config.visionFallbackUrl || "",
+          apiKey: visionKey,
+          fallbackUrl,
+          fallbackApiKey: config.visionFallbackApiKey || process.env.VISION_FALLBACK_API_KEY || "",
           fallbackModels: config.visionFallbackModels
         });
         const coordRegex = /\{\s*"x"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"y"\s*:\s*(-?\d+(?:\.\d+)?)\s*\}/g;
@@ -4147,6 +4359,40 @@ function resolveEffectiveAuthMode(cfg = config) {
   return String(cfg?.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
 }
 
+const HUB_STARTED_AT = Date.now();
+const activeConnections = new Map();
+const recentClients = new Map();
+let totalHttpCalls = 0;
+let totalAuthFailures = 0;
+let nextConnSeq = 1;
+
+function recordRecentClient({ principal, userNote, ip, toolLabel }) {
+  const key = `${principal || "unknown"}|${userNote || ""}|${ip || ""}`;
+  const existing = recentClients.get(key);
+  const nowIso = new Date().toISOString();
+  if (existing) {
+    existing.lastSeenAt = nowIso;
+    existing.callCount += 1;
+    if (toolLabel) existing.lastTool = toolLabel;
+    recentClients.delete(key);
+    recentClients.set(key, existing);
+    return;
+  }
+  if (recentClients.size >= 50) {
+    const oldestKey = recentClients.keys().next().value;
+    if (oldestKey !== undefined) recentClients.delete(oldestKey);
+  }
+  recentClients.set(key, {
+    key,
+    principal: principal || "unknown",
+    userNote: userNote || "",
+    ip: ip || "-",
+    lastSeenAt: nowIso,
+    callCount: 1,
+    lastTool: toolLabel || ""
+  });
+}
+
 const httpServer = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
   syncConfigFromDiskIfChanged();
@@ -4154,6 +4400,20 @@ const httpServer = http.createServer(async (req, res) => {
 
   if (url.pathname === "/health" && req.method === "GET") {
     const mcpPort = config.port || 28790;
+    const cuaStatus = getCuaStatus();
+    const devtoolsStatus = getDevtoolsStatus();
+    const resolvedPy = resolvePythonExecutable(config);
+    const pythonAvailable = Boolean(resolvedPy && (/[\\/]/.test(resolvedPy) ? fs.existsSync(resolvedPy) : resolveExecutablePath(resolvedPy)));
+    const agyInstalled = Boolean(config.agyPath && resolveExecutablePath(config.agyPath));
+    const visionConfigured = Boolean(
+      config.visionGeminiApiKey ||
+      process.env.VISION_GEMINI_API_KEY ||
+      config.geminiApiKey ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      config.visionFallbackUrl ||
+      process.env.VISION_FALLBACK_URL
+    );
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       ok: true,
@@ -4165,9 +4425,33 @@ const httpServer = http.createServer(async (req, res) => {
       sensitivePathGuard: config.sensitivePathGuard !== false,
       readOnlyMode: Boolean(config.readOnlyMode),
       disableShell: Boolean(config.disableShell),
-      adminPort: config.disableAdminConsole ? null : (config.adminPort || (mcpPort + 1))
+      adminPort: config.disableAdminConsole ? null : (config.adminPort || (mcpPort + 1)),
+      dependencies: {
+        cuaDriverAvailable: cuaStatus.binaryExists,
+        win32DesktopFallback: canUseWin32DesktopFallback(),
+        visionConfigured,
+        chromeAvailable: devtoolsStatus.chromeExists,
+        chromeChannel: devtoolsStatus.configuredChannel,
+        devtoolsScriptAvailable: devtoolsStatus.scriptExists,
+        pythonAvailable,
+        agyInstalled
+      }
     }));
     return;
+  }
+
+  if ((req.method === "GET" || req.method === "HEAD") && (url.pathname === "/icon.png" || url.pathname === "/apple-touch-icon.png" || url.pathname === "/favicon.ico")) {
+    const isIco = url.pathname === "/favicon.ico";
+    const buf = getIconBuffer(isIco ? "ico" : "png");
+    if (buf) {
+      res.writeHead(200, {
+        "Content-Type": isIco ? "image/x-icon" : "image/png",
+        "Content-Length": String(buf.length),
+        "Cache-Control": "public, max-age=86400"
+      });
+      res.end(req.method === "HEAD" ? undefined : buf);
+      return;
+    }
   }
 
   const clientIp = getClientIp(req);
@@ -4201,16 +4485,20 @@ const httpServer = http.createServer(async (req, res) => {
   }
 
   let requestPrincipal = null;
+  let requestUserNote = "";
   if (authMode === "oauth2") {
     if (url.pathname === "/mcp") {
       const oauthCheck = oauth2.verifyBearerToken(req.headers["authorization"]);
       if (!oauthCheck.ok) {
+        totalAuthFailures += 1;
         recordAuthFailure(clientIp);
         oauth2.sendWwwAuthenticate401(req, res, oauthCheck.expired ? "Access token expired" : "Bearer access token required");
         return;
       }
       requestPrincipal = `oauth:${oauthCheck.client_name || oauthCheck.client_id}`;
+      requestUserNote = oauthCheck.userNote || "";
     } else {
+      totalAuthFailures += 1;
       const limited = recordAuthFailure(clientIp);
       res.writeHead(
         limited ? 429 : 403,
@@ -4222,6 +4510,7 @@ const httpServer = http.createServer(async (req, res) => {
   } else if (isAuthorized(req, url.pathname)) {
     requestPrincipal = "legacy:secretPath";
   } else {
+    totalAuthFailures += 1;
     const limited = recordAuthFailure(clientIp);
     res.writeHead(
       limited ? 429 : 403,
@@ -4262,9 +4551,30 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
+    const rpcMethod = String(body?.method || "unknown");
+    const rpcTool = rpcMethod === "tools/call" ? String(body?.params?.name || "") : "";
+    const connId = `c_${nextConnSeq++}`;
+    totalHttpCalls += 1;
+    activeConnections.set(connId, {
+      id: connId,
+      principal: requestPrincipal,
+      userNote: requestUserNote,
+      method: rpcMethod,
+      toolName: rpcTool,
+      ip: clientIp,
+      startedAt: new Date().toISOString()
+    });
+    recordRecentClient({
+      principal: requestPrincipal,
+      userNote: requestUserNote,
+      ip: clientIp,
+      toolLabel: rpcTool || rpcMethod
+    });
+
     const server = createMcpServer({ principal: requestPrincipal });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
+      activeConnections.delete(connId);
       transport.close().catch(() => {});
       server.close().catch(() => {});
     });
@@ -4277,6 +4587,8 @@ const httpServer = http.createServer(async (req, res) => {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Internal MCP transport error" }));
       }
+    } finally {
+      activeConnections.delete(connId);
     }
     return;
   }
@@ -4296,8 +4608,8 @@ function maskSecretPath(p) {
 
 httpServer.on("error", (err) => {
   console.error(`[gemini-local-master-hub] HTTP server error (${err?.code || "UNKNOWN"}): ${err?.message || err}`);
-  try { audit("http_server_error", { code: err?.code, message: err?.message }); } catch {}
-  process.exit(1);
+  try { audit("http_server_error", { code: err?.code, message: err?.message }, { ok: false }); } catch {}
+  process.exit(err?.code === "EADDRINUSE" ? 42 : 1);
 });
 
 let fatalExiting = false;
@@ -4340,6 +4652,24 @@ if (IS_STDIO_MODE) {
       console.log(`[gemini-local-master-hub] Listening on http://${listenHost}:${listenPort}${maskSecretPath(config.secretPath)} (SecretPath direct mode)`);
     }
     console.log(`[gemini-local-master-hub] Health check: http://${listenHost}:${listenPort}/health`);
+    const cuaReady = getCuaStatus().binaryExists;
+    const visionReady = Boolean(
+      config.visionGeminiApiKey ||
+      process.env.VISION_GEMINI_API_KEY ||
+      config.geminiApiKey ||
+      process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
+      config.visionFallbackUrl ||
+      process.env.VISION_FALLBACK_URL
+    );
+    if (!cuaReady) {
+      console.log(
+        `[gemini-local-master-hub] Desktop backend: ${canUseWin32DesktopFallback() ? "Win32 native fallback active (cua-driver not installed)" : "cua-driver not found"}`
+      );
+    }
+    if (!visionReady) {
+      console.log("[gemini-local-master-hub] Vision inspect: disabled (set geminiApiKey / visionGeminiApiKey or visionFallbackUrl in config.json)");
+    }
   });
   if (!config.disableAdminConsole) {
     const adminPort = config.adminPort || (listenPort + 1);
@@ -4367,9 +4697,11 @@ if (IS_STDIO_MODE) {
         return { secretPath: nextSecretPath, masked: maskSecretPath(nextSecretPath) };
       },
       getOAuthStatus: () => oauth2.getStatus(),
-      rotatePin: () => oauth2.rotatePin(),
+      rotatePin: (note) => oauth2.rotatePin(note),
+      setPinNote: (note) => oauth2.setPinNote(note),
       revokeAllTokens: () => oauth2.revokeAllTokens(),
       revokeToken: (id) => oauth2.revokeTokenByHash(id),
+      updateTokenNote: (id, note) => oauth2.updateTokenNote(id, note),
       getAgents: () => Object.values(buildAgentRegistry().entries),
       setAgentEnabled: (id, enabled) => {
         const curAgents = (config.agents && typeof config.agents === "object") ? { ...config.agents } : {};
@@ -4377,6 +4709,18 @@ if (IS_STDIO_MODE) {
         updateConfigLive({ agents: curAgents });
       },
       readAuditRecent: (opts) => auditLogger.readRecent(opts),
+      getRuntimeOverview: () => ({
+        startedAt: HUB_STARTED_AT,
+        uptimeSec: Math.floor((Date.now() - HUB_STARTED_AT) / 1000),
+        memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        nodeVersion: process.version,
+        activeConnections: Array.from(activeConnections.values()),
+        recentClients: Array.from(recentClients.values())
+          .sort((a, b) => String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")))
+          .slice(0, 12),
+        totalHttpCalls,
+        totalAuthFailures
+      }),
       maskSecretPath
     });
   }

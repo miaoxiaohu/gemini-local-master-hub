@@ -636,18 +636,35 @@ export async function visionInspectGemini({
   imagePath,
   prompt,
   tmpDir,
-  model = "gemini-3.5-flash-lite",
+  model = "gemini-2.5-flash",
   maxDimension = 1280,
   crop = null,
   apiKey,
   fallbackUrl = "",
+  fallbackApiKey = "",
   fallbackModels
 }) {
-  const key = apiKey || process.env.GEMINI_API_KEY || "";
+  const key = String(
+    apiKey ||
+    process.env.VISION_GEMINI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    ""
+  ).trim();
+  const resolvedFallbackUrl = String(fallbackUrl || process.env.VISION_FALLBACK_URL || "").trim();
+  const resolvedFallbackApiKey = String(fallbackApiKey || process.env.VISION_FALLBACK_API_KEY || "").trim();
+
+  if (!key && !resolvedFallbackUrl) {
+    throw new Error(
+      "vision_inspect is not configured: no Gemini API key (config.visionGeminiApiKey / config.geminiApiKey / env GEMINI_API_KEY / GOOGLE_API_KEY) and no visionFallbackUrl found. Set one in hub/config.json or Admin Console (:28791)."
+    );
+  }
 
   let prepared = null;
   let bodyFile = null;
   let curlCfgFile = null;
+  let fbCurlCfgFile = null;
+  const curlExe = process.platform === "win32" ? "curl.exe" : "curl";
   try {
     prepared = await prepareImageForVision(imagePath, tmpDir, maxDimension, crop);
     const b64 = fs.readFileSync(prepared.jpegPath).toString("base64");
@@ -679,58 +696,86 @@ export async function visionInspectGemini({
     let primaryErr = null;
 
     if (key) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-        // Pass API key via curl config file header instead of CLI URL query string so it never leaks in process lists or error output
-        curlCfgFile = path.join(tmpDir, `vis_cfg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.cfg`);
-        const safeKeyHeader = String(key).replace(/[\r\n"\\]/g, "");
-        fs.writeFileSync(curlCfgFile, `header = "x-goog-api-key: ${safeKeyHeader}"\n`, { encoding: "utf8", mode: 0o600 });
-        const curlArgs = [
-          "-sS",
-          "-X", "POST",
-          "-H", "Content-Type: application/json",
-          "-K", curlCfgFile,
-          "--data-binary", `@${bodyFile}`,
-          "--max-time", "45"
-        ];
-        if (proxy) {
-          curlArgs.push("--proxy", proxy);
-        }
-        curlArgs.push(url);
+      // Pass API key via curl config file header instead of CLI URL query string so it never leaks in process lists or error output
+      curlCfgFile = path.join(tmpDir, `vis_cfg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.cfg`);
+      const safeKeyHeader = String(key).replace(/[\r\n"\\]/g, "");
+      fs.writeFileSync(curlCfgFile, `header = "x-goog-api-key: ${safeKeyHeader}"\n`, { encoding: "utf8", mode: 0o600 });
 
-        const { stdout } = await execFileAsync("curl.exe", curlArgs, { timeout: 50000 });
-        const resp = JSON.parse(stdout);
-        if (resp.error) {
-          throw new Error(`Gemini API error ${resp.error.code || ""}: ${resp.error.message || JSON.stringify(resp.error)}`);
-        }
-        answerText = (resp.candidates?.[0]?.content?.parts || [])
-          .map((p) => p.text || "")
-          .filter(Boolean)
-          .join("\n")
-          .trim();
-        if (!answerText) {
+      const candidateModels = [...new Set([
+        model,
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
+      ].filter(Boolean))];
+
+      for (const candidateModel of candidateModels) {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
+          const curlArgs = [
+            "-sS",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+            "-K", curlCfgFile,
+            "--data-binary", `@${bodyFile}`,
+            "--max-time", "45"
+          ];
+          if (proxy) {
+            curlArgs.push("--proxy", proxy);
+          }
+          curlArgs.push(url);
+
+          const { stdout } = await execFileAsync(curlExe, curlArgs, { timeout: 50000 });
+          const resp = JSON.parse(stdout);
+          if (resp.error) {
+            const errCode = Number(resp.error.code || 0);
+            const errStatus = String(resp.error.status || "");
+            const errMsg = resp.error.message || JSON.stringify(resp.error);
+            const apiErr = new Error(`Gemini API error ${errCode || ""} (${candidateModel}): ${errMsg}`);
+            primaryErr = apiErr;
+            // Auto-retry next stable model if requested model ID is not found on this API tier
+            if (errCode === 404 || errStatus === "NOT_FOUND" || /not found/i.test(errMsg)) {
+              continue;
+            }
+            break;
+          }
+          answerText = (resp.candidates?.[0]?.content?.parts || [])
+            .map((p) => p.text || "")
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+          if (answerText) {
+            usedModel = candidateModel;
+            primaryErr = null;
+            break;
+          }
           const blockReason = resp.promptFeedback?.blockReason;
           const finishReason = resp.candidates?.[0]?.finishReason;
           primaryErr = new Error(
-            `Empty primary vision response${blockReason ? ` (blockReason=${blockReason})` : ""}${finishReason ? ` (finishReason=${finishReason})` : ""}`
+            `Empty primary vision response (${candidateModel})${blockReason ? ` (blockReason=${blockReason})` : ""}${finishReason ? ` (finishReason=${finishReason})` : ""}`
           );
+          break;
+        } catch (err) {
+          const sanitizedMsg = String(err?.message || err).replace(/([?&]key=)[^&\s"']+/gi, "$1***");
+          primaryErr = new Error(sanitizedMsg);
+          break;
         }
-      } catch (err) {
-        const sanitizedMsg = String(err?.message || err).replace(/([?&]key=)[^&\s"']+/gi, "$1***");
-        primaryErr = new Error(sanitizedMsg);
       }
     } else {
       primaryErr = new Error("GEMINI_API_KEY not set");
     }
 
     // Optional fallback OpenAI-compatible vision endpoint (configured via config.json or VISION_FALLBACK_URL)
-    const resolvedFallbackUrl = (fallbackUrl || process.env.VISION_FALLBACK_URL || "").trim();
     if (!answerText && resolvedFallbackUrl) {
       const fbModels = Array.isArray(fallbackModels) && fallbackModels.length
         ? fallbackModels
         : (process.env.VISION_FALLBACK_MODELS ? process.env.VISION_FALLBACK_MODELS.split(",").map((s) => s.trim()).filter(Boolean) : ["Kimi-K2.5", "DeepSeek-V4-Flash"]);
       let lastFbErr = null;
       const isLocalFb = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(resolvedFallbackUrl);
+      if (resolvedFallbackApiKey && !isLocalFb && proxy) {
+        fbCurlCfgFile = path.join(tmpDir, `vis_fb_cfg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.cfg`);
+        const safeFbKey = resolvedFallbackApiKey.replace(/[\r\n"\\]/g, "");
+        fs.writeFileSync(fbCurlCfgFile, `header = "Authorization: Bearer ${safeFbKey}"\n`, { encoding: "utf8", mode: 0o600 });
+      }
       for (const fbModel of fbModels) {
         let fbBodyFile = null;
         try {
@@ -752,20 +797,26 @@ export async function visionInspectGemini({
           if (!isLocalFb && proxy) {
             fbBodyFile = path.join(tmpDir, `vis_fb_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.json`);
             fs.writeFileSync(fbBodyFile, fbPayload, "utf8");
-            const { stdout: fbStdout } = await execFileAsync("curl.exe", [
+            const fbArgs = [
               "-sS",
               "-X", "POST",
-              "-H", "Content-Type: application/json",
+              "-H", "Content-Type: application/json"
+            ];
+            if (fbCurlCfgFile) fbArgs.push("-K", fbCurlCfgFile);
+            fbArgs.push(
               "--data-binary", `@${fbBodyFile}`,
               "--max-time", "35",
               "--proxy", proxy,
               resolvedFallbackUrl
-            ], { timeout: 40000 });
+            );
+            const { stdout: fbStdout } = await execFileAsync(curlExe, fbArgs, { timeout: 40000 });
             fbJson = JSON.parse(fbStdout);
           } else {
+            const fbHeaders = { "Content-Type": "application/json" };
+            if (resolvedFallbackApiKey) fbHeaders["Authorization"] = `Bearer ${resolvedFallbackApiKey}`;
             const fbRes = await fetch(resolvedFallbackUrl, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: fbHeaders,
               body: fbPayload,
               signal: AbortSignal.timeout(35000)
             });
@@ -806,6 +857,7 @@ export async function visionInspectGemini({
     if (prepared?.jpegPath) fs.rmSync(prepared.jpegPath, { force: true });
     if (bodyFile) fs.rmSync(bodyFile, { force: true });
     if (curlCfgFile) fs.rmSync(curlCfgFile, { force: true });
+    if (fbCurlCfgFile) fs.rmSync(fbCurlCfgFile, { force: true });
   }
 }
 
@@ -1819,24 +1871,56 @@ export async function projectBootstrapSafe(projectDir, { memoryPath, sidecarPath
   return out;
 }
 
-export function pruneHubStorage({ auditLog, tasksDir, trashDir, spillDir, maxAuditBytes = 5 * 1024 * 1024, maxTasks = 100, maxTrashAgeDays = 14 } = {}) {
-  const report = { auditTrimmed: false, tasksRemoved: 0, trashRemoved: 0 };
+function trimFileTailInPlace(filePath, maxBytes, keepRatio = 0.4) {
   try {
-    if (auditLog && fs.existsSync(auditLog)) {
-      const st = fs.statSync(auditLog);
-      if (st.size > maxAuditBytes) {
-        const keepBytes = Math.floor(maxAuditBytes * 0.4);
-        const buf = fs.readFileSync(auditLog);
-        let slice = buf.subarray(buf.length - keepBytes);
-        const nlIdx = slice.indexOf(0x0a);
-        if (nlIdx >= 0 && nlIdx + 1 < slice.length) {
-          slice = slice.subarray(nlIdx + 1);
-        }
-        fs.writeFileSync(auditLog, slice);
-        report.auditTrimmed = true;
-      }
+    if (!filePath || !fs.existsSync(filePath)) return false;
+    const st = fs.statSync(filePath);
+    if (st.size <= maxBytes) return false;
+    const keepBytes = Math.max(4096, Math.floor(maxBytes * keepRatio));
+    const buf = fs.readFileSync(filePath);
+    let slice = buf.subarray(Math.max(0, buf.length - keepBytes));
+    const nlIdx = slice.indexOf(0x0a);
+    if (nlIdx >= 0 && nlIdx + 1 < slice.length) {
+      slice = slice.subarray(nlIdx + 1);
     }
-  } catch {}
+    fs.writeFileSync(filePath, slice);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function pruneHubStorage({
+  auditLog,
+  daemonLog,
+  receiptsLog,
+  tasksDir,
+  trashDir,
+  spillDir,
+  tmpCapturesDir,
+  maxAuditBytes = 5 * 1024 * 1024,
+  maxDaemonLogBytes = 2 * 1024 * 1024,
+  maxReceiptsBytes = 5 * 1024 * 1024,
+  maxTasks = 100,
+  maxTrashAgeDays = 14,
+  maxEditBackups = 40,
+  maxEditBackupAgeDays = 7,
+  maxTmpCaptureAgeHours = 24
+} = {}) {
+  const report = {
+    auditTrimmed: false,
+    daemonLogTrimmed: false,
+    receiptsTrimmed: false,
+    tasksRemoved: 0,
+    trashRemoved: 0,
+    editBackupsRemoved: 0,
+    tmpCapturesRemoved: 0,
+    spillsRemoved: 0
+  };
+
+  report.auditTrimmed = trimFileTailInPlace(auditLog, maxAuditBytes);
+  report.daemonLogTrimmed = trimFileTailInPlace(daemonLog, maxDaemonLogBytes);
+  report.receiptsTrimmed = trimFileTailInPlace(receiptsLog, maxReceiptsBytes);
 
   try {
     if (tasksDir && fs.existsSync(tasksDir)) {
@@ -1878,25 +1962,81 @@ export function pruneHubStorage({ auditLog, tasksDir, trashDir, spillDir, maxAud
     }
   } catch {}
 
-  report.editBackupsRemoved = 0;
-  report.spillsRemoved = 0;
-  const pruneOld = (dir, maxAgeDays, key) => {
-    try {
-      if (!dir || !fs.existsSync(dir)) return;
-      const cutoff = Date.now() - maxAgeDays * 86400 * 1000;
-      for (const name of fs.readdirSync(dir)) {
-        const full = path.join(dir, name);
+  // Prune edit_backups by BOTH age (maxEditBackupAgeDays) AND count cap (maxEditBackups pairs)
+  try {
+    if (EDIT_BACKUP_DIR && fs.existsSync(EDIT_BACKUP_DIR)) {
+      const cutoff = Date.now() - maxEditBackupAgeDays * 86400 * 1000;
+      const allNames = fs.readdirSync(EDIT_BACKUP_DIR);
+      const bakEntries = [];
+      const seenBak = new Set();
+      for (const name of allNames) {
+        if (!name.endsWith(".bak")) continue;
+        const full = path.join(EDIT_BACKUP_DIR, name);
+        try {
+          const st = fs.statSync(full);
+          bakEntries.push({ name, full, metaFull: `${full}.json`, mtime: st.mtimeMs });
+          seenBak.add(name);
+        } catch {}
+      }
+      bakEntries.sort((a, b) => b.mtime - a.mtime);
+      const keepLimit = Math.max(5, Number(maxEditBackups) || 40);
+      for (let i = 0; i < bakEntries.length; i++) {
+        const item = bakEntries[i];
+        if (i >= keepLimit || item.mtime < cutoff) {
+          try { fs.rmSync(item.full, { force: true }); report.editBackupsRemoved++; } catch {}
+          if (fs.existsSync(item.metaFull)) {
+            try { fs.rmSync(item.metaFull, { force: true }); report.editBackupsRemoved++; } catch {}
+          }
+          seenBak.delete(item.name);
+        }
+      }
+      // Clean orphan .bak.json metadata whose .bak file no longer exists
+      for (const name of allNames) {
+        if (name.endsWith(".bak.json")) {
+          const baseBak = name.slice(0, -5);
+          if (!seenBak.has(baseBak)) {
+            try { fs.rmSync(path.join(EDIT_BACKUP_DIR, name), { force: true }); report.editBackupsRemoved++; } catch {}
+          }
+        }
+      }
+    }
+  } catch {}
+
+  // Prune spill logs older than 2 days
+  try {
+    if (spillDir && fs.existsSync(spillDir)) {
+      const cutoff = Date.now() - 2 * 86400 * 1000;
+      for (const name of fs.readdirSync(spillDir)) {
+        const full = path.join(spillDir, name);
         try {
           if (fs.statSync(full).mtimeMs < cutoff) {
             fs.rmSync(full, { recursive: true, force: true });
-            report[key]++;
+            report.spillsRemoved++;
           }
         } catch {}
       }
-    } catch {}
-  };
-  pruneOld(EDIT_BACKUP_DIR, 7, "editBackupsRemoved");
-  pruneOld(spillDir, 2, "spillsRemoved");
+    }
+  } catch {}
+
+  // Prune stray temporary capture/script files directly inside tmp_captures (never touching spills/ or active <1h files)
+  try {
+    if (tmpCapturesDir && fs.existsSync(tmpCapturesDir)) {
+      const ageMs = Math.max(1, Number(maxTmpCaptureAgeHours) || 24) * 3600 * 1000;
+      const cutoff = Date.now() - ageMs;
+      const spillResolved = spillDir ? path.resolve(spillDir).toLowerCase() : "";
+      for (const name of fs.readdirSync(tmpCapturesDir)) {
+        const full = path.join(tmpCapturesDir, name);
+        if (spillResolved && path.resolve(full).toLowerCase() === spillResolved) continue;
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile() && st.mtimeMs < cutoff) {
+            fs.rmSync(full, { force: true });
+            report.tmpCapturesRemoved++;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
 
   return report;
 }

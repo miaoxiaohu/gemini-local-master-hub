@@ -111,7 +111,7 @@ function writeJson(res, status, obj, extraHeaders = {}) {
   res.end(JSON.stringify(obj));
 }
 
-function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, csrfToken, formAction, errorMsg = "", lockedUntil = 0, hiddenFields = {} }) {
+function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, csrfToken, formAction, errorMsg = "", lockedUntil = 0, userNote = "", hiddenFields = {} }) {
   const hiddenInputs = Object.entries(hiddenFields)
     .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
     .join("\n");
@@ -124,29 +124,31 @@ function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/icon.png">
 <title>Authorize Connection — Gemini Local Master Hub</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b1020; color: #e5e7eb; display: grid; place-items: center; min-height: 100vh; padding: 20px; }
-  .card { width: 100%; max-width: 460px; background: #131a2e; border: 1px solid #263252; border-radius: 16px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
-  .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #93c5fd; background: rgba(59,130,246,.15); border: 1px solid rgba(59,130,246,.35); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px; }
-  h1 { margin: 0 0 8px; font-size: 20px; color: #f8fafc; }
-  p.sub { margin: 0 0 18px; font-size: 13px; color: #94a3b8; line-height: 1.5; }
-  .meta { background: #0e1424; border: 1px solid #1f2a44; border-radius: 10px; padding: 12px 14px; font-size: 13px; margin-bottom: 18px; }
+  :root { color-scheme: light; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: linear-gradient(135deg, #f4f5f7 0%, #eaedf7 100%); color: #32325d; display: grid; place-items: center; min-height: 100vh; padding: 20px; }
+  .card { width: 100%; max-width: 460px; background: #ffffff; border: 1px solid #e9ecef; border-radius: 12px; padding: 28px; box-shadow: 0 0 2rem 0 rgba(136,152,170,.18); }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #5e72e4; background: rgba(94,114,228,.12); border: 1px solid rgba(94,114,228,.25); padding: 4px 10px; border-radius: 999px; margin-bottom: 12px; }
+  h1 { margin: 0 0 8px; font-size: 20px; color: #32325d; }
+  p.sub { margin: 0 0 18px; font-size: 13px; color: #525f7f; line-height: 1.55; }
+  .meta { background: #f7fafc; border: 1px solid #e9ecef; border-radius: 8px; padding: 12px 14px; font-size: 13px; margin-bottom: 18px; }
   .meta div { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
-  .meta span.k { color: #94a3b8; }
-  .meta span.v { color: #f1f5f9; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; text-align: right; }
-  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; color: #cbd5e1; }
-  input[type=text] { width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 18px; letter-spacing: 2px; text-transform: uppercase; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: #0b1020; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; outline: none; }
-  input[type=text]:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(96,165,250,.2); }
-  .err { background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.4); color: #fca5a5; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
+  .meta span.k { color: #8898aa; }
+  .meta span.v { color: #32325d; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; text-align: right; font-weight: 600; }
+  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: #525f7f; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 11px 14px; font-size: 15px; background: #ffffff; color: #32325d; border: 1px solid #cad1d7; border-radius: 8px; outline: none; transition: border-color .15s, box-shadow .15s; }
+  input.pin-input { font-size: 18px; letter-spacing: 2px; text-transform: uppercase; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; margin-bottom: 14px; }
+  input[type=text]:focus { border-color: #5e72e4; box-shadow: 0 0 0 3px rgba(94,114,228,.16); }
+  .err { background: rgba(245,54,92,.1); border: 1px solid rgba(245,54,92,.35); color: #f5365c; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
   .actions { display: flex; gap: 10px; margin-top: 18px; }
-  button { flex: 1; padding: 11px 14px; border-radius: 10px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; }
-  button.approve { background: #2563eb; color: #fff; }
-  button.approve:hover { background: #1d4ed8; }
-  button.deny { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }
-  button.deny:hover { background: #334155; }
-  .hint { margin-top: 14px; font-size: 12px; color: #64748b; line-height: 1.5; }
+  button { flex: 1; padding: 11px 14px; border-radius: 8px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; transition: transform .1s, box-shadow .15s; }
+  button.approve { background: #5e72e4; color: #fff; box-shadow: 0 4px 6px rgba(50,50,93,.11), 0 1px 3px rgba(0,0,0,.08); }
+  button.approve:hover { background: #4d61d8; transform: translateY(-1px); }
+  button.deny { background: #f4f5f7; color: #525f7f; border: 1px solid #dee2e6; }
+  button.deny:hover { background: #e9ecef; }
+  .hint { margin-top: 14px; font-size: 12px; color: #8898aa; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -164,7 +166,9 @@ function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, 
       ${hiddenInputs}
       <input type="hidden" name="_csrf" value="${escapeHtml(csrfToken)}">
       <label for="pin">One-Time Approval PIN (XXXX-XXXX-XXXX)</label>
-      <input id="pin" name="pin" type="text" autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-2345" autofocus>
+      <input class="pin-input" id="pin" name="pin" type="text" autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-2345" autofocus>
+      <label for="user_note">用户备注 / 设备标识 (Optional User Note)</label>
+      <input id="user_note" name="user_note" type="text" maxlength="80" autocomplete="off" placeholder="例如：手机 Gemini / 办公室电脑" value="${escapeHtml(userNote)}">
       <div class="actions">
         <button class="deny" type="submit" name="decision" value="deny">Deny</button>
         <button class="approve" type="submit" name="decision" value="approve">Approve Connection</button>
@@ -206,20 +210,27 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
 
   // One-time PIN state (plaintext held strictly in memory; scrypt hash used for constant-time verify)
   let currentPin = "";
+  let pinNote = "";
   let pinSalt = "";
   let pinHash = "";
   let pinCreatedAt = 0;
   let pinFailures = 0;
   let pinLockedUntil = 0;
 
-  function rotatePin() {
+  function rotatePin(nextNote = "") {
     currentPin = generateFormattedPin();
+    pinNote = String(nextNote || "").trim().slice(0, 80);
     pinSalt = crypto.randomBytes(16).toString("hex");
     pinHash = hashPin(normalizePin(currentPin), pinSalt);
     pinCreatedAt = Date.now();
     pinFailures = 0;
     pinLockedUntil = 0;
     return currentPin;
+  }
+
+  function setPinNote(note) {
+    pinNote = String(note || "").trim().slice(0, 80);
+    return pinNote;
   }
 
   rotatePin();
@@ -308,6 +319,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       ok: true,
       client_id: rec.client_id,
       client_name: rec.client_name,
+      userNote: rec.userNote || "",
       scope: rec.scope || "mcp:tools",
       tokenHash: hash
     };
@@ -332,6 +344,16 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     return true;
   }
 
+  function updateTokenNote(prefixOrHash, note) {
+    const key = Object.keys(state.tokens).find((h) => h === prefixOrHash || h.startsWith(prefixOrHash));
+    if (!key) return { ok: false };
+    const cleanNote = String(note || "").trim().slice(0, 80);
+    state.tokens[key].userNote = cleanNote;
+    saveState();
+    onAudit("oauth_token_note_updated", { tokenHashPrefix: key.slice(0, 12), hasNote: Boolean(cleanNote) });
+    return { ok: true, userNote: cleanNote };
+  }
+
   function getStatus() {
     pruneEphemeral();
     const now = Date.now();
@@ -341,6 +363,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         id: t.accessHash.slice(0, 12),
         client_id: t.client_id,
         client_name: t.client_name || t.client_id,
+        userNote: t.userNote || "",
         scope: t.scope,
         createdAt: t.createdAt,
         expiresAt: new Date(t.expiresAt).toISOString(),
@@ -348,6 +371,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       }));
     return {
       pin: currentPin,
+      pinNote,
       pinCreatedAt: new Date(pinCreatedAt).toISOString(),
       pinLocked: pinLockedUntil > now,
       pinLockRemainingSec: pinLockedUntil > now ? Math.ceil((pinLockedUntil - now) / 1000) : 0,
@@ -379,7 +403,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         authorization_servers: [origin],
         bearer_methods_supported: ["header"],
         scopes_supported: ["mcp:tools"],
-        resource_name: "Gemini Local Master Hub"
+        resource_name: "Gemini Local Master Hub",
+        logo_uri: `${origin}/icon.png`
       });
       return true;
     }
@@ -395,7 +420,8 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: ["mcp:tools"]
+        scopes_supported: ["mcp:tools"],
+        logo_uri: `${origin}/icon.png`
       });
       return true;
     }
@@ -504,6 +530,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         csrfToken,
         formAction: "/oauth/authorize",
         lockedUntil: pinLockedUntil,
+        userNote: pinNote,
         hiddenFields: {
           response_type: responseType,
           client_id: clientId,
@@ -519,7 +546,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
       });
       res.end(html);
       return true;
@@ -538,6 +565,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       const stateParam = form.get("state") || "";
       const resource = form.get("resource") || `${origin}/mcp`;
       const submittedPin = form.get("pin") || "";
+      const submittedNote = String(form.get("user_note") || "").trim().slice(0, 80);
 
       const vUri = validateRedirectUri(redirectUri, getAllowedRedirectHosts());
       if (!vUri.ok) {
@@ -565,8 +593,39 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         for (const [k, v] of Object.entries(params)) {
           if (v !== undefined && v !== "") dest.searchParams.set(k, v);
         }
-        res.writeHead(302, { Location: dest.toString(), "Cache-Control": "no-store" });
-        res.end();
+        const destStr = dest.toString();
+        const isErr = Boolean(params.error);
+        const titleTxt = isErr ? "已拒绝授权，正在返回客户端…" : "✅ 授权已批准，正在返回客户端…";
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        });
+        res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url=${escapeHtml(destStr)}">
+<title>${escapeHtml(titleTxt)}</title>
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: linear-gradient(135deg, #f4f5f7 0%, #eaedf7 100%); color: #32325d; display: grid; place-items: center; min-height: 100vh; padding: 20px; }
+  .card { width: 100%; max-width: 420px; background: #fff; border: 1px solid #e9ecef; border-radius: 12px; padding: 28px; text-align: center; box-shadow: 0 0 2rem 0 rgba(136,152,170,.18); }
+  h1 { margin: 0 0 10px; font-size: 18px; color: #32325d; }
+  p { margin: 0 0 18px; font-size: 13px; color: #525f7f; line-height: 1.5; }
+  a.btn { display: inline-block; padding: 10px 18px; border-radius: 8px; background: #5e72e4; color: #fff; text-decoration: none; font-size: 14px; font-weight: 600; box-shadow: 0 4px 6px rgba(50,50,93,.11); }
+  a.btn:hover { background: #4d61d8; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(titleTxt)}</h1>
+    <p>正在跳转回 ${escapeHtml(vUri.url.hostname)} 完成回调，请稍候。</p>
+    <a class="btn" href="${escapeHtml(destStr)}">如未自动跳转，请点击此处继续</a>
+  </div>
+</body>
+</html>`);
       };
 
       if (decision !== "approve") {
@@ -579,7 +638,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       if (pinLockedUntil > Date.now()) {
         const nextCsrf = crypto.randomBytes(24).toString("hex");
         formCsrfTokens.set(nextCsrf, Date.now() + 10 * 60 * 1000);
-        res.writeHead(429, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.writeHead(429, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
@@ -589,6 +653,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
           csrfToken: nextCsrf,
           formAction: "/oauth/authorize",
           lockedUntil: pinLockedUntil,
+          userNote: submittedNote || pinNote,
           hiddenFields: { response_type: "code", client_id: clientId, redirect_uri: redirectUri, code_challenge: codeChallenge, code_challenge_method: codeChallengeMethod, scope, state: stateParam, resource }
         }));
         return true;
@@ -604,7 +669,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         onAudit("oauth_pin_failed", { client_id: clientId, locked: pinLockedUntil > Date.now() }, { ok: false });
         const nextCsrf = crypto.randomBytes(24).toString("hex");
         formCsrfTokens.set(nextCsrf, Date.now() + 10 * 60 * 1000);
-        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.writeHead(403, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
@@ -615,17 +685,20 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
           formAction: "/oauth/authorize",
           errorMsg: "Invalid approval PIN. Check your local terminal or Admin Console and try again.",
           lockedUntil: pinLockedUntil,
+          userNote: submittedNote || pinNote,
           hiddenFields: { response_type: "code", client_id: clientId, redirect_uri: redirectUri, code_challenge: codeChallenge, code_challenge_method: codeChallengeMethod, scope, state: stateParam, resource }
         }));
         return true;
       }
 
-      // Approved! Immediately rotate one-time PIN so it can never be reused
+      // Approved! Capture effective user note before rotating the one-time PIN
+      const effectiveNote = submittedNote || pinNote;
       rotatePin();
       const code = `gmh_code_${crypto.randomBytes(24).toString("base64url")}`;
       authCodes.set(code, {
         client_id: clientId,
         client_name: client?.client_name || clientId,
+        userNote: effectiveNote,
         redirect_uri: redirectUri,
         code_challenge: codeChallenge,
         code_challenge_method: codeChallengeMethod,
@@ -633,7 +706,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         resource,
         expiresAt: Date.now() + AUTH_CODE_TTL_MS
       });
-      onAudit("oauth_approved", { client_id: clientId, redirectHost: vUri.url.hostname, scope });
+      onAudit("oauth_approved", { client_id: clientId, redirectHost: vUri.url.hostname, scope, userNote: effectiveNote });
       redirectWith({ code, state: stateParam });
       return true;
     }
@@ -696,6 +769,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
           refreshHash,
           client_id: rec.client_id,
           client_name: rec.client_name,
+          userNote: rec.userNote || "",
           scope: rec.scope || "mcp:tools",
           resource: rec.resource,
           createdAt: new Date(now).toISOString(),
@@ -786,9 +860,11 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     statePath,
     getPin: () => currentPin,
     rotatePin,
+    setPinNote,
     verifyBearerToken,
     revokeAllTokens,
     revokeTokenByHash,
+    updateTokenNote,
     getStatus,
     sendWwwAuthenticate401,
     handleOAuthHttp

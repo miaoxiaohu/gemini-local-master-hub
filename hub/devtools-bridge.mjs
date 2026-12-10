@@ -5,37 +5,74 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const HOME_DIR = process.env.USERPROFILE || process.env.HOME || "";
+const LOCAL_APPDATA = process.env.LOCALAPPDATA || (HOME_DIR ? path.join(HOME_DIR, "AppData", "Local") : "");
+const APPDATA_DIR = process.env.APPDATA || (HOME_DIR ? path.join(HOME_DIR, "AppData", "Roaming") : "");
+const HUB_DIR = path.resolve(import.meta.dirname);
 const DEFAULT_USER_DATA_DIR = path.join(HOME_DIR || os.tmpdir(), ".cache", "gemini-hub-chrome-profile");
-const DEFAULT_DEVTOOLS_SCRIPT = HOME_DIR
-  ? path.join(
-      HOME_DIR,
-      ".gemini",
-      "config",
-      "mcp-chrome-devtools",
-      "node_modules",
-      "chrome-devtools-mcp",
-      "out",
-      "Default",
-      "gen",
-      "src",
-      "bin",
-      "chrome-devtools-mcp.js"
-    )
-  : "";
+
+function getDevtoolsScriptCandidates() {
+  const list = [];
+  if (HOME_DIR) {
+    list.push(
+      path.join(HOME_DIR, ".gemini", "config", "mcp-chrome-devtools", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js"),
+      path.join(HOME_DIR, ".gemini", "config", "mcp-chrome-devtools", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js")
+    );
+  }
+  list.push(
+    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
+    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
+  );
+  if (APPDATA_DIR) {
+    list.push(
+      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
+      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
+    );
+  }
+  return list;
+}
+
+function findDefaultDevtoolsScript() {
+  const candidates = getDevtoolsScriptCandidates();
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0] || "";
+}
+
+export function findLocalChromeExecutable(preferredPath = "") {
+  const preferred = String(preferredPath || "").trim();
+  if (preferred && fs.existsSync(preferred)) return preferred;
+  const candidates = process.platform === "win32"
+    ? [
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        LOCAL_APPDATA ? path.join(LOCAL_APPDATA, "Google", "Chrome", "Application", "chrome.exe") : ""
+      ]
+    : process.platform === "darwin"
+      ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+      : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  return candidates.filter(Boolean).find((p) => fs.existsSync(p)) || "";
+}
+
+function normalizeChromeChannel(raw) {
+  const v = String(raw || "").trim().toLowerCase();
+  if (!v) return "";
+  if (v === "chrome" || v === "google-chrome" || v === "google chrome") return "stable";
+  return v;
+}
 
 let client = null;
 let transport = null;
 let connectingPromise = null;
 let connectedVersion = null;
-let configuredScript = DEFAULT_DEVTOOLS_SCRIPT;
+let configuredScript = findDefaultDevtoolsScript();
 let configuredNode = process.execPath || "node";
 let configuredBrowserUrl = "auto";
 let configuredWsEndpoint = "";
 let configuredAutoConnect = false;
-let configuredChannel = "";
+let configuredChannel = "stable";
+let configuredExecutablePath = findLocalChromeExecutable();
 let configuredFallbackToLaunch = true;
 let configuredUserDataDir = DEFAULT_USER_DATA_DIR;
 let configuredIsolated = false;
+let configuredPageIdRouting = false;
 let activeAttachMode = "disconnected";
 let activeAttachedUrl = null;
 let recentStderr = "";
@@ -43,7 +80,9 @@ let recentStderr = "";
 export function configureDevtoolsBridge(scriptPathOrOpts, nodeExe) {
   if (scriptPathOrOpts && typeof scriptPathOrOpts === "object") {
     const o = scriptPathOrOpts;
-    if (typeof o.scriptPath === "string" && o.scriptPath.trim()) configuredScript = o.scriptPath.trim();
+    if (typeof o.scriptPath === "string") {
+      configuredScript = o.scriptPath.trim() || findDefaultDevtoolsScript();
+    }
     if (typeof o.nodeExe === "string" && o.nodeExe.trim()) configuredNode = o.nodeExe.trim();
     if (typeof o.wsEndpoint === "string") {
       configuredWsEndpoint = o.wsEndpoint.trim();
@@ -53,12 +92,18 @@ export function configureDevtoolsBridge(scriptPathOrOpts, nodeExe) {
     }
     if (typeof o.browserUrl === "string") configuredBrowserUrl = o.browserUrl.trim();
     if (typeof o.autoConnect === "boolean") configuredAutoConnect = o.autoConnect;
-    if (typeof o.channel === "string") configuredChannel = o.channel.trim();
+    if (typeof o.channel === "string") configuredChannel = normalizeChromeChannel(o.channel) || "stable";
+    if (typeof o.executablePath === "string") {
+      configuredExecutablePath = findLocalChromeExecutable(o.executablePath);
+    } else if (!configuredExecutablePath) {
+      configuredExecutablePath = findLocalChromeExecutable();
+    }
     if (typeof o.fallbackToLaunch === "boolean") configuredFallbackToLaunch = o.fallbackToLaunch;
     if (typeof o.userDataDir === "string") {
       configuredUserDataDir = o.userDataDir.trim() || DEFAULT_USER_DATA_DIR;
     }
     if (typeof o.isolated === "boolean") configuredIsolated = o.isolated;
+    if (typeof o.pageIdRouting === "boolean") configuredPageIdRouting = o.pageIdRouting;
     return;
   }
   if (typeof scriptPathOrOpts === "string" && scriptPathOrOpts.trim()) {
@@ -70,9 +115,16 @@ export function configureDevtoolsBridge(scriptPathOrOpts, nodeExe) {
 }
 
 export function getDevtoolsStatus() {
+  const effectiveScript = (configuredScript && fs.existsSync(configuredScript))
+    ? configuredScript
+    : findDefaultDevtoolsScript();
+  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath);
   return {
-    scriptPath: configuredScript,
-    scriptExists: Boolean(configuredScript) && fs.existsSync(configuredScript),
+    scriptPath: effectiveScript,
+    scriptExists: Boolean(effectiveScript) && fs.existsSync(effectiveScript),
+    chromePath: effectiveChrome,
+    chromeExists: Boolean(effectiveChrome) && fs.existsSync(effectiveChrome),
+    configuredChannel,
     connected: Boolean(client),
     serverVersion: connectedVersion,
     attachMode: activeAttachMode,
@@ -115,7 +167,10 @@ async function probeChromeDebugUrl(browserUrl, timeoutMs = 500) {
 }
 
 async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
-  const args = [configuredScript];
+  const args = [configuredScript, "--no-usage-statistics"];
+  if (!configuredPageIdRouting) {
+    args.push("--no-page-id-routing");
+  }
 
   if (!forceIsolated && configuredWsEndpoint) {
     args.push("--wsEndpoint", configuredWsEndpoint);
@@ -147,7 +202,10 @@ async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
     return { args, attachMode: "autoConnect", attachedUrl: null };
   }
 
-  if (configuredChannel) {
+  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath);
+  if (effectiveChrome && (!configuredChannel || configuredChannel === "stable")) {
+    args.push("--executablePath", effectiveChrome);
+  } else if (configuredChannel) {
     args.push("--channel", configuredChannel);
   }
   if (forceIsolated || configuredIsolated) {
@@ -169,7 +227,15 @@ async function ensureConnected({ forceIsolated = false } = {}) {
 
   connectingPromise = (async () => {
     if (!configuredScript || !fs.existsSync(configuredScript)) {
-      throw new Error(`chrome-devtools-mcp script not found at: ${configuredScript}. Configure chromeDevtoolsScript in config.json.`);
+      const autoFound = findDefaultDevtoolsScript();
+      if (autoFound && fs.existsSync(autoFound)) {
+        configuredScript = autoFound;
+      }
+    }
+    if (!configuredScript || !fs.existsSync(configuredScript)) {
+      throw new Error(
+        `chrome-devtools-mcp script not found (checked: ${configuredScript}). Install via "npm install -g chrome-devtools-mcp" or "cd hub && npm install chrome-devtools-mcp", or set chromeDevtoolsScript in hub/config.json.`
+      );
     }
 
     const { args, attachMode, attachedUrl } = await resolveDevtoolsArgs({ forceIsolated });

@@ -141,6 +141,45 @@ test("runtime-tracker: records per-user realtime & hourly callSeries buckets acc
     assert.equal(hydrated.callSeries.hourly.series[0].total, 2);
     assert.equal(hydrated.callSeries.realtime.series.length, 1);
     assert.equal(hydrated.callSeries.realtime.series[0].total, 1);
+
+    // Verify audit.jsonl entries without userNote merge cleanly with active OAuth userNote
+    // and system audit lines without principal do not create a phantom SecretPath curve
+    const linesNoNote = [
+      JSON.stringify({ ts: nowIso, tool: "read_file", principal: "oauth:Google" }),
+      JSON.stringify({ ts: tenMinAgoIso, tool: "list_dir", principal: "oauth:Google" }),
+      JSON.stringify({ ts: nowIso, event: "oauth_approved", detail: "system event without principal" })
+    ].join("\n") + "\n";
+    fs.writeFileSync(path.join(tmpDir, "audit.jsonl"), linesNoNote, "utf8");
+
+    const trackerWithOAuth = createRuntimeTracker({
+      dataDir: tmpDir,
+      getOAuthStatus: () => ({ activeTokens: [{ client_name: "Google", userNote: "主账号" }] })
+    });
+    const cLive = trackerWithOAuth.beginRequest({
+      principal: "oauth:Google",
+      userNote: "主账号",
+      ip: "127.0.0.1",
+      body: { method: "tools/call", params: { name: "git_inspect" } }
+    });
+    trackerWithOAuth.endRequest(cLive);
+    const ovMerged = trackerWithOAuth.getOverview();
+    assert.equal(ovMerged.callSeries.hourly.series.length, 1);
+    assert.equal(ovMerged.callSeries.hourly.series[0].user, "主账号");
+    assert.equal(ovMerged.callSeries.hourly.series[0].total, 3);
+
+    // Verify dynamic merge fallback even when getOAuthStatus is omitted
+    const trackerFallback = createRuntimeTracker({ dataDir: tmpDir });
+    const cLive2 = trackerFallback.beginRequest({
+      principal: "oauth:Google",
+      userNote: "主账号",
+      ip: "127.0.0.1",
+      body: { method: "tools/call", params: { name: "git_inspect" } }
+    });
+    trackerFallback.endRequest(cLive2);
+    const ovFallback = trackerFallback.getOverview();
+    assert.equal(ovFallback.callSeries.hourly.series.length, 1);
+    assert.equal(ovFallback.callSeries.hourly.series[0].user, "主账号");
+    assert.equal(ovFallback.callSeries.hourly.series[0].total, 3);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -3399,7 +3399,7 @@ function resolveEffectiveAuthMode(cfg = config) {
   return String(cfg?.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
 }
 
-const runtimeTracker = createRuntimeTracker({ dataDir: DATA_DIR });
+const runtimeTracker = createRuntimeTracker({ dataDir: DATA_DIR, getOAuthStatus: () => oauth2.getStatus() });
 
 const httpServer = http.createServer(async (req, res) => {
   let url;

@@ -7,7 +7,7 @@ import path from "node:path";
  * Supports hydrating the last 60 minutes of call history from audit.jsonl on startup.
  * Isolated from hub/server.mjs to keep upstream merges conflict-free.
  */
-export function createRuntimeTracker({ dataDir = "" } = {}) {
+export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {}) {
   const startedAt = Date.now();
   const activeConnections = new Map();
   const recentClients = new Map();
@@ -57,6 +57,49 @@ export function createRuntimeTracker({ dataDir = "" } = {}) {
     }
   }
 
+  // Track bare labels hydrated from audit.jsonl without an explicit userNote
+  // so that if a live call arrives with a userNote for the same OAuth principal
+  // (and no unambiguous mapping was available at startup), we can merge cleanly.
+  const hydratedBareLabels = new Set();
+
+  function buildOAuthNoteLookup() {
+    const byClient = new Map();
+    if (typeof getOAuthStatus !== "function") return byClient;
+    try {
+      const status = getOAuthStatus();
+      const tokens = Array.isArray(status?.activeTokens) ? status.activeTokens : [];
+      for (const t of tokens) {
+        const note = String(t?.userNote || "").trim();
+        if (!note) continue;
+        const keys = new Set();
+        if (t?.client_name) keys.add(String(t.client_name).trim());
+        if (t?.client_id) keys.add(String(t.client_id).trim());
+        for (const k of keys) {
+          if (!byClient.has(k)) byClient.set(k, new Set());
+          byClient.get(k).add(note);
+        }
+      }
+    } catch {
+      // Ignore lookup errors
+    }
+    return byClient;
+  }
+
+  function mergeSeriesStore(store, fromLabel, toLabel) {
+    if (!fromLabel || !toLabel || fromLabel === toLabel) return;
+    const fromMap = store.get(fromLabel);
+    if (!fromMap) return;
+    let toMap = store.get(toLabel);
+    if (!toMap) {
+      toMap = new Map();
+      store.set(toLabel, toMap);
+    }
+    for (const [ts, count] of fromMap.entries()) {
+      toMap.set(ts, (toMap.get(ts) || 0) + count);
+    }
+    store.delete(fromLabel);
+  }
+
   function hydrateFromAuditLog() {
     if (!dataDir) return;
     const auditFile = path.join(dataDir, "audit.jsonl");
@@ -78,13 +121,28 @@ export function createRuntimeTracker({ dataDir = "" } = {}) {
       if (startPos > 0) lines.shift(); // Drop potentially truncated first line
       const nowMs = Date.now();
       const hourCutoff = nowMs - (HR_POINTS + 1) * HR_BUCKET_MS;
+      const oauthNotesByClient = buildOAuthNoteLookup();
       for (const line of lines) {
         if (!line || line[0] !== "{") continue;
         let rec;
         try { rec = JSON.parse(line); } catch { continue; }
         const tsMs = Date.parse(rec.ts || "");
         if (!Number.isFinite(tsMs) || tsMs < hourCutoff || tsMs > nowMs + 60_000) continue;
-        const userLabel = resolveUserLabel(rec.principal || rec.clientId || "legacy", rec.userNote || "");
+        // Skip system/lifecycle audit entries without an authenticated caller principal
+        const rawPrincipal = String(rec.principal || rec.clientId || "").trim();
+        if (!rawPrincipal) continue;
+        let effectiveNote = String(rec.userNote || "").trim();
+        if (!effectiveNote && rawPrincipal.startsWith("oauth:")) {
+          const clientKey = rawPrincipal.slice(6).trim();
+          const matchedNotes = oauthNotesByClient.get(clientKey);
+          if (matchedNotes && matchedNotes.size === 1) {
+            effectiveNote = matchedNotes.values().next().value;
+          }
+        }
+        const userLabel = resolveUserLabel(rawPrincipal, effectiveNote);
+        if (!effectiveNote && rawPrincipal.startsWith("oauth:")) {
+          hydratedBareLabels.add(userLabel);
+        }
         incrementSeries(realtimeBuckets, userLabel, tsMs, RT_BUCKET_MS, RT_POINTS, nowMs);
         incrementSeries(hourlyBuckets, userLabel, tsMs, HR_BUCKET_MS, HR_POINTS, nowMs);
       }
@@ -168,6 +226,16 @@ export function createRuntimeTracker({ dataDir = "" } = {}) {
     const connId = `c_${nextConnSeq++}`;
     totalHttpCalls += 1;
     const userLabel = resolveUserLabel(principal, userNote);
+    if (userNote && String(principal || "").startsWith("oauth:")) {
+      const bareLabel = resolveUserLabel(principal, "");
+      if (bareLabel !== userLabel && hydratedBareLabels.has(bareLabel)) {
+        mergeSeriesStore(realtimeBuckets, bareLabel, userLabel);
+        mergeSeriesStore(hourlyBuckets, bareLabel, userLabel);
+        hydratedBareLabels.delete(bareLabel);
+      }
+    } else if (!userNote && hydratedBareLabels.has(userLabel)) {
+      hydratedBareLabels.delete(userLabel);
+    }
     incrementSeries(realtimeBuckets, userLabel, nowMs, RT_BUCKET_MS, RT_POINTS, nowMs);
     incrementSeries(hourlyBuckets, userLabel, nowMs, HR_BUCKET_MS, HR_POINTS, nowMs);
     activeConnections.set(connId, {

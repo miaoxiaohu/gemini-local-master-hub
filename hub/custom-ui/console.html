@@ -285,7 +285,7 @@
           <div class="kpi-icon c3">🔌</div>
         </div>
         <div class="kpi-card">
-          <div><div class="kpi-label" data-i18n="kpiCalls">近期调用统计</div><div class="kpi-val" id="kpiCallsVal">0</div><div class="row-desc" id="kpiCallsSub">-</div></div>
+          <div><div class="kpi-label" data-i18n="kpiCalls">今日调用统计</div><div class="kpi-val" id="kpiCallsVal">0</div><div class="row-desc" id="kpiCallsSub">-</div></div>
           <div class="kpi-icon c4">⚡</div>
         </div>
         <div class="kpi-card">
@@ -298,13 +298,14 @@
       <div class="card chart-card" data-group="overview">
         <h2>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span data-i18n="ovChartTitle">不同用户实时调用曲线</span>
+            <span data-i18n="ovChartTitle">不同用户调用曲线</span>
             <span class="tag note" id="ovChartUserCount">0 users</span>
           </div>
           <div class="chart-head-right">
             <div class="seg-group" id="chartRangeGroup">
-              <button type="button" class="seg-btn active" data-chart-range="realtime" data-i18n="chartRangeRt">实时 5分钟 (10s)</button>
+              <button type="button" class="seg-btn active" data-chart-range="today" data-i18n="chartRangeToday">今日 (15m)</button>
               <button type="button" class="seg-btn" data-chart-range="hourly" data-i18n="chartRangeHr">近 1 小时 (1m)</button>
+              <button type="button" class="seg-btn" data-chart-range="realtime" data-i18n="chartRangeRt">实时 5分钟 (10s)</button>
             </div>
           </div>
         </h2>
@@ -585,10 +586,11 @@ const I18N = {
     refresh: "刷新",
     kpiUptime: "服务运行",
     kpiConn: "实时连接 / 设备",
-    kpiCalls: "近期调用统计",
+    kpiCalls: "今日调用统计",
     kpiResp: "平均响应 / 鉴权",
     ovSysTitle: "系统与安全状态",
-    ovChartTitle: "不同用户实时调用曲线",
+    ovChartTitle: "不同用户调用曲线",
+    chartRangeToday: "今日 (15m)",
     chartRangeRt: "实时 5分钟 (10s)",
     chartRangeHr: "近 1 小时 (1m)",
     goSecurity: "前往安全策略 →",
@@ -596,7 +598,7 @@ const I18N = {
     goAccess: "管理门禁 →",
     ovInflight: "进行中的 MCP 请求",
     ovRecentClients: "最近活跃客户端 / 已授权设备",
-    ovTopToolsTitle: "热门工具调用排行（最近 200 次）",
+    ovTopToolsTitle: "今日热门工具排行 (Top 6)",
     ovRecentCallsTitle: "最新实时调用流（最新 10 条）",
     goAudit: "查看完整日志 →",
     endpointsTitle: "MCP 接入端点与穿透",
@@ -658,10 +660,11 @@ const I18N = {
     refresh: "Refresh",
     kpiUptime: "Uptime",
     kpiConn: "Live Conn / Devices",
-    kpiCalls: "Recent Calls",
+    kpiCalls: "Today's Calls",
     kpiResp: "Avg Latency / Auth",
     ovSysTitle: "System & Security Status",
-    ovChartTitle: "Live Per-User Call Curve",
+    ovChartTitle: "Per-User Call Curve",
+    chartRangeToday: "Today (15m)",
     chartRangeRt: "Live 5m (10s)",
     chartRangeHr: "Last 60m (1m)",
     goSecurity: "Security Policy →",
@@ -669,7 +672,7 @@ const I18N = {
     goAccess: "Manage Access →",
     ovInflight: "In-Flight MCP Requests",
     ovRecentClients: "Recent Active Clients / Authorized Devices",
-    ovTopToolsTitle: "Top Tools (Last 200 Calls)",
+    ovTopToolsTitle: "Today's Top Tools (Top 6)",
     ovRecentCallsTitle: "Latest Live Calls (Last 10)",
     goAudit: "Full Audit Log →",
     endpointsTitle: "MCP Endpoints & Tunnel",
@@ -1081,7 +1084,7 @@ async function refreshOverview() {
   }
 
   const topTools = cs.topTools || [];
-  document.getElementById("ovTopToolsSummary").textContent = (LANG === "zh" ? "总计 " : "Total ") + totalCalls + (LANG === "zh" ? " 次调用" : " calls");
+  document.getElementById("ovTopToolsSummary").textContent = (LANG === "zh" ? "今日总计 " : "Today: ") + totalCalls + (LANG === "zh" ? " 次调用" : " calls");
   const topEl = document.getElementById("ovTopToolsList");
   if (!topTools.length) {
     topEl.innerHTML = '<div class="row-desc">' + (LANG === "zh" ? "暂无工具调用统计。" : "No tool call statistics yet.") + '</div>';
@@ -1100,7 +1103,7 @@ async function refreshOverview() {
 }
 
 const CHART_COLORS = ["#5e72e4", "#2dce89", "#fb6340", "#11cdef", "#f5365c", "#8965e0", "#f3a4b5", "#f59e0b", "#64748b"];
-let CHART_RANGE = "realtime";
+let CHART_RANGE = "today";
 let LAST_CALL_SERIES = null;
 const HIDDEN_CHART_USERS = new Set();
 

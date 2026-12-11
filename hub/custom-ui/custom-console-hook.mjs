@@ -19,11 +19,54 @@ export function loadCustomConsoleHtml(csrfToken) {
   }
 }
 
+function getLocalDayInfo(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const pad = (n) => String(n).padStart(2, "0");
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  d.setHours(0, 0, 0, 0);
+  return { dayStartMs: d.getTime(), dateStr };
+}
+
+function readTodayAuditEntries(dataDir, dayStartMs) {
+  if (!dataDir) return null;
+  const auditFile = path.join(dataDir, "audit.jsonl");
+  try {
+    if (!fs.existsSync(auditFile)) return null;
+    const stat = fs.statSync(auditFile);
+    const maxBytes = 8 * 1024 * 1024;
+    const startPos = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - startPos;
+    if (len <= 0) return [];
+    const fd = fs.openSync(auditFile, "r");
+    const buf = Buffer.alloc(len);
+    try {
+      fs.readSync(fd, buf, 0, len, startPos);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    if (startPos > 0) lines.shift();
+    const todayEntries = [];
+    for (const line of lines) {
+      if (!line || line[0] !== "{") continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch { continue; }
+      const tsMs = Date.parse(rec.ts || "");
+      if (!Number.isFinite(tsMs) || tsMs < dayStartMs) continue;
+      if (!rec.tool) continue;
+      todayEntries.push(rec);
+    }
+    return todayEntries;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Handle custom Admin Console API routes without cluttering upstream admin-console.mjs.
  * Returns true if the request was handled.
  */
-export function handleCustomAdminRoutes({ req, res, url, readAuditRecent, getRuntimeOverview, writeJson }) {
+export function handleCustomAdminRoutes({ req, res, url, dataDir, readAuditRecent, getRuntimeOverview, writeJson }) {
   if (url.pathname === "/api/overview" && req.method === "GET") {
     const runtime = typeof getRuntimeOverview === "function"
       ? getRuntimeOverview()
@@ -37,7 +80,17 @@ export function handleCustomAdminRoutes({ req, res, url, readAuditRecent, getRun
           totalHttpCalls: 0,
           totalAuthFailures: 0
         };
-    const entries = typeof readAuditRecent === "function" ? readAuditRecent({ limit: 200 }) : [];
+    const { dayStartMs, dateStr } = getLocalDayInfo();
+    const diskToday = readTodayAuditEntries(dataDir, dayStartMs);
+    const recent10 = typeof readAuditRecent === "function" ? readAuditRecent({ limit: 10 }) : [];
+    const entries = Array.isArray(diskToday)
+      ? diskToday
+      : (typeof readAuditRecent === "function"
+          ? readAuditRecent({ limit: 200 }).filter((e) => {
+              const ts = Date.parse(e?.ts || "");
+              return !Number.isFinite(ts) || ts >= dayStartMs;
+            })
+          : []);
     let ok = 0;
     let err = 0;
     let blocked = 0;
@@ -74,6 +127,8 @@ export function handleCustomAdminRoutes({ req, res, url, readAuditRecent, getRun
     writeJson(res, 200, {
       runtime,
       callStats: {
+        scope: "today",
+        date: dateStr,
         total: entries.length,
         ok,
         err,
@@ -81,7 +136,7 @@ export function handleCustomAdminRoutes({ req, res, url, readAuditRecent, getRun
         avgDurationMs: durCnt ? Math.round(durSum / durCnt) : 0,
         topTools
       },
-      recentCalls: entries.slice(0, 10)
+      recentCalls: recent10
     });
     return true;
   }

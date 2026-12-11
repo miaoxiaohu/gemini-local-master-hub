@@ -18,15 +18,43 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
   // Per-user time-series buckets:
   // - realtime: 10s bucket, 30 points (last 5 minutes)
   // - hourly:   60s bucket, 60 points (last 60 minutes)
+  // - today:    15m bucket, local 00:00 -> now (up to 96 points)
   const RT_BUCKET_MS = 10_000;
   const RT_POINTS = 30;
   const HR_BUCKET_MS = 60_000;
   const HR_POINTS = 60;
+  const TODAY_BUCKET_MS = 15 * 60_000;
   const MAX_TRACKED_USERS = 24;
 
   // Map<userLabel, Map<bucketTs, count>>
   const realtimeBuckets = new Map();
   const hourlyBuckets = new Map();
+  const todayBuckets = new Map();
+
+  function getLocalDayStartMs(nowMs = Date.now()) {
+    const d = new Date(nowMs);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  function incrementTodaySeries(userLabel, tsMs, nowMs = tsMs) {
+    const dayStart = getLocalDayStartMs(nowMs);
+    if (tsMs < dayStart || tsMs > nowMs + 60_000) return;
+    const bucketTs = dayStart + Math.floor((tsMs - dayStart) / TODAY_BUCKET_MS) * TODAY_BUCKET_MS;
+    let userMap = todayBuckets.get(userLabel);
+    if (!userMap) {
+      if (todayBuckets.size >= MAX_TRACKED_USERS) {
+        const oldestUser = todayBuckets.keys().next().value;
+        if (oldestUser !== undefined) todayBuckets.delete(oldestUser);
+      }
+      userMap = new Map();
+      todayBuckets.set(userLabel, userMap);
+    }
+    userMap.set(bucketTs, (userMap.get(bucketTs) || 0) + 1);
+    for (const ts of userMap.keys()) {
+      if (ts < dayStart) userMap.delete(ts);
+    }
+  }
 
   function resolveUserLabel(principal, userNote) {
     const note = String(userNote || "").trim();
@@ -106,7 +134,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
     try {
       if (!fs.existsSync(auditFile)) return;
       const stat = fs.statSync(auditFile);
-      const maxBytes = 256 * 1024;
+      const maxBytes = 4 * 1024 * 1024;
       const startPos = Math.max(0, stat.size - maxBytes);
       const len = stat.size - startPos;
       if (len <= 0) return;
@@ -121,13 +149,15 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
       if (startPos > 0) lines.shift(); // Drop potentially truncated first line
       const nowMs = Date.now();
       const hourCutoff = nowMs - (HR_POINTS + 1) * HR_BUCKET_MS;
+      const dayStart = getLocalDayStartMs(nowMs);
+      const minCutoff = Math.min(hourCutoff, dayStart);
       const oauthNotesByClient = buildOAuthNoteLookup();
       for (const line of lines) {
         if (!line || line[0] !== "{") continue;
         let rec;
         try { rec = JSON.parse(line); } catch { continue; }
         const tsMs = Date.parse(rec.ts || "");
-        if (!Number.isFinite(tsMs) || tsMs < hourCutoff || tsMs > nowMs + 60_000) continue;
+        if (!Number.isFinite(tsMs) || tsMs < minCutoff || tsMs > nowMs + 60_000) continue;
         // Skip system/lifecycle audit entries without an authenticated caller principal
         const rawPrincipal = String(rec.principal || rec.clientId || "").trim();
         if (!rawPrincipal) continue;
@@ -145,6 +175,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
         }
         incrementSeries(realtimeBuckets, userLabel, tsMs, RT_BUCKET_MS, RT_POINTS, nowMs);
         incrementSeries(hourlyBuckets, userLabel, tsMs, HR_BUCKET_MS, HR_POINTS, nowMs);
+        incrementTodaySeries(userLabel, tsMs, nowMs);
       }
     } catch {
       // Non-fatal: startup hydration failure must never block server startup
@@ -192,6 +223,47 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
     };
   }
 
+  function buildTodaySeriesSnapshot(nowMs) {
+    const dayStart = getLocalDayStartMs(nowMs);
+    const currentIdx = Math.max(0, Math.floor((nowMs - dayStart) / TODAY_BUCKET_MS));
+    const numBuckets = Math.min(96, Math.max(4, currentIdx + 1));
+    const buckets = [];
+    for (let i = 0; i < numBuckets; i++) {
+      buckets.push(dayStart + i * TODAY_BUCKET_MS);
+    }
+    const userSeries = [];
+    for (const [user, userMap] of todayBuckets.entries()) {
+      for (const ts of userMap.keys()) {
+        if (ts < dayStart) userMap.delete(ts);
+      }
+      const counts = buckets.map((ts) => userMap.get(ts) || 0);
+      const total = counts.reduce((a, b) => a + b, 0);
+      if (total > 0) {
+        userSeries.push({ user, total, counts });
+      }
+    }
+    userSeries.sort((a, b) => b.total - a.total);
+    let series = userSeries;
+    if (userSeries.length > 8) {
+      const top = userSeries.slice(0, 8);
+      const rest = userSeries.slice(8);
+      const otherCounts = new Array(buckets.length).fill(0);
+      let otherTotal = 0;
+      for (const s of rest) {
+        otherTotal += s.total;
+        for (let i = 0; i < buckets.length; i++) otherCounts[i] += s.counts[i];
+      }
+      top.push({ user: "Others", total: otherTotal, counts: otherCounts });
+      series = top;
+    }
+    return {
+      bucketSec: Math.round(TODAY_BUCKET_MS / 1000),
+      dayStart,
+      buckets,
+      series
+    };
+  }
+
   function recordRecentClient({ principal, userNote, ip, toolLabel }) {
     const key = `${principal || "unknown"}|${userNote || ""}|${ip || ""}`;
     const existing = recentClients.get(key);
@@ -231,6 +303,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
       if (bareLabel !== userLabel && hydratedBareLabels.has(bareLabel)) {
         mergeSeriesStore(realtimeBuckets, bareLabel, userLabel);
         mergeSeriesStore(hourlyBuckets, bareLabel, userLabel);
+        mergeSeriesStore(todayBuckets, bareLabel, userLabel);
         hydratedBareLabels.delete(bareLabel);
       }
     } else if (!userNote && hydratedBareLabels.has(userLabel)) {
@@ -238,6 +311,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
     }
     incrementSeries(realtimeBuckets, userLabel, nowMs, RT_BUCKET_MS, RT_POINTS, nowMs);
     incrementSeries(hourlyBuckets, userLabel, nowMs, HR_BUCKET_MS, HR_POINTS, nowMs);
+    incrementTodaySeries(userLabel, nowMs, nowMs);
     activeConnections.set(connId, {
       id: connId,
       principal,
@@ -278,6 +352,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
       totalHttpCalls,
       totalAuthFailures,
       callSeries: {
+        today: buildTodaySeriesSnapshot(nowMs),
         realtime: buildSeriesSnapshot(realtimeBuckets, nowMs, RT_BUCKET_MS, RT_POINTS),
         hourly: buildSeriesSnapshot(hourlyBuckets, nowMs, HR_BUCKET_MS, HR_POINTS)
       }

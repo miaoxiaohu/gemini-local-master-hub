@@ -180,6 +180,27 @@ test("runtime-tracker: records per-user realtime & hourly callSeries buckets acc
     assert.equal(ovFallback.callSeries.hourly.series.length, 1);
     assert.equal(ovFallback.callSeries.hourly.series[0].user, "主账号");
     assert.equal(ovFallback.callSeries.hourly.series[0].total, 3);
+    assert.ok(ovFallback.callSeries.today, "Expected today callSeries");
+    assert.equal(ovFallback.callSeries.today.bucketSec, 900);
+    assert.equal(ovFallback.callSeries.today.series.length, 1);
+    assert.equal(ovFallback.callSeries.today.series[0].user, "主账号");
+    assert.equal(ovFallback.callSeries.today.series[0].total, 3);
+
+    // Verify today's stats are NOT capped at 200 and exclude yesterday's entries
+    const d0 = new Date();
+    d0.setHours(0, 0, 0, 0);
+    const yesterdayIso = new Date(d0.getTime() - 3600_000).toISOString();
+    const bulkLines = [JSON.stringify({ ts: yesterdayIso, tool: "old_tool", ok: true, durationMs: 10, principal: "oauth:Google" })];
+    for (let i = 0; i < 235; i++) {
+      bulkLines.push(JSON.stringify({ ts: nowIso, tool: i % 2 === 0 ? "read_file" : "run_script", ok: true, durationMs: 20, principal: "oauth:Google" }));
+    }
+    fs.writeFileSync(path.join(tmpDir, "audit.jsonl"), bulkLines.join("\n") + "\n", "utf8");
+    const todayTracker = createRuntimeTracker({
+      dataDir: tmpDir,
+      getOAuthStatus: () => ({ activeTokens: [{ client_name: "Google", userNote: "主账号" }] })
+    });
+    const ov235 = todayTracker.getOverview();
+    assert.equal(ov235.callSeries.today.series[0].total, 235);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -174,6 +174,27 @@
   .dir-row:hover { background: rgba(94,114,228,.09); }
   .dir-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
   .modal-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: flex-end; gap: 8px; background: var(--panel-2); }
+  /* Live Per-User Call Curve Card */
+  .chart-card { margin-bottom: 18px; }
+  .chart-head-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg-group { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg-btn { border: none; background: transparent; color: var(--muted); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .seg-btn:hover { color: var(--text); border-color: transparent; }
+  .seg-btn.active { background: var(--primary); color: #fff; box-shadow: 0 2px 6px rgba(94,114,228,.28); }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; min-height: 24px; align-items: center; }
+  .legend-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; cursor: pointer; user-select: none; transition: opacity .15s, border-color .15s; }
+  .legend-chip:hover { border-color: var(--primary); }
+  .legend-chip.muted { opacity: .4; text-decoration: line-through; }
+  .legend-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .chart-wrap { position: relative; width: 100%; height: 220px; }
+  .chart-wrap svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .chart-grid-line { stroke: var(--border); stroke-dasharray: 3 3; stroke-width: 1; }
+  .chart-axis-text { fill: var(--muted); font-size: 11px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .chart-tooltip { position: absolute; pointer-events: none; display: none; min-width: 150px; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; box-shadow: 0 10px 26px rgba(15,23,42,.18); z-index: 10; font-size: 12px; color: var(--text); }
+  .chart-tooltip-time { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 5px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .chart-tooltip-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 0; }
+  .chart-tooltip-user { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--muted); font-size: 12px; }
   @media (max-width: 1100px) {
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .ov-row-top, .ov-row-bottom { grid-template-columns: 1fr; }
@@ -270,6 +291,28 @@
         <div class="kpi-card">
           <div><div class="kpi-label" data-i18n="kpiResp">平均响应 / 鉴权</div><div class="kpi-val" id="kpiRespVal">-</div><div class="row-desc" id="kpiRespSub">-</div></div>
           <div class="kpi-icon c2">🔐</div>
+        </div>
+      </div>
+
+      <!-- Overview Chart: Live Per-User Call Curve -->
+      <div class="card chart-card" data-group="overview">
+        <h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span data-i18n="ovChartTitle">不同用户实时调用曲线</span>
+            <span class="tag note" id="ovChartUserCount">0 users</span>
+          </div>
+          <div class="chart-head-right">
+            <div class="seg-group" id="chartRangeGroup">
+              <button type="button" class="seg-btn active" data-chart-range="realtime" data-i18n="chartRangeRt">实时 5分钟 (10s)</button>
+              <button type="button" class="seg-btn" data-chart-range="hourly" data-i18n="chartRangeHr">近 1 小时 (1m)</button>
+            </div>
+          </div>
+        </h2>
+        <div class="chart-legend" id="ovChartLegend"></div>
+        <div class="chart-wrap" id="ovChartWrap">
+          <svg id="ovChartSvg" viewBox="0 0 920 220" preserveAspectRatio="none"></svg>
+          <div class="chart-empty" id="ovChartEmpty" style="display:none;"></div>
+          <div class="chart-tooltip" id="ovChartTooltip"></div>
         </div>
       </div>
 
@@ -545,6 +588,9 @@ const I18N = {
     kpiCalls: "近期调用统计",
     kpiResp: "平均响应 / 鉴权",
     ovSysTitle: "系统与安全状态",
+    ovChartTitle: "不同用户实时调用曲线",
+    chartRangeRt: "实时 5分钟 (10s)",
+    chartRangeHr: "近 1 小时 (1m)",
     goSecurity: "前往安全策略 →",
     ovConnTitle: "实时连接与活跃客户端",
     goAccess: "管理门禁 →",
@@ -615,6 +661,9 @@ const I18N = {
     kpiCalls: "Recent Calls",
     kpiResp: "Avg Latency / Auth",
     ovSysTitle: "System & Security Status",
+    ovChartTitle: "Live Per-User Call Curve",
+    chartRangeRt: "Live 5m (10s)",
+    chartRangeHr: "Last 60m (1m)",
     goSecurity: "Security Policy →",
     ovConnTitle: "Live Connections & Active Clients",
     goAccess: "Manage Access →",
@@ -1046,7 +1095,210 @@ async function refreshOverview() {
   }
 
   document.getElementById("ovRecentCallsBody").innerHTML = renderAuditRows(ov.recentCalls || [], true);
+  LAST_CALL_SERIES = rt.callSeries || null;
+  renderUserCallChart();
 }
+
+const CHART_COLORS = ["#5e72e4", "#2dce89", "#fb6340", "#11cdef", "#f5365c", "#8965e0", "#f3a4b5", "#f59e0b", "#64748b"];
+let CHART_RANGE = "realtime";
+let LAST_CALL_SERIES = null;
+const HIDDEN_CHART_USERS = new Set();
+
+function formatChartTime(ts, showSec) {
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  return showSec
+    ? pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds())
+    : pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function buildSmoothPath(pts, baselineY) {
+  if (!pts.length) return "";
+  if (pts.length === 1) return "M " + pts[0][0].toFixed(1) + " " + pts[0][1].toFixed(1);
+  let d = "M " + pts[0][0].toFixed(1) + " " + pts[0][1].toFixed(1);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i === 0 ? i : i - 1];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2 < pts.length ? i + 2 : i + 1];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = Math.min(baselineY, Math.max(8, p1[1] + (p2[1] - p0[1]) / 6));
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = Math.min(baselineY, Math.max(8, p2[1] - (p3[1] - p1[1]) / 6));
+    d += " C " + cp1x.toFixed(1) + " " + cp1y.toFixed(1) + ", " + cp2x.toFixed(1) + " " + cp2y.toFixed(1) + ", " + p2[0].toFixed(1) + " " + p2[1].toFixed(1);
+  }
+  return d;
+}
+
+function renderUserCallChart() {
+  const svg = document.getElementById("ovChartSvg");
+  const legendEl = document.getElementById("ovChartLegend");
+  const emptyEl = document.getElementById("ovChartEmpty");
+  const countBadge = document.getElementById("ovChartUserCount");
+  const tooltipEl = document.getElementById("ovChartTooltip");
+  if (!svg || !legendEl) return;
+
+  const snap = LAST_CALL_SERIES?.[CHART_RANGE];
+  const buckets = snap?.buckets || [];
+  const allSeries = snap?.series || [];
+  const showSec = CHART_RANGE === "realtime";
+  countBadge.textContent = allSeries.length + (LANG === "zh" ? " 位活跃用户" : " active user(s)");
+
+  // Legend
+  if (!allSeries.length) {
+    legendEl.innerHTML = '<span class="row-desc">' + (LANG === "zh" ? "按 OAuth 备注 / 客户端身份自动区分曲线，点击图例可切换显隐" : "Curves are grouped by OAuth note / client principal; click legend to toggle") + '</span>';
+  } else {
+    legendEl.innerHTML = allSeries.map((s, idx) => {
+      const color = CHART_COLORS[idx % CHART_COLORS.length];
+      const muted = HIDDEN_CHART_USERS.has(s.user) ? " muted" : "";
+      return '<span class="legend-chip' + muted + '" data-chart-user="' + encodeURIComponent(s.user) + '">' +
+        '<span class="legend-dot" style="background:' + color + ';"></span>' +
+        '<span>' + esc(s.user) + '</span>' +
+        '<span class="mono" style="color:var(--muted);font-size:11px;">(' + s.total + ')</span>' +
+      '</span>';
+    }).join("");
+  }
+
+  const wrapRect = document.getElementById("ovChartWrap")?.getBoundingClientRect();
+  const W = Math.max(520, Math.round(wrapRect?.width || 920));
+  const H = 220;
+  const padL = 38;
+  const padR = 16;
+  const padT = 14;
+  const padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baselineY = padT + plotH;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+  const visibleSeries = allSeries
+    .map((s, idx) => ({ ...s, color: CHART_COLORS[idx % CHART_COLORS.length] }))
+    .filter((s) => !HIDDEN_CHART_USERS.has(s.user));
+
+  let maxVal = 0;
+  for (const s of visibleSeries) {
+    for (const v of s.counts) if (v > maxVal) maxVal = v;
+  }
+  const yMax = Math.max(4, Math.ceil(maxVal * 1.2));
+  const yTicks = 4;
+
+  let parts = ["<defs>"];
+  visibleSeries.forEach((s, i) => {
+    parts.push('<linearGradient id="cg_' + i + '" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="' + s.color + '" stop-opacity="0.22"/>' +
+      '<stop offset="100%" stop-color="' + s.color + '" stop-opacity="0.01"/>' +
+    '</linearGradient>');
+  });
+  parts.push("</defs>");
+
+  // Horizontal grid + Y labels
+  for (let i = 0; i <= yTicks; i++) {
+    const val = Math.round((yMax * (yTicks - i)) / yTicks);
+    const y = padT + (plotH * i) / yTicks;
+    parts.push('<line class="chart-grid-line" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '"/>');
+    parts.push('<text class="chart-axis-text" x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end">' + val + '</text>');
+  }
+
+  // X axis labels (6 ticks)
+  const n = Math.max(1, buckets.length);
+  const xAt = (idx) => n <= 1 ? padL : (padL + (plotW * idx) / (n - 1));
+  const yAt = (val) => baselineY - (Math.min(yMax, Math.max(0, val)) / yMax) * plotH;
+  if (buckets.length) {
+    const step = Math.max(1, Math.floor((buckets.length - 1) / 5));
+    for (let i = 0; i < buckets.length; i += step) {
+      parts.push('<text class="chart-axis-text" x="' + xAt(i).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + formatChartTime(buckets[i], showSec) + '</text>');
+    }
+    if ((buckets.length - 1) % step !== 0) {
+      const last = buckets.length - 1;
+      parts.push('<text class="chart-axis-text" x="' + xAt(last).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="end">' + formatChartTime(buckets[last], showSec) + '</text>');
+    }
+  }
+
+  // Series paths + area fill + nonzero dots
+  visibleSeries.forEach((s, idx) => {
+    const pts = s.counts.map((v, i) => [xAt(i), yAt(v)]);
+    const lineD = buildSmoothPath(pts, baselineY);
+    if (lineD && pts.length > 1) {
+      const areaD = lineD + " L " + pts[pts.length - 1][0].toFixed(1) + " " + baselineY.toFixed(1) + " L " + pts[0][0].toFixed(1) + " " + baselineY.toFixed(1) + " Z";
+      parts.push('<path d="' + areaD + '" fill="url(#cg_' + idx + ')"/>');
+    }
+    if (lineD) {
+      parts.push('<path d="' + lineD + '" fill="none" stroke="' + s.color + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>');
+    }
+    s.counts.forEach((v, i) => {
+      if (v > 0) {
+        parts.push('<circle cx="' + pts[i][0].toFixed(1) + '" cy="' + pts[i][1].toFixed(1) + '" r="3" fill="' + s.color + '" stroke="var(--card-bg)" stroke-width="1.5"/>');
+      }
+    });
+  });
+
+  // Hover crosshair line
+  parts.push('<line id="ovChartHoverLine" x1="0" y1="' + padT + '" x2="0" y2="' + baselineY + '" stroke="var(--primary)" stroke-width="1" stroke-dasharray="3 3" style="display:none;"/>');
+  svg.innerHTML = parts.join("");
+
+  if (!allSeries.length) {
+    emptyEl.style.display = "grid";
+    emptyEl.textContent = LANG === "zh" ? "等待 MCP 调用进入，曲线每 3 秒自动刷新…" : "Waiting for MCP calls — refreshes every 3s…";
+  } else {
+    emptyEl.style.display = "none";
+  }
+
+  // Bind mouse hover tooltip
+  svg.onmousemove = (ev) => {
+    if (!buckets.length || !visibleSeries.length) { tooltipEl.style.display = "none"; return; }
+    const rect = svg.getBoundingClientRect();
+    const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
+    const ratio = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+    const idx = Math.round(ratio * (buckets.length - 1));
+    const cx = xAt(idx);
+    const hLine = document.getElementById("ovChartHoverLine");
+    if (hLine) {
+      hLine.setAttribute("x1", cx.toFixed(1));
+      hLine.setAttribute("x2", cx.toFixed(1));
+      hLine.style.display = "block";
+    }
+    const rowsHtml = visibleSeries.map((s) =>
+      '<div class="chart-tooltip-row"><span class="chart-tooltip-user"><span class="legend-dot" style="background:' + s.color + ';"></span><span>' + esc(s.user) + '</span></span><strong class="mono">' + (s.counts[idx] || 0) + '</strong></div>'
+    ).join("");
+    tooltipEl.innerHTML = '<div class="chart-tooltip-time">' + formatChartTime(buckets[idx], showSec) + '</div>' + rowsHtml;
+    tooltipEl.style.display = "block";
+    const px = ev.clientX - rect.left;
+    const py = ev.clientY - rect.top;
+    const tipW = tooltipEl.offsetWidth || 160;
+    const left = px + 14 + tipW > rect.width ? Math.max(4, px - tipW - 14) : (px + 14);
+    tooltipEl.style.left = left + "px";
+    tooltipEl.style.top = Math.max(4, Math.min(rect.height - (tooltipEl.offsetHeight || 80) - 4, py - 16)) + "px";
+  };
+  svg.onmouseleave = () => {
+    tooltipEl.style.display = "none";
+    const hLine = document.getElementById("ovChartHoverLine");
+    if (hLine) hLine.style.display = "none";
+  };
+}
+
+document.getElementById("chartRangeGroup")?.addEventListener("click", (e) => {
+  const btn = e.target?.closest?.("[data-chart-range]");
+  if (!btn) return;
+  CHART_RANGE = btn.getAttribute("data-chart-range") || "realtime";
+  document.querySelectorAll("#chartRangeGroup .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-chart-range") === CHART_RANGE);
+  });
+  renderUserCallChart();
+});
+
+document.getElementById("ovChartLegend")?.addEventListener("click", (e) => {
+  const chip = e.target?.closest?.("[data-chart-user]");
+  if (!chip) return;
+  const u = decodeURIComponent(chip.getAttribute("data-chart-user") || "");
+  if (!u) return;
+  if (HIDDEN_CHART_USERS.has(u)) HIDDEN_CHART_USERS.delete(u);
+  else HIDDEN_CHART_USERS.add(u);
+  renderUserCallChart();
+});
+
+window.addEventListener("resize", () => {
+  if (ACTIVE_SEC === "overview" && LAST_CALL_SERIES) renderUserCallChart();
+});
 
 async function refreshAudit() {
   const tool = document.getElementById("auditFilter").value.trim();

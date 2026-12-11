@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadCustomConsoleHtml } from "../hub/custom-ui/custom-console-hook.mjs";
+import { createRuntimeTracker } from "../hub/custom-ui/runtime-tracker.mjs";
 import { startAdminConsole } from "../hub/admin-console.mjs";
 
 const REPO_DIR = path.resolve(import.meta.dirname, "..");
@@ -100,4 +101,24 @@ test("custom-ui integrity: console.html inline <script> parses cleanly and serve
   } finally {
     handle.close();
   }
+});
+
+test("runtime-tracker: records per-user realtime & hourly callSeries buckets accurately", () => {
+  const tracker = createRuntimeTracker();
+  const c1 = tracker.beginRequest({ principal: "oauth:Gemini", userNote: "手机 Gemini", ip: "1.2.3.4", body: { method: "tools/call", params: { name: "list_dir" } } });
+  const c2 = tracker.beginRequest({ principal: "oauth:Gemini", userNote: "手机 Gemini", ip: "1.2.3.4", body: { method: "tools/call", params: { name: "read_file" } } });
+  const c3 = tracker.beginRequest({ principal: "legacy:secretPath", userNote: "", ip: "127.0.0.1", body: { method: "tools/call", params: { name: "git_inspect" } } });
+  tracker.endRequest(c1);
+  tracker.endRequest(c2);
+  tracker.endRequest(c3);
+
+  const ov = tracker.getOverview();
+  assert.equal(ov.totalHttpCalls, 3);
+  assert.equal(ov.callSeries.realtime.buckets.length, 30);
+  assert.equal(ov.callSeries.hourly.buckets.length, 60);
+  assert.equal(ov.callSeries.realtime.series.length, 2);
+  assert.equal(ov.callSeries.realtime.series[0].user, "手机 Gemini");
+  assert.equal(ov.callSeries.realtime.series[0].total, 2);
+  assert.equal(ov.callSeries.realtime.series[1].user, "SecretPath");
+  assert.equal(ov.callSeries.realtime.series[1].total, 1);
 });

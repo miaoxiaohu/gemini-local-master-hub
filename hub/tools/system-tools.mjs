@@ -145,7 +145,12 @@ export function registerSystemTools(server, ctx) {
                 ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 15000 }));
               }
             }
-            const out = stdout.split(/\r?\n/).slice(0, 45).join("\n").trim();
+            let lines = stdout.split(/\r?\n/).filter((l) => l.trim());
+            if (Array.isArray(ports) && ports.length > 0) {
+              const portRes = ports.map((p) => new RegExp(`[:.]${Number(p)}(?:\\b|\\s|$)`));
+              lines = lines.filter((l, idx) => idx === 0 || portRes.some((re) => re.test(l)));
+            }
+            const out = lines.slice(0, 45).join("\n").trim();
             return { content: [{ type: "text", text: out || "[]" }] };
           }
           const filter = Array.isArray(ports) && ports.length > 0
@@ -164,10 +169,29 @@ export function registerSystemTools(server, ctx) {
           if (!commandLine) return { content: [{ type: "text", text: "commandLine is required for start_detached" }], isError: true };
           const workDir = cwd ? resolvePathSafe(cwd) : DEFAULT_CWD;
           if (!IS_WIN) {
+            if (!fs.existsSync(workDir)) {
+              return { content: [{ type: "text", text: `[manage_process] Working directory not found: ${workDir}` }], isError: true };
+            }
             const shellExe = fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
-            const child = spawn(shellExe, ["-c", commandLine], { cwd: workDir, detached: true, stdio: "ignore" });
-            child.unref();
-            return { content: [{ type: "text", text: JSON.stringify({ returnValue: 0, processId: child.pid, cwd: workDir }) }] };
+            const spawnResult = await new Promise((resolve) => {
+              let settled = false;
+              const child = spawn(shellExe, ["-c", commandLine], { cwd: workDir, detached: true, stdio: "ignore" });
+              child.once("error", (err) => {
+                if (settled) return;
+                settled = true;
+                resolve({ ok: false, error: err?.message || String(err) });
+              });
+              child.once("spawn", () => {
+                if (settled) return;
+                settled = true;
+                child.unref();
+                resolve({ ok: true, pid: child.pid });
+              });
+            });
+            if (!spawnResult.ok) {
+              return { content: [{ type: "text", text: `[manage_process start_detached error] ${spawnResult.error}` }], isError: true };
+            }
+            return { content: [{ type: "text", text: JSON.stringify({ returnValue: 0, processId: spawnResult.pid, cwd: workDir }) }] };
           }
           const ps = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:HUB_DETACH_CMD; CurrentDirectory = $env:HUB_DETACH_CWD }; [ordered]@{ returnValue=$r.ReturnValue; processId=$r.ProcessId; cwd=$env:HUB_DETACH_CWD } | ConvertTo-Json -Compress";
           const inv = buildPowershellInvocation(ps, { tmpDir: TMP_CAPTURES_DIR, prefix: "mp_start" });
@@ -241,7 +265,7 @@ export function registerSystemTools(server, ctx) {
           return { content: [{ type: "text", text: JSON.stringify({ checkpoints: checkpointStore.listCheckpoints({ limit: 20 }) }, null, 2) }] };
         }
         if (action === "restore_checkpoint") {
-          const cpRes = checkpointStore.restoreCheckpoint(checkpointId);
+          const cpRes = checkpointStore.restoreCheckpoint(checkpointId, { resolvePathSafe });
           return { content: [{ type: "text", text: JSON.stringify(cpRes, null, 2) }] };
         }
         if (!sourcePath) throw new Error("sourcePath is required for this fs_manage action.");

@@ -247,10 +247,10 @@ function renderConsoleHtml(csrfToken) {
     <div class="card">
       <h2><span data-i18n="secTitle">实时安全策略（立即生效）</span></h2>
       <div class="row">
-        <div><div class="row-label" data-i18n="secProfile">安全权限档位 (securityProfile)</div><div class="row-desc" data-i18n="secProfileDesc">power 全权 / standard 允许改码与 checks 禁用 shell / readonly 只读</div></div>
+        <div><div class="row-label" data-i18n="secProfile">安全权限档位 (securityProfile)</div><div class="row-desc" data-i18n="secProfileDesc">power 全权 / standard 仅允许读写与改码（禁用 shell/命令） / readonly 只读</div></div>
         <select id="secProfileSel">
           <option value="power">power (全权)</option>
-          <option value="standard">standard (改码+checks)</option>
+          <option value="standard">standard (仅改码·禁命令)</option>
           <option value="readonly">readonly (纯只读)</option>
         </select>
       </div>
@@ -384,7 +384,7 @@ const I18N = {
     revokeAll: "紧急吊销全部 OAuth Token（立即断开所有远端会话）",
     secTitle: "实时安全策略（立即生效）",
     secProfile: "安全权限档位 (securityProfile)",
-    secProfileDesc: "power 全权 / standard 允许改码与 checks 禁用 shell / readonly 只读",
+    secProfileDesc: "power 全权 / standard 仅允许读写与改码（禁用 shell/命令） / readonly 只读",
     pauseWrites: "紧急暂停所有写入与执行 (423 Locked)",
     pauseWritesDesc: "一键熔断远程改码、文件写入、命令与外部 MCP 调用",
     readOnly: "只读模式 (Read-Only)",
@@ -430,7 +430,7 @@ const I18N = {
     revokeAll: "Emergency Revoke All OAuth Tokens",
     secTitle: "Live Security Policy (instant effect)",
     secProfile: "Security Profile (securityProfile)",
-    secProfileDesc: "power (full) / standard (edits + checks, no shell) / readonly",
+    secProfileDesc: "power (full) / standard (edits only, no shell/commands) / readonly",
     pauseWrites: "Emergency Pause Writes & Exec (423 Locked)",
     pauseWritesDesc: "Immediately blocks all remote edits, writes, shell & external MCP calls",
     readOnly: "Read-Only Mode",
@@ -918,7 +918,13 @@ export function startAdminConsole({
       return;
     }
 
-    const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+    } catch {
+      writeJson(res, 400, { error: "Invalid request URL." });
+      return;
+    }
 
     if ((url.pathname === "/icon.png" || url.pathname === "/favicon.ico") && req.method === "GET") {
       const isIco = url.pathname === "/favicon.ico";
@@ -1114,7 +1120,12 @@ export function startAdminConsole({
 
       if (url.pathname === "/api/oauth/revoke" && req.method === "POST") {
         const body = await readJsonBody(req);
-        const ok = revokeToken(String(body?.id || ""));
+        const id = String(body?.id || "").trim();
+        if (!id) {
+          writeJson(res, 400, { ok: false, error: "Token id is required." });
+          return;
+        }
+        const ok = revokeToken(id);
         writeJson(res, 200, { ok });
         return;
       }

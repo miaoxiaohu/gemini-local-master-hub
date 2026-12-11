@@ -4,6 +4,28 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
 
 ---
 
+## [2.0.8] - 2026-12-11
+
+### Security Hardening, Stability, Cross-Platform & Live-Audit Fixes
+- **Monotonic Multi-Client Policy & Path/SSRF Guards (`hub/security-core.mjs`, `hub/server.mjs`, `hub/tools/desktop-tools.mjs`, `hub/tools/browser-tools.mjs`)**: Per-client `policyOverrides` can now only tighten global `securityProfile` (`readonly < standard < power`) and `enabledToolGroups` (set intersection); added `desktop_run_steps` to `ALWAYS_SHELL_TOOLS` / `STANDARD_BLOCKED_SHELL`, blocked `mcp_hub(search)` in `readonly` / `pauseWrites`, blocked `browser_devtools(reconnect/select_page)` & `browser_cua(motion_policy)` in read-only/paused modes, enforced loopback-only `browserUrl` (SSRF guard), and added `validateToolPathArgs` path validation to `desktop_window_control`.
+- **OAuth2 Revocation & Approval Hardening (`hub/oauth2.mjs`, `hub/admin-console.mjs`)**: `revokeTokenByHash` now rejects empty input and purges all superseded grace-window tokens sharing the same `refreshHash`; `POST /oauth/authorize` enforces `client_id`, adds `X-Frame-Options: DENY` + `CSP: frame-ancestors 'none'` on 403/429 responses, and bounds `state.tokens`.
+- **Crash Prevention & Concurrency Safety (`hub/lib/terminal-sessions.mjs`, `hub/tools/system-tools.mjs`, `hub/mcp-hub.mjs`, `hub/devtools-bridge.mjs`, `hub/server.mjs`)**: Attached `child.stdin.on("error")` and removed Windows timer-jitter stall in `terminal_session`; guarded POSIX `manage_process(start_detached)` spawn errors and `ports` filtering; added `try/catch` around HTTP `new URL(...)`; added 25s connect timeout + `syncConfig()` cleanup in `mcp-hub`; added serialized queue + reconnect generation guard + `onclose` binding reset in `devtools-bridge`.
+- **Toolchain, Skills, Bootstrap & Cross-Platform Fixes (`hub/lib/system-inspect.mjs`, `hub/tools/agent-task-tools.mjs`, `hub/local-tools.mjs`, `hub/lib/storage-memory.mjs`, `hub/lib/vision.mjs`, `hub/tools/pipeline-tools.mjs`, `hub/lib/openapi-bridge.mjs`, `hub/run-all.mjs`, `hub/doctor.mjs`)**: Fixed Windows `.cmd` `#< CLIXML` version pollution in `system_inspect(toolchains)`; added `id`/`source` disambiguation in `dispatch_agent(list_skills/read_skill)`; fixed `projectBootstrapSafe` `localMemorySafe` import and added 1st-level `subPackageJsons` discovery; rotated `audit.jsonl` with unique atomic `.tmp` files and UTF-16LE `-EncodedCommand` Windows `notifyDesktop`; added pure-Node PNG/JPEG dimension & MIME parsing in `vision.mjs`, POSIX `detached: true` process-group killing, `run_pipeline` `AbortSignal` support, OpenAPI `securitySchemes` + IPv6 CORS + `DELETE` method, live config reload in `run-all.mjs`, and `doctor` path checks. Expanded CI test suite to **30 test suites**.
+
+---
+
+## [2.0.7] - 2026-12-11
+
+### Security Policy, Verification Semantics & Search Precision
+- **Close `securityProfile="standard"` Shell Execution Bypass (`hub/security-core.mjs`)**: `standard` profile now blocks `run_checks`, `batch_edit(verify)`, `project_diagnostics`, `cocos_build`, `mcp_hub(SPAWNING_MCP_HUB_ACTIONS)` (including `search`), and `wait_task(sendInput)` while keeping allowlisted `git_action` available.
+- **Path-Guarded `restore_checkpoint` & Handoff Tracking (`hub/lib/storage-memory.mjs`, `hub/tools/system-tools.mjs`, `hub/server.mjs`)**: Both MCP `fs_manage(restore_checkpoint)` and Admin Console checkpoint restore now validate every target path through `resolvePathSafe` before restoring, and `summarizeToolHandoff` records `restore_checkpoint` events in `MEMORY.handoff.md`.
+- **Fail `batch_edit` When `verify` Fails Even With `rollbackOnFail=false` (`hub/server.mjs`)**: Returns `ok: false`, `verifyPassed: false`, `editsApplied: true`, `rolledBack: false`, and `isError: true` (halting pipelines) while still recording `checkpointId` for undo; rollback responses also report `unrestoredFiles` and `partialRollback`.
+- **Strict Line-Range Validation for `read_file` & `batch_read` (`hub/server.mjs`, `hub/local-tools.mjs`)**: Rejects inverted ranges (`endLine < startLine`) and out-of-bounds `startLine > totalLines` with clear errors, while preserving normal clamping when `endLine > totalLines`, empty-file `startLine=1` reads, and `read_file` open-ended `startLine` pagination (`endLine` defaults to `startLine + 249`).
+- **Exact `N+1` Truncation & Windows Backslash Glob Normalization (`hub/local-tools.mjs`)**: Pure-Node `find_files` and `grep_search` only set `truncated: true` when a `(maxResults + 1)`-th match actually exists (matching `ripgrep`); Windows relative globs like `lib\exec-utils.mjs` now normalize `\` to `/` across `find_files`, `grep_search`, and `ripgrep`.
+- **Allow Default Read-Only `dispatch_agent({})` & Hygiene (`hub/security-core.mjs`, `hub/server.mjs`, `hub/lib/openapi-bridge.mjs`)**: Policy checks and handoff logging match `action === "run"` strictly so omitting `action` (default `"list"`) is no longer blocked or logged as a mutation; synced OpenAPI fallback version and tool-count comment. Expanded CI test suite to **29 test suites**.
+
+---
+
 ## [2.0.6] - 2026-12-11
 
 ### Data Integrity, Rollback Safety & Pipeline Hardening

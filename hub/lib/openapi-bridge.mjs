@@ -130,7 +130,7 @@ const RESTART_REQUIRED_KEYS = new Set([
   "cuaSocketPath"
 ]);
 
-const VALID_ORIGIN_RE = /^(?:https?:\/\/[a-z0-9.-]+(?::\d+)?|(?:chrome|moz)-extension:\/\/[a-z0-9-]+)$/i;
+const VALID_ORIGIN_RE = /^(?:https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?|(?:chrome|moz)-extension:\/\/[a-z0-9-]+)$/i;
 
 export function validatePolicyPatch(patch = {}, currentConfig = {}) {
   const errors = [];
@@ -192,7 +192,7 @@ export function applyCorsHeaders(req, res, allowedOrigins = []) {
   if (!matched) return false;
   res.setHeader("Access-Control-Allow-Origin", matched);
   res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Mcp-Session-Id");
   res.setHeader("Access-Control-Max-Age", "600");
   return true;
@@ -201,11 +201,15 @@ export function applyCorsHeaders(req, res, allowedOrigins = []) {
 export function buildOpenApiSpec({
   tools = [],
   serverUrl = "http://127.0.0.1:28790/mcp/rest",
-  version = "1.8.2",
+  version = "2.0.8",
   title = "Gemini Local Master Hub (OpenAPI Bridge)",
-  maxOps = 30
+  maxOps = 30,
+  authMode = "legacy"
 } = {}) {
-  const capped = Array.isArray(tools) ? tools.slice(0, Math.max(1, Math.min(60, Number(maxOps) || 30))) : [];
+  const totalTools = Array.isArray(tools) ? tools.length : 0;
+  const effectiveCap = Math.max(1, Math.min(60, Number(maxOps) || 30));
+  const capped = Array.isArray(tools) ? tools.slice(0, effectiveCap) : [];
+  const truncated = totalTools > capped.length;
   const paths = {};
   for (const t of capped) {
     if (!t?.name) continue;
@@ -213,13 +217,14 @@ export function buildOpenApiSpec({
       ? { ...t.inputSchema }
       : { type: "object", properties: {} };
     delete schema.$schema;
+    const hasRequired = Array.isArray(schema.required) && schema.required.length > 0;
     paths[`/${t.name}`] = {
       post: {
         operationId: t.name,
         summary: String(t.description || t.name).slice(0, 180),
         description: String(t.description || t.name).slice(0, 600),
         requestBody: {
-          required: false,
+          required: hasRequired,
           content: {
             "application/json": {
               schema
@@ -250,7 +255,7 @@ export function buildOpenApiSpec({
     };
   }
 
-  return {
+  const spec = {
     openapi: "3.1.0",
     info: {
       title,
@@ -258,6 +263,22 @@ export function buildOpenApiSpec({
       description: "Auto-generated OpenAPI 3.1 facade over Gemini Local Master Hub MCP tools. Respects active Tool Groups, Security Policy, Resource Locks, Secret Shield, and Audit Logging."
     },
     servers: [{ url: serverUrl }],
-    paths
+    paths,
+    "x-hub-tools-total": totalTools,
+    "x-hub-tools-included": capped.length,
+    "x-hub-tools-truncated": truncated
   };
+  if (String(authMode || "").toLowerCase() === "oauth2") {
+    spec.components = {
+      securitySchemes: {
+        bearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          bearerFormat: "OAuth2"
+        }
+      }
+    };
+    spec.security = [{ bearerAuth: [] }];
+  }
+  return spec;
 }

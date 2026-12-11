@@ -150,10 +150,21 @@ export function registerPipelineTools(server, ctx) {
       for (let i = 0; i < steps.length; i++) {
         const st = steps[i];
         const stepId = st.id || String(i);
+        if (extra?.signal?.aborted) {
+          const errMsg = `Pipeline aborted by client before step ${i} (id "${stepId}").`;
+          stepSummaries.push({ index: i, id: stepId, tool: st.tool, ok: false, aborted: true, error: errMsg });
+          stepFullOutputs.push(errMsg);
+          lastText = errMsg;
+          lastMediaBlocks = [];
+          failed = true;
+          break;
+        }
         if (st.tool === "run_pipeline") {
           const errMsg = "Recursive run_pipeline calls are not allowed.";
           stepSummaries.push({ index: i, id: stepId, tool: st.tool, ok: false, error: errMsg });
-          stepFullOutputs.push(null);
+          stepFullOutputs.push(errMsg);
+          lastText = errMsg;
+          lastMediaBlocks = [];
           failed = true;
           if (stopOnError && !st.continueOnError) break;
           continue;
@@ -167,6 +178,7 @@ export function registerPipelineTools(server, ctx) {
           stepSummaries.push({ index: i, id: stepId, tool: st.tool, ok: false, error: errMsg });
           stepFullOutputs.push(errMsg);
           lastText = errMsg;
+          lastMediaBlocks = [];
           failed = true;
           if (stopOnError && !st.continueOnError) break;
           continue;
@@ -385,9 +397,10 @@ export function registerPipelineTools(server, ctx) {
           omitted++;
           payloadText = JSON.stringify(buildPayload(keptSteps, finalStr, { outputTruncated: true, omittedStepsCount: omitted }));
         }
-        if (payloadText.length > maxOutputChars && finalStr.length > 0) {
-          const room = Math.max(0, maxOutputChars - (payloadText.length - finalStr.length) - 20);
-          finalStr = clipText(finalStr, room);
+        while (payloadText.length > maxOutputChars && finalStr.length > 0) {
+          const overshoot = payloadText.length - maxOutputChars;
+          const nextLen = Math.max(0, finalStr.length - Math.max(overshoot, 24));
+          finalStr = nextLen > 0 ? clipText(finalStr, nextLen) : "";
           payloadText = JSON.stringify(buildPayload(keptSteps, finalStr, { outputTruncated: true, omittedStepsCount: omitted }));
         }
       }

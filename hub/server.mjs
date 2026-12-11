@@ -53,6 +53,7 @@ import {
   redactMcpToolResult,
   resolvePathWithSecurity,
   evaluateToolPolicy,
+  mergeSecurityProfile,
   createAuditLogger,
   createFileReceiptLedger,
   resolveResourceLockSlot,
@@ -80,7 +81,7 @@ import {
 
 const IS_WIN = process.platform === "win32";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-let HUB_VERSION = "2.0.6";
+let HUB_VERSION = "2.0.8";
 try {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8").replace(/^\uFEFF/, ""));
   if (pkgJson?.version) HUB_VERSION = String(pkgJson.version);
@@ -356,6 +357,7 @@ function updateConfigLive(patch = {}) {
     notifyDesktop("Gemini Hub — Writes Paused (423)", "Emergency pauseWrites enabled; remote mutations are blocked.");
   }
   if (Object.prototype.hasOwnProperty.call(patch, "externalMcpServers")) {
+    mcpHub.syncConfig();
     mcpHub.warmDirectServers().catch(() => {});
   }
   return config;
@@ -372,8 +374,14 @@ configureDevtoolsBridge({
   userDataDir: config.chromeDevtoolsUserDataDir || "",
   isolated: Boolean(config.chromeDevtoolsIsolated)
 });
-const DEFAULT_WORKSPACE = config.defaultWorkspaceDir || (config.allowedRoots?.[0]) || USER_HOME || process.cwd();
-const DEFAULT_CWD = config.defaultCwd || DEFAULT_WORKSPACE;
+function getDefaultWorkspace() {
+  return config.defaultWorkspaceDir || (config.allowedRoots?.[0]) || USER_HOME || process.cwd();
+}
+function getDefaultCwd() {
+  return config.defaultCwd || getDefaultWorkspace();
+}
+const DEFAULT_WORKSPACE = getDefaultWorkspace();
+const DEFAULT_CWD = getDefaultCwd();
 const AGY_BIN = config.agyPath || (IS_WIN ? path.join(LOCAL_APPDATA, "agy", "bin", "agy.exe") : "agy");
 const GEMINI_CLI_BIN = config.geminiCliPath || (IS_WIN ? "gemini.cmd" : "gemini");
 
@@ -471,14 +479,30 @@ function readFileLineRangeSafe(filePath, startLine, endLine, maxFullReadBytes = 
   if (!st.isFile()) {
     throw new Error(`Path is not a regular file: ${filePath}`);
   }
+  const s = Number(startLine);
+  const eRaw = endLine !== undefined && endLine !== null ? Number(endLine) : (s + 249);
+  if (!Number.isInteger(s) || s < 1) {
+    throw new Error(`Invalid line range: startLine (${startLine}) must be an integer >= 1.`);
+  }
+  if (!Number.isInteger(eRaw) || eRaw < 1) {
+    throw new Error(`Invalid line range: endLine (${endLine}) must be an integer >= 1.`);
+  }
+  if (eRaw < s) {
+    throw new Error(`Invalid line range: endLine (${eRaw}) is less than startLine (${s}).`);
+  }
   if (st.size <= maxFullReadBytes) {
     if (st.size === 0) {
+      if (s > 1) {
+        throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (0 lines).`);
+      }
       return { startLine: 1, endLine: 0, totalLines: 0, totalLinesExact: true, lines: [] };
     }
     const allLines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
     if (allLines.length > 1 && allLines[allLines.length - 1] === "") allLines.pop();
-    const s = Math.max(1, startLine);
-    const e = Math.min(allLines.length, Math.max(s, endLine));
+    if (s > allLines.length) {
+      throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (${allLines.length} lines).`);
+    }
+    const e = Math.min(allLines.length, eRaw);
     return {
       startLine: s,
       endLine: e,
@@ -488,8 +512,7 @@ function readFileLineRangeSafe(filePath, startLine, endLine, maxFullReadBytes = 
     };
   }
   // Streaming chunk scan for oversized (>10MB) files so we never OOM on giant logs
-  const s = Math.max(1, startLine);
-  const e = Math.max(s, endLine);
+  const e = eRaw;
   const collected = [];
   const decoder = new StringDecoder("utf8");
   const CHUNK = 256 * 1024;
@@ -525,6 +548,9 @@ function readFileLineRangeSafe(filePath, startLine, endLine, maxFullReadBytes = 
     }
   } finally {
     fs.closeSync(fd);
+  }
+  if (!hitScanLimit && s > lineNo - 1) {
+    throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (${lineNo - 1} lines).`);
   }
   return {
     startLine: s,
@@ -2062,10 +2088,11 @@ function startCocosBuildJob({
 }
 
 reconcileOrphanedTasks();
-pruneHubStorage({ auditLog: AUDIT_LOG, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR });
+const AUDIT_JSONL_PATH = path.join(DATA_DIR, "audit.jsonl");
+pruneHubStorage({ auditLog: AUDIT_LOG, auditJsonl: AUDIT_JSONL_PATH, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR });
 if (!IS_STDIO_MODE) {
   setInterval(() => {
-    try { pruneHubStorage({ auditLog: AUDIT_LOG, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR }); } catch {}
+    try { pruneHubStorage({ auditLog: AUDIT_LOG, auditJsonl: AUDIT_JSONL_PATH, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR }); } catch {}
   }, 6 * 60 * 60 * 1000).unref();
   checkForUpdates().catch(() => {});
   setInterval(() => checkForUpdates().catch(() => {}), 24 * 60 * 60 * 1000).unref();
@@ -2075,11 +2102,15 @@ function createMcpServer(requestContext = {}) {
   const requestPrincipal = requestContext.principal || (IS_STDIO_MODE ? "stdio" : "http");
   const requestClientId = requestContext.clientId || (IS_STDIO_MODE ? "stdio" : "legacy");
   const requestPolicyOverrides = requestContext.policyOverrides || {};
-  const effectiveToolGroups = normalizeToolGroups(
-    requestPolicyOverrides.enabledToolGroups !== undefined
-      ? requestPolicyOverrides.enabledToolGroups
-      : config.enabledToolGroups
-  );
+  const globalGroups = normalizeToolGroups(config.enabledToolGroups);
+  let effectiveToolGroups = globalGroups;
+  let emptyToolGroupsIntersection = false;
+  if (requestPolicyOverrides.enabledToolGroups !== undefined) {
+    const overrideGroups = normalizeToolGroups(requestPolicyOverrides.enabledToolGroups);
+    const inter = overrideGroups.filter((g) => globalGroups.includes(g));
+    effectiveToolGroups = inter;
+    emptyToolGroupsIntersection = inter.length === 0;
+  }
   const server = new McpServer({
     name: "gemini-local-master-hub",
     version: HUB_VERSION
@@ -2087,7 +2118,7 @@ function createMcpServer(requestContext = {}) {
   const _origRegisterTool = server.tool.bind(server);
   const registeredToolNames = [];
   server.tool = (name, ...rest) => {
-    if (!isToolEnabledForGroups(name, effectiveToolGroups)) return;
+    if (emptyToolGroupsIntersection || !isToolEnabledForGroups(name, effectiveToolGroups)) return;
     registeredToolNames.push(name);
     return _origRegisterTool(name, ...rest);
   };
@@ -2099,8 +2130,8 @@ function createMcpServer(requestContext = {}) {
     TASKS_DIR,
     TRASH_DIR,
     TMP_CAPTURES_DIR,
-    DEFAULT_CWD,
-    DEFAULT_WORKSPACE,
+    DEFAULT_CWD: getDefaultCwd(),
+    DEFAULT_WORKSPACE: getDefaultWorkspace(),
     requestClientId,
     getConfig: () => config,
     getMemoryPaths,
@@ -2206,11 +2237,12 @@ function createMcpServer(requestContext = {}) {
     {
       filePath: z.string().describe("Absolute file path"),
       startLine: z.number().int().min(1).optional().default(1),
-      endLine: z.number().int().min(1).optional().default(250)
+      endLine: z.number().int().min(1).optional().describe("Inclusive end line (defaults to startLine + 249; must be >= startLine)")
     },
     async ({ filePath, startLine, endLine }) => {
       const resolved = resolvePathSafe(filePath);
-      audit("read_file", { resolved, startLine, endLine });
+      const effectiveEndLine = endLine !== undefined ? endLine : (startLine + 249);
+      audit("read_file", { resolved, startLine, endLine: effectiveEndLine });
       if (!fs.existsSync(resolved)) {
         return { content: [{ type: "text", text: `File not found: ${resolved}` }], isError: true };
       }
@@ -2234,7 +2266,7 @@ function createMcpServer(requestContext = {}) {
             }]
           };
         }
-        const res = readFileLineRangeSafe(resolved, startLine, endLine);
+        const res = readFileLineRangeSafe(resolved, startLine, effectiveEndLine);
         const slice = res.lines.map((l, i) => `${res.startLine + i}: ${l}`).join("\n");
         const out = slice.length > config.maxOutputChars ? slice.slice(0, config.maxOutputChars) + "\n...[truncated]" : slice;
         return { content: [{ type: "text", text: `File: ${resolved} (lines ${res.startLine}-${res.endLine}/${res.totalLines})\n\n${out}` }] };
@@ -2691,57 +2723,74 @@ function createMcpServer(requestContext = {}) {
           res.verify = checkRes.results[0];
           const verifyPassed = Boolean(res.verify && (res.verify.ok ?? res.verify.passed));
           if (res.verify) res.verify.passed = verifyPassed;
-          if (rollbackOnFail && res.verify && !verifyPassed) {
-            const restoredFiles = [];
-            const rollbackErrors = [];
-            const rollbackPlan = [];
-            // Phase 1: pre-validate ALL files & backups before restoring any file (atomic all-or-nothing rollback)
-            for (const f of res.files || []) {
-              if (!f.backupPath || !fs.existsSync(f.backupPath)) {
-                rollbackErrors.push(`Backup missing for ${f.filePath}`);
-                continue;
-              }
-              try {
-                if (!fs.existsSync(f.filePath)) {
-                  rollbackErrors.push(
-                    `Refused rollback for ${f.filePath}: file was deleted on disk after batch_edit. Backup kept at ${f.backupPath}.`
-                  );
+          res.verifyPassed = verifyPassed;
+          if (res.verify && !verifyPassed) {
+            if (rollbackOnFail) {
+              const restoredFiles = [];
+              const rollbackErrors = [];
+              const rollbackPlan = [];
+              // Phase 1: pre-validate ALL files & backups before restoring any file (atomic all-or-nothing rollback)
+              for (const f of res.files || []) {
+                if (!f.backupPath || !fs.existsSync(f.backupPath)) {
+                  rollbackErrors.push(`Backup missing for ${f.filePath}`);
                   continue;
                 }
-                if (f.sha256After) {
-                  const currentSha = crypto.createHash("sha256").update(fs.readFileSync(f.filePath)).digest("hex");
-                  if (currentSha !== f.sha256After) {
+                try {
+                  if (!fs.existsSync(f.filePath)) {
                     rollbackErrors.push(
-                      `Refused rollback for ${f.filePath}: file was modified on disk after batch_edit (expected sha256 ${f.sha256After.slice(0, 12)}, found ${currentSha.slice(0, 12)}). Backup kept at ${f.backupPath}.`
+                      `Refused rollback for ${f.filePath}: file was deleted on disk after batch_edit. Backup kept at ${f.backupPath}.`
                     );
                     continue;
                   }
-                }
-                const verified = readAndVerifyEditBackup(f.backupPath, { expectedSha256: f.sha256Before || null });
-                let origMode = verified.originalMode;
-                if (origMode === null) {
-                  try { origMode = fs.statSync(f.filePath).mode & 0o777; } catch {}
-                }
-                rollbackPlan.push({ f, verified, origMode });
-              } catch (rbErr) {
-                rollbackErrors.push(`${f.filePath}: ${rbErr?.message || rbErr}`);
-              }
-            }
-            // Phase 2: restore all files only if every file passed pre-validation (no partial/mixed rollback state)
-            if (rollbackErrors.length === 0) {
-              for (const item of rollbackPlan) {
-                try {
-                  atomicWriteFilePreserveMode(item.f.filePath, item.verified.buf, item.origMode);
-                  restoredFiles.push(item.f.filePath);
+                  if (f.sha256After) {
+                    const currentSha = crypto.createHash("sha256").update(fs.readFileSync(f.filePath)).digest("hex");
+                    if (currentSha !== f.sha256After) {
+                      rollbackErrors.push(
+                        `Refused rollback for ${f.filePath}: file was modified on disk after batch_edit (expected sha256 ${f.sha256After.slice(0, 12)}, found ${currentSha.slice(0, 12)}). Backup kept at ${f.backupPath}.`
+                      );
+                      continue;
+                    }
+                  }
+                  const verified = readAndVerifyEditBackup(f.backupPath, { expectedSha256: f.sha256Before || null });
+                  let origMode = verified.originalMode;
+                  if (origMode === null) {
+                    try { origMode = fs.statSync(f.filePath).mode & 0o777; } catch {}
+                  }
+                  rollbackPlan.push({ f, verified, origMode });
                 } catch (rbErr) {
-                  rollbackErrors.push(`${item.f.filePath}: ${rbErr?.message || rbErr}`);
+                  rollbackErrors.push(`${f.filePath}: ${rbErr?.message || rbErr}`);
                 }
               }
+              // Phase 2: restore all files only if every file passed pre-validation (no partial/mixed rollback state)
+              if (rollbackErrors.length === 0) {
+                for (const item of rollbackPlan) {
+                  try {
+                    atomicWriteFilePreserveMode(item.f.filePath, item.verified.buf, item.origMode);
+                    restoredFiles.push(item.f.filePath);
+                  } catch (rbErr) {
+                    rollbackErrors.push(`${item.f.filePath}: ${rbErr?.message || rbErr}`);
+                  }
+                }
+              }
+              const restoredSet = new Set(restoredFiles);
+              const unrestoredFiles = (res.files || []).map((f) => f.filePath).filter((p) => !restoredSet.has(p));
+              res.ok = false;
+              res.editsApplied = true;
+              res.rolledBack = rollbackErrors.length === 0 && unrestoredFiles.length === 0;
+              res.partialRollback = restoredFiles.length > 0 && unrestoredFiles.length > 0;
+              res.restoredFiles = restoredFiles;
+              res.unrestoredFiles = unrestoredFiles;
+              if (rollbackErrors.length) res.rollbackErrors = rollbackErrors;
+              return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], isError: true };
+            }
+            // verify failed with rollbackOnFail=false: edits remain on disk (record checkpoint for undo), but report failure so pipelines halt
+            if (res.files?.length) {
+              const cp = checkpointStore.recordCheckpoint({ tool: "batch_edit", files: res.files });
+              res.checkpointId = cp.id;
             }
             res.ok = false;
-            res.rolledBack = rollbackErrors.length === 0 && restoredFiles.length === (res.files || []).length;
-            res.restoredFiles = restoredFiles;
-            if (rollbackErrors.length) res.rollbackErrors = rollbackErrors;
+            res.editsApplied = true;
+            res.rolledBack = false;
             return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], isError: true };
           }
         }
@@ -3088,7 +3137,7 @@ function createMcpServer(requestContext = {}) {
         const policyCheck = evaluateToolPolicy(toolName, toolArgs, {
           readOnlyMode: Boolean(config.readOnlyMode || requestPolicyOverrides.readOnlyMode),
           disableShell: Boolean(config.disableShell || requestPolicyOverrides.disableShell),
-          securityProfile: requestPolicyOverrides.securityProfile || config.securityProfile || "power",
+          securityProfile: mergeSecurityProfile(config.securityProfile, requestPolicyOverrides.securityProfile),
           pauseWrites: Boolean(config.pauseWrites || requestPolicyOverrides.pauseWrites)
         });
         if (!policyCheck.allowed) {
@@ -3273,8 +3322,8 @@ function summarizeToolHandoff(toolName, args = {}) {
     const files = Array.isArray(args?.edits) ? args.edits.map((e) => e?.filePath || e?.path).filter(Boolean) : [];
     return files.length ? `${files.slice(0, 4).join(", ")}${files.length > 4 ? ` (+${files.length - 4})` : ""}` : "multi-file edit";
   }
-  if (toolName === "fs_manage" && ["mkdir", "copy", "move", "delete", "restore_backup"].includes(action)) {
-    return `${action} ${args?.targetPath || args?.sourcePath || args?.path || ""}`.trim();
+  if (toolName === "fs_manage" && ["mkdir", "copy", "move", "delete", "restore_backup", "restore_checkpoint"].includes(action)) {
+    return `${action} ${args?.checkpointId || args?.targetPath || args?.sourcePath || args?.path || ""}`.trim();
   }
   if (toolName === "git_action") {
     return `${action || "op"} in ${args?.repoDir || args?.cwd || DEFAULT_CWD}${args?.message ? ` ("${String(args.message).slice(0, 60)}")` : ""}`;
@@ -3282,7 +3331,7 @@ function summarizeToolHandoff(toolName, args = {}) {
   if (toolName === "cocos_build") {
     return `platform=${args?.platform || "default"} project=${args?.projectPath || ""}`.trim();
   }
-  if (toolName === "dispatch_agent" && (action === "run" || !action)) {
+  if (toolName === "dispatch_agent" && action === "run") {
     return `agent=${args?.agent || "auto"} cwd=${args?.cwd || DEFAULT_CWD}`;
   }
   if (toolName === "dispatch_antigravity" || toolName === "dispatch_gemini_cli") {
@@ -3353,7 +3402,14 @@ function resolveEffectiveAuthMode(cfg = config) {
 const runtimeTracker = createRuntimeTracker();
 
 const httpServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  let url;
+  try {
+    url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  } catch {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Invalid request URL or Host header" }));
+    return;
+  }
   syncConfigFromDiskIfChanged();
   const authMode = resolveEffectiveAuthMode(config);
 
@@ -3529,16 +3585,20 @@ const httpServer = http.createServer(async (req, res) => {
       const listRes = emptyIntersection
         ? { tools: [] }
         : (typeof listHandler === "function" ? await listHandler({ method: "tools/list", params: {} }, {}) : { tools: [] });
-      const host = String(req.headers.host || config.publicDomain || `127.0.0.1:${config.port || 28790}`).trim();
-      const isLoopbackReq = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
+      const rawHost = String(req.headers.host || "").split(",")[0].trim();
+      const safeHost = rawHost && !/[\s/\\@]/.test(rawHost) && /^[a-z0-9.:\[\]-]+$/i.test(rawHost)
+        ? rawHost
+        : (config.publicDomain || `127.0.0.1:${config.port || 28790}`);
+      const isLoopbackReq = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(safeHost);
       const rawProto = String(req.headers["x-forwarded-proto"] || (isLoopbackReq ? "http" : (config.publicDomain ? "https" : "http"))).split(",")[0].trim().toLowerCase();
       const proto = (rawProto === "https" || rawProto === "http") ? rawProto : "https";
       const maxOps = Number(url.searchParams.get("maxOps") || 30);
       const spec = buildOpenApiSpec({
         tools: listRes?.tools || [],
-        serverUrl: `${proto}://${host}${effectivePathname}/rest`,
+        serverUrl: `${proto}://${safeHost}${effectivePathname}/rest`,
         version: HUB_VERSION,
-        maxOps
+        maxOps,
+        authMode
       });
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify(spec, null, 2));
@@ -3792,7 +3852,7 @@ if (IS_STDIO_MODE) {
       getMetrics: () => computeToolMetrics({ dataDir: DATA_DIR }),
       validatePolicyPatch: (patch, cur) => validatePolicyPatch(patch, cur),
       getCheckpoints: (limit) => checkpointStore.listCheckpoints({ limit }),
-      restoreCheckpoint: (id) => checkpointStore.restoreCheckpoint(id),
+      restoreCheckpoint: (id) => checkpointStore.restoreCheckpoint(id, { resolvePathSafe }),
       getMcpHubStatus: () => mcpHub.listServers(),
       scanMcpHub: () => scanLocalMcpConfigs(),
       reconnectMcpHub: (id) => mcpHub.reconnect(id),

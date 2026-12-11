@@ -180,6 +180,9 @@ export function createTerminalSessionManager({
       listeners: new Set()
     };
 
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+    }
     child.stdout.setEncoding("utf8").on("data", (d) => appendBuf(sess, d));
     child.stderr.setEncoding("utf8").on("data", (d) => appendBuf(sess, d));
     child.on("error", (err) => {
@@ -297,13 +300,14 @@ export function createTerminalSessionManager({
       const onActivity = () => checkOutput();
       sess.listeners.add(onActivity);
       hardTimer = setTimeout(() => finish("timeout"), timeoutMs);
-      // If no output arrives at all, still check after a reasonable settle window when expectRegex isn't set
+      // If no output arrives at all, settle cleanly after idle window when expectRegex isn't set
       if (!expectRe) {
+        const settleMs = Math.min(timeoutMs, Math.max(quietMs * 2, 1200));
         quietTimer = setTimeout(() => {
-          if (sess.totalChars === startCursor && Date.now() - startTime >= Math.min(timeoutMs, Math.max(quietMs * 2, 1200))) {
+          if (sess.totalChars === startCursor) {
             finish("idle");
           }
-        }, Math.min(timeoutMs, Math.max(quietMs * 2, 1200)));
+        }, settleMs);
       }
       checkOutput();
     });

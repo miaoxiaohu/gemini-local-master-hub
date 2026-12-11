@@ -242,6 +242,9 @@ async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
   return { args, attachMode: "launched", attachedUrl: null };
 }
 
+let connectGeneration = 0;
+let devtoolsCallQueue = Promise.resolve();
+
 async function ensureConnected({ forceIsolated = false } = {}) {
   if (forceIsolated && client && activeAttachMode !== "launched-isolated") {
     resetClient();
@@ -249,7 +252,8 @@ async function ensureConnected({ forceIsolated = false } = {}) {
   if (client) return client;
   if (connectingPromise) return connectingPromise;
 
-  connectingPromise = (async () => {
+  const myGen = ++connectGeneration;
+  const p = (async () => {
     if (!configuredScript || !fs.existsSync(configuredScript)) {
       const autoFound = findDefaultDevtoolsScript();
       if (autoFound && fs.existsSync(autoFound)) {
@@ -288,6 +292,8 @@ async function ensureConnected({ forceIsolated = false } = {}) {
         connectedVersion = null;
         activeAttachMode = "disconnected";
         activeAttachedUrl = null;
+        clientPageBindings.clear();
+        lastActiveDevtoolsClient = null;
       }
     };
     nextTransport.onerror = (err) => {
@@ -301,6 +307,10 @@ async function ensureConnected({ forceIsolated = false } = {}) {
       const stderrNote = recentStderr.trim() ? ` | stderr: ${recentStderr.trim().slice(-600)}` : "";
       throw new Error(`${connectErr?.message || connectErr}${stderrNote}`);
     }
+    if (myGen !== connectGeneration) {
+      nextTransport.close().catch(() => {});
+      throw new Error("DevTools connection superseded by reconnect.");
+    }
     client = nextClient;
     transport = nextTransport;
     connectedVersion = nextClient.getServerVersion?.()?.version || "unknown";
@@ -309,14 +319,15 @@ async function ensureConnected({ forceIsolated = false } = {}) {
     console.error(`[devtools-bridge] Connected to chrome-devtools-mcp ${connectedVersion} (mode=${attachMode}${attachedUrl ? `, url=${attachedUrl}` : ""})`);
     return client;
   })();
+  connectingPromise = p;
 
   try {
-    return await connectingPromise;
+    return await p;
   } catch (err) {
-    resetClient();
+    if (myGen === connectGeneration) resetClient();
     throw err;
   } finally {
-    connectingPromise = null;
+    if (connectingPromise === p) connectingPromise = null;
   }
 }
 
@@ -324,6 +335,8 @@ export async function reconnectDevtoolsBridge(overrideOpts = {}) {
   if (overrideOpts && typeof overrideOpts === "object") {
     configureDevtoolsBridge(overrideOpts);
   }
+  connectGeneration += 1;
+  connectingPromise = null;
   resetClient();
   await ensureConnected();
   return getDevtoolsStatus();
@@ -353,6 +366,19 @@ function isProfileLockError(text) {
 }
 
 export async function callDevtoolsTool(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "" } = {}) {
+  const runSerialized = async () => callDevtoolsToolInner(toolName, rawArgs, timeoutMs, { clientId });
+  const prev = devtoolsCallQueue;
+  let release;
+  devtoolsCallQueue = new Promise((r) => { release = r; });
+  await prev;
+  try {
+    return await runSerialized();
+  } finally {
+    release();
+  }
+}
+
+async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "" } = {}) {
   const cleanArgs = stripUndefined(rawArgs);
   const who = String(clientId || "").trim();
   const invokeOnce = async (forceIsolated = false) => {

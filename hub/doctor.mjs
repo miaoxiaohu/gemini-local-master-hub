@@ -9,7 +9,7 @@ function checkBinary(candidates = []) {
     if (!c) continue;
     if (path.isAbsolute(c) && fs.existsSync(c)) return c;
     try {
-      const r = spawnSync(probeCmd, [c], { encoding: "utf8", timeout: 3000 });
+      const r = spawnSync(probeCmd, [c], { encoding: "utf8", windowsHide: true, timeout: 3000 });
       if (r.status === 0 && r.stdout.trim()) {
         return r.stdout.trim().split(/\r?\n/)[0].trim();
       }
@@ -71,18 +71,38 @@ export async function runDoctor({ dataDir, rootDir } = {}) {
     add("hub_health", "WARN", `not reachable on http://127.0.0.1:${port}/health (${health.error || "offline"})`);
   }
 
-  const adminHealth = await probeHttpOk(`http://127.0.0.1:${adminPort}/`);
-  add("admin_console", adminHealth.ok ? "OK" : "WARN", adminHealth.ok ? `listening on http://127.0.0.1:${adminPort}` : `not reachable on :${adminPort}`);
+  if (cfg.disableAdminConsole) {
+    add("admin_console", "OK", "disabled via config.disableAdminConsole=true");
+  } else {
+    const adminHealth = await probeHttpOk(`http://127.0.0.1:${adminPort}/`);
+    add("admin_console", adminHealth.ok ? "OK" : "WARN", adminHealth.ok ? `listening on http://127.0.0.1:${adminPort}` : `not reachable on :${adminPort}`);
+  }
 
   // 4. Tunnels
   const binDir = path.join(rootDir || dataDir, "bin");
+  const dataBinDir = path.join(dataDir, "bin");
   const cfBin = checkBinary([
     path.join(binDir, "cloudflared.exe"),
     path.join(binDir, "cloudflared"),
+    path.join(dataBinDir, "cloudflared.exe"),
+    path.join(dataBinDir, "cloudflared"),
     "cloudflared",
     "cloudflared.exe"
   ]);
-  const tsBin = checkBinary(["tailscale", "tailscale.exe"]);
+  const tsBin = checkBinary([
+    "tailscale",
+    "tailscale.exe",
+    ...(process.platform === "win32"
+      ? [
+          path.join(process.env.ProgramFiles || "C:\\Program Files", "Tailscale", "tailscale.exe"),
+          path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Tailscale", "tailscale.exe")
+        ]
+      : [
+          "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+          "/opt/homebrew/bin/tailscale",
+          "/usr/local/bin/tailscale"
+        ])
+  ]);
   const ngBin = checkBinary(["ngrok", "ngrok.exe"]);
   const urlFile = path.join(dataDir, "current-public-url.txt");
   const tunnelCfg = path.join(dataDir, "tunnel-config.yml");

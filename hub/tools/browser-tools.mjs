@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isLoopbackHttpUrl, validateToolPathArgs } from "../security-core.mjs";
 
 export function registerBrowserTools(server, ctx) {
   const {
@@ -114,15 +115,14 @@ export function registerBrowserTools(server, ctx) {
     },
     async ({ action, args, reconnect, browserUrl }) => {
       audit("browser_devtools", { action, reconnect, ...(browserUrl ? { browserUrl } : {}) });
+      if (browserUrl && !isLoopbackHttpUrl(browserUrl)) {
+        return {
+          content: [{ type: "text", text: `[browser_devtools security] Refused non-loopback browserUrl "${browserUrl}". Only http(s)://127.0.0.1, localhost, or [::1] are permitted.` }],
+          isError: true
+        };
+      }
       try {
-        const checkPaths = [
-          ...(typeof args?.filePath === "string" ? [args.filePath] : []),
-          ...(typeof args?.path === "string" ? [args.path] : []),
-          ...(typeof args?.outputPath === "string" ? [args.outputPath] : []),
-          ...(typeof args?.savePath === "string" ? [args.savePath] : []),
-          ...(Array.isArray(args?.files) ? args.files : [])
-        ];
-        for (const p of checkPaths) resolvePathSafe(String(p));
+        validateToolPathArgs(args, ["filePath", "path", "outputPath", "savePath", "files"], resolvePathSafe);
       } catch (err) {
         return { content: [{ type: "text", text: `[browser_devtools security] ${err?.message || err}` }], isError: true };
       }

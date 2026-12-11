@@ -420,7 +420,7 @@ export function resolvePathWithSecurity(targetPath, {
   return resolved;
 }
 
-// ---- Runtime Kill-Switch Policy Evaluator (exact 48 registered tool names) ----
+// ---- Runtime Kill-Switch Policy Evaluator (exact 53 registered tool names) ----
 
 const ALWAYS_WRITE_TOOLS = new Set([
   "write_file",
@@ -446,7 +446,8 @@ const ALWAYS_SHELL_TOOLS = new Set([
   "dispatch_gemini_cli",
   "cocos_build",
   "project_diagnostics",
-  "git_action"
+  "git_action",
+  "desktop_run_steps"
 ]);
 
 const MUTATING_FS_ACTIONS = new Set(["mkdir", "move", "copy", "delete", "restore_backup", "restore_checkpoint"]);
@@ -461,17 +462,57 @@ const MUTATING_DESKTOP_WINDOW_ACTIONS = new Set([
 ]);
 const SHELL_DESKTOP_WINDOW_ACTIONS = new Set(["launch_app", "kill_app", "run_script", "run_steps"]);
 const MUTATING_BROWSER_CUA_ACTIONS = new Set([
-  "navigate", "click", "type", "select", "dialog", "set_input_files", "download", "pointer", "prepare"
+  "navigate", "click", "type", "select", "dialog", "set_input_files", "download", "pointer", "prepare", "motion_policy"
 ]);
 const MUTATING_DEVTOOLS_ACTIONS = new Set([
   "click", "fill", "fill_form", "type_text", "press_key", "drag", "hover",
-  "upload_file", "handle_dialog", "navigate_page", "new_page", "close_page",
+  "upload_file", "handle_dialog", "navigate_page", "new_page", "close_page", "select_page",
   "evaluate_script", "resize_page", "emulate", "set_logpoints",
   "take_heapsnapshot", "screencast_start", "screencast_stop",
   "performance_start_trace", "performance_stop_trace"
 ]);
 const MUTATING_MANAGE_PROCESS_ACTIONS = new Set(["start_detached", "stop_pid", "safe_cleanup"]);
 const CLICK_CAPABLE_VISION_TOOLS = new Set(["desktop_ocr_find", "desktop_find_image", "vision_inspect"]);
+
+const PROFILE_RANK = { readonly: 0, standard: 1, power: 2 };
+
+export function mergeSecurityProfile(globalProfile, overrideProfile) {
+  const norm = (p) => {
+    const s = String(p || "power").toLowerCase();
+    return Object.prototype.hasOwnProperty.call(PROFILE_RANK, s) ? s : "power";
+  };
+  const g = norm(globalProfile);
+  if (!overrideProfile) return g;
+  const o = norm(overrideProfile);
+  return PROFILE_RANK[o] < PROFILE_RANK[g] ? o : g;
+}
+
+export function isLoopbackHttpUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function validateToolPathArgs(args, keys, resolvePathSafe) {
+  if (!args || typeof args !== "object" || typeof resolvePathSafe !== "function") return;
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) {
+      resolvePathSafe(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string" && item.trim()) {
+          resolvePathSafe(item);
+        }
+      }
+    }
+  }
+}
 
 export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
   const name = String(toolName || "");
@@ -482,7 +523,7 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
   const isWriteOrMutation =
     ALWAYS_WRITE_TOOLS.has(name) ||
     (name === "manage_process" && MUTATING_MANAGE_PROCESS_ACTIONS.has(action)) ||
-    (name === "dispatch_agent" && (action === "run" || !action)) ||
+    (name === "dispatch_agent" && action === "run") ||
     (CLICK_CAPABLE_VISION_TOOLS.has(name) && args?.click === true) ||
     (name === "wait_task" && args?.sendInput !== undefined && args?.sendInput !== "") ||
     (name === "fs_manage" && MUTATING_FS_ACTIONS.has(action)) ||
@@ -490,8 +531,8 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
     (name === "desktop_window_control" && MUTATING_DESKTOP_WINDOW_ACTIONS.has(action)) ||
     (name === "desktop_clipboard" && (action === "write" || args?.text !== undefined || args?.image_path || args?.file_path)) ||
     (name === "browser_cua" && MUTATING_BROWSER_CUA_ACTIONS.has(action)) ||
-    (name === "browser_devtools" && MUTATING_DEVTOOLS_ACTIONS.has(action)) ||
-    (name === "mcp_hub" && MUTATING_MCP_HUB_ACTIONS.has(action)) ||
+    (name === "browser_devtools" && (MUTATING_DEVTOOLS_ACTIONS.has(action) || Boolean(args?.reconnect) || Boolean(args?.browserUrl))) ||
+    (name === "mcp_hub" && SPAWNING_MCP_HUB_ACTIONS.has(action)) ||
     (name === "terminal_session" && MUTATING_TERMINAL_ACTIONS.has(action)) ||
     name.startsWith("mcp_ext_");
 
@@ -500,12 +541,27 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
   }
 
   if (effectiveProfile === "standard") {
-    const STANDARD_BLOCKED_SHELL = new Set(["run_shell", "run_script", "dispatch_antigravity", "dispatch_gemini_cli"]);
+    const STANDARD_BLOCKED_SHELL = new Set([
+      "run_shell",
+      "run_script",
+      "run_checks",
+      "project_diagnostics",
+      "cocos_build",
+      "dispatch_antigravity",
+      "dispatch_gemini_cli",
+      "desktop_run_steps"
+    ]);
     if (STANDARD_BLOCKED_SHELL.has(name)) {
       return { allowed: false, reason: `Blocked by policy (securityProfile=standard): arbitrary shell/agent execution (${name}) requires securityProfile=power.` };
     }
-    if (name === "dispatch_agent" && (action === "run" || !action)) {
+    if (name === "batch_edit" && (args?.verify || args?.verifyCommand)) {
+      return { allowed: false, reason: "Blocked by policy (securityProfile=standard): batch_edit(verify) executes shell commands and requires securityProfile=power." };
+    }
+    if (name === "dispatch_agent" && action === "run") {
       return { allowed: false, reason: "Blocked by policy (securityProfile=standard): dispatch_agent(run) requires securityProfile=power." };
+    }
+    if (name === "wait_task" && args?.sendInput !== undefined && args?.sendInput !== "") {
+      return { allowed: false, reason: "Blocked by policy (securityProfile=standard): wait_task(sendInput) requires securityProfile=power." };
     }
     if (name === "manage_process" && MUTATING_MANAGE_PROCESS_ACTIONS.has(action)) {
       return { allowed: false, reason: `Blocked by policy (securityProfile=standard): manage_process(${action}) requires securityProfile=power.` };
@@ -513,8 +569,8 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
     if (name === "desktop_window_control" && SHELL_DESKTOP_WINDOW_ACTIONS.has(action)) {
       return { allowed: false, reason: `Blocked by policy (securityProfile=standard): desktop_window_control(${action}) requires securityProfile=power.` };
     }
-    if ((name === "mcp_hub" && MUTATING_MCP_HUB_ACTIONS.has(action)) || name.startsWith("mcp_ext_")) {
-      return { allowed: false, reason: `Blocked by policy (securityProfile=standard): external MCP execution (${name}) requires securityProfile=power.` };
+    if ((name === "mcp_hub" && SPAWNING_MCP_HUB_ACTIONS.has(action)) || name.startsWith("mcp_ext_")) {
+      return { allowed: false, reason: `Blocked by policy (securityProfile=standard): external stdio MCP execution (${name}) requires securityProfile=power.` };
     }
     if (name === "terminal_session" && MUTATING_TERMINAL_ACTIONS.has(action)) {
       return { allowed: false, reason: `Blocked by policy (securityProfile=standard): terminal_session(${action}) requires securityProfile=power.` };
@@ -525,7 +581,7 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
     if (ALWAYS_SHELL_TOOLS.has(name)) {
       return { allowed: false, reason: `Blocked by policy: shell/execution tools are currently disabled (${name}). Re-enable in Admin Console or config.json.` };
     }
-    if (name === "dispatch_agent" && (action === "run" || !action)) {
+    if (name === "dispatch_agent" && action === "run") {
       return { allowed: false, reason: "Blocked by policy: agent dispatch execution is disabled while disableShell=true." };
     }
     if (name === "batch_edit" && (args?.verify || args?.verifyCommand)) {
@@ -558,7 +614,7 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
     if (name === "manage_process" && MUTATING_MANAGE_PROCESS_ACTIONS.has(action)) {
       return { allowed: false, reason: `Blocked by policy: Read-Only Mode blocks manage_process(${action}).` };
     }
-    if (name === "dispatch_agent" && (action === "run" || !action)) {
+    if (name === "dispatch_agent" && action === "run") {
       return { allowed: false, reason: "Blocked by policy: Read-Only Mode blocks dispatch_agent(run)." };
     }
     if (CLICK_CAPABLE_VISION_TOOLS.has(name) && args?.click === true) {
@@ -582,10 +638,10 @@ export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
     if (name === "browser_cua" && MUTATING_BROWSER_CUA_ACTIONS.has(action)) {
       return { allowed: false, reason: `Blocked by policy: Read-Only Mode blocks browser_cua(${action}).` };
     }
-    if (name === "browser_devtools" && MUTATING_DEVTOOLS_ACTIONS.has(action)) {
-      return { allowed: false, reason: `Blocked by policy: Read-Only Mode blocks browser_devtools(${action}).` };
+    if (name === "browser_devtools" && (MUTATING_DEVTOOLS_ACTIONS.has(action) || Boolean(args?.reconnect) || Boolean(args?.browserUrl))) {
+      return { allowed: false, reason: `Blocked by policy: Read-Only Mode blocks browser_devtools(${action || "reconnect"}).` };
     }
-    if ((name === "mcp_hub" && MUTATING_MCP_HUB_ACTIONS.has(action)) || name.startsWith("mcp_ext_")) {
+    if ((name === "mcp_hub" && SPAWNING_MCP_HUB_ACTIONS.has(action)) || name.startsWith("mcp_ext_")) {
       return { allowed: false, reason: `Blocked by policy: Read-Only Mode blocks external MCP tool execution (${name}).` };
     }
     if (name === "terminal_session" && MUTATING_TERMINAL_ACTIONS.has(action)) {

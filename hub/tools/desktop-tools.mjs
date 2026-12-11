@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { validateToolPathArgs } from "../security-core.mjs";
 
 export function registerDesktopTools(server, ctx) {
   const {
@@ -320,7 +321,13 @@ export function registerDesktopTools(server, ctx) {
     },
     async ({ query, pid, window_id, click, matchIndex, delivery_mode, imagePath }) => {
       audit("desktop_ocr_find", { query, pid, window_id, click, matchIndex, hasImagePath: Boolean(imagePath) });
-      if (!IS_WIN && imagePath) {
+      if (!IS_WIN) {
+        if (!imagePath) {
+          return {
+            content: [{ type: "text", text: `[desktop_ocr_find] Live screen capture OCR uses Windows WinRT OCR and requires Windows 10/11. On ${process.platform}, pass imagePath to run offline Apple Vision / Tesseract OCR.` }],
+            isError: true
+          };
+        }
         try {
           const resolvedImg = resolvePathSafe(imagePath);
           let text = "";
@@ -379,7 +386,9 @@ export function registerDesktopTools(server, ctx) {
           isError: true
         };
       } finally {
-        if (tmpPng && !imagePath) fs.rmSync(tmpPng, { force: true });
+        if (tmpPng && !imagePath) {
+          try { fs.rmSync(tmpPng, { force: true }); } catch {}
+        }
       }
     }
   );
@@ -558,6 +567,20 @@ export function registerDesktopTools(server, ctx) {
     },
     async ({ action, args }) => {
       audit("desktop_window_control", { action });
+      try {
+        validateToolPathArgs(
+          args,
+          [
+            "filePath", "file_path", "path", "scriptPath", "script_path",
+            "outputPath", "output_path", "savePath", "save_path",
+            "trajectoryPath", "trajectory_path", "cwd", "file", "files",
+            "appPath", "app_path", "executable", "exe", "imagePath", "image_path"
+          ],
+          resolvePathSafe
+        );
+      } catch (err) {
+        return { content: [{ type: "text", text: `[desktop_window_control security] ${err?.message || err}` }], isError: true };
+      }
       return await callCuaTool(action, args || {}, 60000);
     }
   );

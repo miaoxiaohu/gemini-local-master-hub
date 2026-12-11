@@ -145,20 +145,57 @@ export function registerAgentTaskTools(server, ctx) {
     },
     async ({ action, agent, prompt, workspaceDir, model, timeoutSec, extraArgs }) => {
       if (action === "list_skills" || action === "read_skill") {
-        const skills = collectLocalSkills(readFreshConfigSafe());
+        const rawSkills = collectLocalSkills(readFreshConfigSafe());
+        const deriveSourceLabel = (srcDir) => {
+          const norm = String(srcDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+          const parts = norm.split("/").filter(Boolean);
+          if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === "skills") {
+            return parts[parts.length - 2];
+          }
+          return parts[parts.length - 1] || "local";
+        };
+        const skills = rawSkills.map((s) => {
+          const sourceLabel = deriveSourceLabel(s.source);
+          return { ...s, sourceLabel, id: `${sourceLabel}/${s.name}` };
+        });
         if (action === "list_skills") {
           audit("dispatch_agent", { action, count: skills.length });
-          return { content: [{ type: "text", text: JSON.stringify({ ok: true, count: skills.length, skills: skills.map(({ name, description, path: p }) => ({ name, description, path: p })) }, null, 2) }] };
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                count: skills.length,
+                skills: skills.map(({ id, name, sourceLabel, description, path: p }) => ({ id, name, source: sourceLabel, description, path: p }))
+              }, null, 2)
+            }]
+          };
         }
-        const wanted = String(agent || prompt || "").trim().toLowerCase();
+        const wantedRaw = String(agent || prompt || "").trim();
+        const wanted = wantedRaw.toLowerCase();
+        const wantedColon = wanted.replace(":", "/");
         audit("dispatch_agent", { action, skill: wanted });
-        const hit = wanted ? (skills.find((s) => s.name.toLowerCase() === wanted) || skills.find((s) => s.name.toLowerCase().includes(wanted))) : null;
+        const exactNameMatches = wanted ? skills.filter((s) => s.name.toLowerCase() === wanted) : [];
+        const hit = wanted
+          ? (
+            skills.find((s) => s.id.toLowerCase() === wanted || s.id.toLowerCase() === wantedColon) ||
+            skills.find((s) => s.path.toLowerCase() === wanted) ||
+            exactNameMatches[0] ||
+            skills.find((s) => s.id.toLowerCase().includes(wanted) || s.name.toLowerCase().includes(wanted))
+          )
+          : null;
         if (!hit) {
           return { content: [{ type: "text", text: `Skill '${wanted}' not found. Call dispatch_agent(action='list_skills') first.` }], isError: true };
         }
         const body = fs.readFileSync(hit.path, "utf8");
         const cap = 16000;
-        return { content: [{ type: "text", text: `Skill: ${hit.name}\nPath: ${hit.path}\n\n${body.length > cap ? body.slice(0, cap) + "\n...[truncated; use read_file for the rest]" : body}` }] };
+        const altMatches = exactNameMatches.length > 1 && exactNameMatches[0] === hit
+          ? exactNameMatches.slice(1).map((s) => s.id)
+          : [];
+        const disambigNote = altMatches.length
+          ? `Note: Multiple skills share name '${hit.name}'. Other matches: ${altMatches.join(", ")} (pass id like '${altMatches[0]}' to select).\n`
+          : "";
+        return { content: [{ type: "text", text: `Skill: ${hit.id}\nPath: ${hit.path}\n${disambigNote}\n${body.length > cap ? body.slice(0, cap) + "\n...[truncated; use read_file for the rest]" : body}` }] };
       }
       const { liveCfg, entries } = buildAgentRegistry();
       if (action === "list") {

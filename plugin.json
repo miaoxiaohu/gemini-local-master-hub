@@ -1,7 +1,7 @@
 {
   "name": "gemini-local-master-hub",
   "displayName": "Gemini Local Master Hub",
-  "version": "2.0.6",
+  "version": "2.0.8",
   "description": "Universal cross-platform (Windows/macOS/Linux) Streamable HTTP, OpenAPI 3.1 & stdio MCP hub (53 tools, 9 groups) for Gemini, Meta Muse, Today, Manus Cue, Claude, ChatGPT, Open WebUI & any cloud AI: multi-client routes & anti-collision locks, declarative run_pipeline, pure-Node UTF-8 persistent terminal_session, system_inspect, P95 latency metrics, OAuth 2.1+PIN, Secret Shield, Studio UI, dual-stack browser with per-client tab isolation, WinRT OCR & pluggable dispatch_agent.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/441777523/gemini-local-master-hub",

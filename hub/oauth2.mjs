@@ -347,11 +347,21 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
   }
 
   function revokeTokenByHash(prefixOrHash) {
-    const key = Object.keys(state.tokens).find((h) => h === prefixOrHash || h.startsWith(prefixOrHash));
+    const needle = String(prefixOrHash || "").trim();
+    if (!needle) return false;
+    const key = Object.keys(state.tokens).find((h) => h === needle || h.startsWith(needle));
     if (!key) return false;
-    delete state.tokens[key];
+    const target = state.tokens[key];
+    const targetRefreshHash = target?.refreshHash || null;
+    let revokedCount = 0;
+    for (const [h, rec] of Object.entries(state.tokens)) {
+      if (h === key || (targetRefreshHash && rec?.refreshHash === targetRefreshHash)) {
+        delete state.tokens[h];
+        revokedCount += 1;
+      }
+    }
     saveState();
-    onAudit("oauth_revoke_token", { tokenHashPrefix: key.slice(0, 12) });
+    onAudit("oauth_revoke_token", { tokenHashPrefix: key.slice(0, 12), revokedCount });
     return true;
   }
 
@@ -578,6 +588,10 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       const submittedPin = form.get("pin") || "";
       const submittedNote = String(form.get("user_note") || "").trim().slice(0, 80);
 
+      if (!clientId) {
+        writeJson(res, 400, { error: "invalid_request", error_description: "client_id is required" });
+        return true;
+      }
       const vUri = validateRedirectUri(redirectUri, getAllowedRedirectHosts());
       if (!vUri.ok) {
         writeJson(res, 400, { error: "invalid_request", error_description: vUri.reason });
@@ -622,7 +636,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       if (pinLockedUntil > Date.now()) {
         const nextCsrf = crypto.randomBytes(24).toString("hex");
         setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + 10 * 60 * 1000, MAX_CSRF_TOKENS);
-        res.writeHead(429, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.writeHead(429, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
@@ -648,7 +667,12 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         onAudit("oauth_pin_failed", { client_id: clientId, locked: pinLockedUntil > Date.now() }, { ok: false });
         const nextCsrf = crypto.randomBytes(24).toString("hex");
         setBoundedMap(formCsrfTokens, nextCsrf, Date.now() + 10 * 60 * 1000, MAX_CSRF_TOKENS);
-        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.writeHead(403, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        });
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
@@ -802,6 +826,21 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         } else {
           oldRec.superseded = true;
           oldRec.expiresAt = Math.min(oldRec.expiresAt, now + 5 * 60 * 1000);
+        }
+        // Prune expired tokens & cap total tokens to prevent unbounded growth on repeated refreshes
+        for (const [h, rec] of Object.entries(state.tokens)) {
+          if (!rec || (rec.expiresAt <= now && rec.refreshExpiresAt <= now)) {
+            delete state.tokens[h];
+          }
+        }
+        const tokenKeys = Object.keys(state.tokens);
+        if (tokenKeys.length >= 200) {
+          const removable = tokenKeys
+            .filter((h) => state.tokens[h]?.superseded)
+            .sort((a, b) => (state.tokens[a]?.expiresAt || 0) - (state.tokens[b]?.expiresAt || 0));
+          for (const h of removable.slice(0, Math.max(1, tokenKeys.length - 180))) {
+            delete state.tokens[h];
+          }
         }
         state.tokens[newAccessHash] = {
           ...oldRec,

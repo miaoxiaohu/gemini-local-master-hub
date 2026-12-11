@@ -38,11 +38,11 @@
 
 ---
 
-> **Give Gemini Web, Desktop, and Mobile real hands and eyes on your local computer (`v2.0.0`, 53 tools across 9 groups) — edit code with automatic rollback, keep persistent UTF-8 terminals open, chain multi-step local workflows in one round-trip, control Chrome & Windows apps, and dispatch big jobs to your local AI CLIs. Plus, plug in Meta Muse, Today, Manus Cue, Claude, ChatGPT, or Open WebUI to the exact same hub without collisions.**
+> **Give Gemini Web, Desktop, and Mobile real hands and eyes on your local computer (`v2.0.8`, 53 tools across 9 groups) — edit code with automatic rollback, keep persistent UTF-8 terminals open, chain multi-step local workflows in one round-trip, control Chrome & Windows apps, and dispatch big jobs to your local AI CLIs. Plus, plug in Meta Muse, Today, Manus Cue, Claude, ChatGPT, or Open WebUI to the exact same hub without collisions.**
 
 Out of the box, Gemini Web and Desktop stay trapped in the cloud — they cannot touch files on your disk, keep a terminal alive, run multi-step local tasks, inspect browser console errors, click desktop software, or coordinate the local coding agents already installed on your PC.
 
-**Gemini Local Master Hub (`v2.0.0`)** runs natively on **Windows, macOS, and Linux** and connects **Gemini** (plus any other cloud AI you use) to **53 local tools across 9 toggleable groups** over **Streamable HTTP MCP**, a built-in **OpenAPI 3.1 REST facade** (`/openapi.json`), or local **`--stdio`** — with free permanent HTTPS via **Tailscale Funnel**, **Cloudflare Tunnel**, or **`ngrok`**, and a browser-based **Studio Admin Console (`:28791`)** that stays strictly on localhost:
+**Gemini Local Master Hub (`v2.0.8`)** runs natively on **Windows, macOS, and Linux** and connects **Gemini** (plus any other cloud AI you use) to **53 local tools across 9 toggleable groups** over **Streamable HTTP MCP**, a built-in **OpenAPI 3.1 REST facade** (`/openapi.json`), or local **`--stdio`** — with free permanent HTTPS via **Tailscale Funnel**, **Cloudflare Tunnel**, or **`ngrok`**, and a browser-based **Studio Admin Console (`:28791`)** that stays strictly on localhost:
 
 - **Code Like a Local IDE — With an Automatic Safety Net**: Batch-read files, scan code outlines, search across your whole repo, and edit multiple files atomically; when post-edit checks fail, **`rollbackOnFail`** automatically restores everything, and every edit saves a **Checkpoint** you can roll back in one click.
 - **One Turn Instead of Ten — Faster & Cheaper**: Chain 1–15 local tool steps in a single remote round-trip via **`run_pipeline`** (zero `vm`/`eval`, recursion-guarded) and keep stateful **UTF-8 interactive terminals/REPLs** (`PowerShell`, `Bash`, `Python`, `Node`) alive across turns without native `node-pty` compilation or garbled CJK output.
@@ -57,7 +57,7 @@ Out of the box, Gemini Web and Desktop stay trapped in the cloud — they cannot
 
 | Platform / Directory | Status & Rating | Highlights |
 | :--- | :--- | :--- |
-| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **Officially Listed (`active`)** | Verified namespace `io.github.441777523/gemini-local-master-hub` synced to **`v2.0.0`** |
+| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **Officially Listed (`active`)** | Verified namespace `io.github.441777523/gemini-local-master-hub` auto-synced via GitHub OIDC to **`v2.0.8`** |
 | **[mcprush](https://mcprush.com/to/gemini-local-master-hub-mcp?ref=badge)** | **Security `A`** | Top security grade **`A`** (`high access, no sign-in`) despite full local system automation scope |
 | **[Glama](https://glama.ai/mcp/servers/441777523/gemini-local-master-hub)** | **Claimed · License `A` · TDQS `B` (`3.2/5.0`)** | Container-inspected listing: License **`A`**, Completeness **`4/5`**, Naming **`4/5`**, Quality **`B`**, Maintenance **`B`** |
 | **[OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/441777523/gemini-local-master-hub)** | **Live Automated Supply-Chain Audit (CodeQL + Dependabot)** | **`10/10`** across `Vulnerabilities`, `SAST`, `Security-Policy`, `Token-Permissions`, `Dependency-Update-Tool`, `Binary-Artifacts`, `Dangerous-Workflow`, and `License` |
@@ -82,7 +82,13 @@ One local hub simultaneously serves all your cloud AI products — each with its
 
 ---
 
-## What's New in `v2.0.0` (Full Notes: [CHANGELOG.md](./CHANGELOG.md))
+## What's New in `v2.0.1–v2.0.8` (Latest · Full Notes: [CHANGELOG.md](./CHANGELOG.md))
+- **Fail-Closed Backups, SHA-256 Integrity & Two-Phase Atomic Rollback** — `saveEditBackup` embeds `sha256` and aborts edits on backup failure; `readAndVerifyEditBackup` enforces hash/length checks across `restore_backup`, `restore_checkpoint`, and `batch_edit(rollbackOnFail)`; `batch_edit` refuses rollback atomically if files changed/vanished during `verify`, fails clearly on `verify` failure even when `rollbackOnFail=false` (while preserving `checkpointId`), and `restore_checkpoint` enforces `resolvePathSafe` across MCP & Studio plus logs handoffs.
+- **Hardened `standard` Profile & Pipeline Reliability** — Closed `standard` shell bypasses (`run_checks`, `batch_edit(verify)`, `project_diagnostics`, `cocos_build`, `mcp_hub(search)`, `wait_task(sendInput)`) while allowing default read-only `dispatch_agent({})`; `run_pipeline` blocks numeric/duplicate aliases and unresolved `{{steps.*}}` refs, halts on all-failed `batch_*` steps, passes through images/media with explicit cap metadata, and enforces strict `maxOutputChars` with max-min fair water-filling.
+- **Exact Search/Line-Range Semantics, POSIX Mode & Fast System Inspect** — Strict `read_file`/`batch_read` range checks (preserving EOF clamping & open-ended pagination); exact `N+1` truncation & Windows backslash glob normalization in `find_files`/`grep_search`; POSIX `0755`/`0444` mode preservation across edits/restores; `--local` Studio override; deletion-time trash retention; standalone fast `listening_ports`/`scheduled_tasks`, deduplicated `file_stat`, and multi-word browser counts.
+- **Zero-Click OIDC Registry Publishing & 29/29 CI Tests** — Added SHA-256-verified GitHub OIDC workflow for Official MCP Registry auto-publishing, manifest version-parity CI guard, and **29/29 Ubuntu + Windows tests**.
+
+## What's New in `v2.0.0`
 - **Universal Multi-Client Virtual Routes + Built-in OpenAPI 3.1 Facade + Explicit CORS** — Connect **Gemini, Meta Muse, Today, Manus Cue, Claude, ChatGPT, Open WebUI & Dify** concurrently via isolated `clientPaths`, `GET <base>/openapi.json?groups=...&maxOps=30`, `POST <base>/rest/<tool>`, `createClientResourceLocker`, **DevTools Per-Client Tab Isolation**, and **Cross-Client Shared Memory Delta Sync**.
 - **53 Tools Across 9 Selectable Tool Groups (`enabledToolGroups`)** — Trim active tools globally or per client (`core`, `git`, `exec`, `agents`, `memory`, `desktop`, `browser`, `cocos`, `mcp_hub`) to cut context usage by 60%+ and respect client tool-count limits.
 - **Declarative Multi-Step Pipeline (`run_pipeline`, Tool #51)** — Safe Code Mode with zero `vm`/`eval`: chain 1–15 Hub tools in a single remote round-trip with `{{steps.<id>.json.field}}` interpolation, prototype-pollution protection, recursion guard, and exact `completedSteps`/`executedSteps`/`failedSteps` counts.

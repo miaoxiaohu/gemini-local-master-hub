@@ -144,14 +144,28 @@ export function createMcpHubManager({
       rt.idleTimer = null;
     }
     const tr = rt.transport;
-    const childPid = tr?._process?.pid || tr?.pid || null;
+    const inflightTr = rt.connectingTransport;
     rt.client = null;
     rt.transport = null;
-    if (tr) {
-      tr.close().catch(() => {});
+    rt.connecting = null;
+    rt.connectingTransport = null;
+    for (const t of [tr, inflightTr]) {
+      if (!t) continue;
+      const childPid = t?._process?.pid || t?.pid || null;
+      t.close().catch(() => {});
+      if (childPid) {
+        setTimeout(() => killChildTreeBestEffort(childPid), 350).unref();
+      }
     }
-    if (childPid) {
-      setTimeout(() => killChildTreeBestEffort(childPid), 350).unref();
+  }
+
+  function syncConfig() {
+    const all = getNormalizedConfig();
+    for (const id of Array.from(runtimes.keys())) {
+      if (!all[id] || !all[id].enabled) {
+        closeRuntime(id);
+        runtimes.delete(id);
+      }
     }
   }
 
@@ -189,7 +203,14 @@ export function createMcpHubManager({
     }
     if (rt.connecting) return rt.connecting;
 
-    rt.connecting = (async () => {
+    const CONNECT_TIMEOUT_MS = 25000;
+    const withTimeout = (promise, label) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${label} timed out after ${CONNECT_TIMEOUT_MS}ms`)), CONNECT_TIMEOUT_MS);
+      if (typeof t.unref === "function") t.unref();
+      promise.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+    });
+
+    const connectPromise = (async () => {
       const transport = new StdioClientTransport({
         command: cfg.command,
         args: cfg.args,
@@ -197,6 +218,7 @@ export function createMcpHubManager({
         env: sanitizeChildEnv(cfg.env),
         stderr: "pipe"
       });
+      rt.connectingTransport = transport;
       const client = new Client({ name: "gemini-hub-aggregator", version: "1.0.0" }, { capabilities: {} });
 
       transport.onclose = () => {
@@ -209,14 +231,22 @@ export function createMcpHubManager({
       transport.onerror = () => {};
 
       try {
-        await client.connect(transport);
-        const listRes = await client.listTools();
+        await withTimeout(client.connect(transport), `connect("${id}")`);
+        const listRes = await withTimeout(client.listTools(), `listTools("${id}")`);
+        if (rt.connecting !== connectPromise) {
+          const orphanPid = transport?._process?.pid || transport?.pid || null;
+          transport.close().catch(() => {});
+          if (orphanPid) setTimeout(() => killChildTreeBestEffort(orphanPid), 200).unref();
+          throw new Error(`External MCP "${id}" connection superseded by reconnect/close.`);
+        }
         rt.client = client;
         rt.transport = transport;
+        rt.connectingTransport = null;
         rt.tools = Array.isArray(listRes?.tools) ? listRes.tools : [];
         touchIdleTimer(id, cfg);
         return rt;
       } catch (err) {
+        if (rt.connectingTransport === transport) rt.connectingTransport = null;
         const failedPid = transport?._process?.pid || transport?.pid || null;
         transport.close().catch(() => {});
         if (failedPid) setTimeout(() => killChildTreeBestEffort(failedPid), 200).unref();
@@ -224,11 +254,12 @@ export function createMcpHubManager({
         throw new Error(`Failed to connect external MCP "${id}": ${err?.message || err}`);
       }
     })();
+    rt.connecting = connectPromise;
 
     try {
-      return await rt.connecting;
+      return await connectPromise;
     } finally {
-      rt.connecting = null;
+      if (rt.connecting === connectPromise) rt.connecting = null;
     }
   }
 
@@ -383,5 +414,5 @@ export function createMcpHubManager({
     for (const id of [...runtimes.keys()]) closeRuntime(id);
   }
 
-  return { listServers, searchTools, callTool, reconnect, closeAll, scanLocalMcpConfigs, getDirectTools, warmDirectServers };
+  return { listServers, searchTools, callTool, reconnect, syncConfig, closeAll, scanLocalMcpConfigs, getDirectTools, warmDirectServers };
 }

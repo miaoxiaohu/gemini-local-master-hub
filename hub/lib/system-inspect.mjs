@@ -202,7 +202,9 @@ async function probeSingleToolchain(name, versionArgs, { explicitPath = "", extr
   // Special fast path for flutter: read SDK version file directly instead of invoking slow flutter CLI
   if (name === "flutter") {
     try {
-      const verFile = path.resolve(path.dirname(resolvedPath), "..", "version");
+      let realFlutter = resolvedPath;
+      try { realFlutter = fs.realpathSync(resolvedPath); } catch {}
+      const verFile = path.resolve(path.dirname(realFlutter), "..", "version");
       if (fs.existsSync(verFile)) {
         return {
           name,
@@ -219,7 +221,7 @@ async function probeSingleToolchain(name, versionArgs, { explicitPath = "", extr
     let stdout = "";
     let stderr = "";
     if (isWin && /\.(cmd|bat)$/i.test(resolvedPath)) {
-      const psScript = "$a = @(); if ($env:HUB_TOOL_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_TOOL_ARGS_JSON) }; & $env:HUB_TOOL_BIN @a";
+      const psScript = "$ProgressPreference = 'SilentlyContinue'; $a = @(); if ($env:HUB_TOOL_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_TOOL_ARGS_JSON) }; (& $env:HUB_TOOL_BIN @a 2>&1 | ForEach-Object { $_.ToString() }) -join \"`n\"";
       const enc = Buffer.from(psScript, "utf16le").toString("base64");
       ({ stdout, stderr } = await execPowershellAsync(
         ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
@@ -235,13 +237,21 @@ async function probeSingleToolchain(name, versionArgs, { explicitPath = "", extr
     } else {
       ({ stdout, stderr } = await execFileAsync(resolvedPath, versionArgs, { timeout: 5000 }));
     }
-    const raw = (stdout || stderr || "").trim();
+    const cleanClixml = (txt) => String(txt || "")
+      .replace(/^#<\s*CLIXML\s*\r?\n?/i, "")
+      .replace(/<Objs\b[\s\S]*?<\/Objs>/gi, "")
+      .trim();
+    const raw = cleanClixml(stdout) || cleanClixml(stderr);
     const firstLine = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
     return { name, installed: true, healthy: Boolean(firstLine), path: resolvedPath, version: firstLine ? firstLine.slice(0, 140) : null };
   } catch (err) {
-    const raw = String(err?.stdout || err?.stderr || "").trim();
-    const firstLine = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
-    const reason = firstLine ? firstLine.slice(0, 140) : (err?.killed ? "version check timed out" : `exit code ${err?.code ?? "unknown"}`);
+    const cleanErr = String(err?.stdout || err?.stderr || "")
+      .replace(/^#<\s*CLIXML\s*\r?\n?/i, "")
+      .replace(/<Objs\b[\s\S]*?<\/Objs>/gi, "")
+      .trim();
+    const errLines = cleanErr.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const summary = errLines.slice(0, 2).join(" | ");
+    const reason = summary ? summary.slice(0, 220) : (err?.killed ? "version check timed out" : `exit code ${err?.code ?? "unknown"}`);
     return { name, installed: true, healthy: false, path: resolvedPath, version: null, error: reason };
   }
 }
@@ -520,7 +530,8 @@ export async function systemInspectSafe({
       }
 
       if (!query || matchesOrQuery("msvc vs visual studio build tools", query)) {
-        const vswhere = "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+        const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+        const vswhere = path.join(pf86, "Microsoft Visual Studio", "Installer", "vswhere.exe");
         if (fs.existsSync(vswhere)) {
           try {
             const { stdout } = await execFileAsync(vswhere, ["-latest", "-products", "*", "-format", "json"], { timeout: 4000 });
@@ -617,16 +628,19 @@ export async function systemInspectSafe({
       const parsed = JSON.parse(stdout.trim() || "[]");
       list = Array.isArray(parsed) ? parsed : [parsed];
     } else {
-      const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,rss=,comm=,args="], { timeout: 8000 });
+      const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,rss=,args="], { timeout: 8000 });
       for (const ln of stdout.split(/\r?\n/)) {
-        const m = ln.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+        const m = ln.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
         if (!m) continue;
+        const cmdLine = (m[4] || "").trim();
+        const firstTok = cmdLine.split(/\s+/)[0] || "";
+        const procName = path.basename(firstTok) || firstTok;
         list.push({
           pid: Number(m[1]),
           ppid: Number(m[2]),
           workingSetMB: Number((Number(m[3]) / 1024).toFixed(1)),
-          name: m[4],
-          commandLine: m[5] || ""
+          name: procName,
+          commandLine: cmdLine
         });
       }
     }
@@ -691,7 +705,7 @@ export async function systemInspectSafe({
           ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
         }
       }
-      portLines = stdout.split(/\r?\n/).slice(0, 60).filter((l) => l.trim() && matchesOrQuery(l, query)).slice(0, limit);
+      portLines = stdout.split(/\r?\n/).filter((l) => l.trim() && matchesOrQuery(l, query)).slice(0, limit);
     } catch {}
     return { ok: true, action: "listening_ports", platform: process.platform, listeningPortsRaw: portLines };
   }
@@ -798,7 +812,7 @@ export async function systemInspectSafe({
           ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
         }
       }
-      portLines = stdout.split(/\r?\n/).slice(0, 60).filter((l) => l.trim() && matchesOrQuery(l, query)).slice(0, limit);
+      portLines = stdout.split(/\r?\n/).filter((l) => l.trim() && matchesOrQuery(l, query)).slice(0, limit);
     } catch {}
     return { ok: true, action: "services_and_tasks", platform: process.platform, listeningPortsRaw: portLines };
   }

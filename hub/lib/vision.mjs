@@ -43,20 +43,73 @@ export async function detectProxyUrl() {
   }
 }
 
+// Pure-Node PNG/JPEG header parser so non-Windows hosts report accurate dimensions and MIME type
+function detectImageMeta(filePath) {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(65536);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    if (n >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return { mimeType: "image/png", width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (n >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2;
+      while (i + 8 < n) {
+        if (buf[i] !== 0xff) { i++; continue; }
+        const marker = buf[i + 1];
+        if (marker === 0xd8 || marker === 0xd9) { i += 2; continue; }
+        const segLen = buf.readUInt16BE(i + 2);
+        if (segLen < 2) break;
+        if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+          if (i + 9 <= n) {
+            return { mimeType: "image/jpeg", height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+          }
+          break;
+        }
+        i += 2 + segLen;
+      }
+      return { mimeType: "image/jpeg", width: 0, height: 0 };
+    }
+    if (n >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+      return { mimeType: "image/webp", width: 0, height: 0 };
+    }
+  } catch {}
+  return { mimeType: "image/jpeg", width: 0, height: 0 };
+}
+
 // Helper: get image dimensions, optionally crop region, and downscale to maxDim (Windows .NET, macOS sips, or raw fallback)
 async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = null) {
   fs.mkdirSync(tmpDir, { recursive: true });
   const outPath = path.join(tmpDir, `vis_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.jpg`);
   const hasCrop = Boolean(crop && Number.isFinite(crop.width) && Number.isFinite(crop.height) && crop.width > 0 && crop.height > 0);
   if (process.platform !== "win32") {
+    const origMeta = detectImageMeta(inputPath);
     if (process.platform === "darwin") {
       try {
         await execFileAsync("sips", ["-s", "format", "jpeg", "-Z", String(Math.max(256, maxDim)), inputPath, "--out", outPath], { timeout: 15000 });
-        return { jpegPath: outPath, origW: 0, origH: 0, sentW: 0, sentH: 0, cropApplied: null };
+        const sentMeta = detectImageMeta(outPath);
+        return {
+          jpegPath: outPath,
+          mimeType: sentMeta.mimeType || "image/jpeg",
+          origW: origMeta.width,
+          origH: origMeta.height,
+          sentW: sentMeta.width || origMeta.width,
+          sentH: sentMeta.height || origMeta.height,
+          cropApplied: null
+        };
       } catch {}
     }
     fs.copyFileSync(inputPath, outPath);
-    return { jpegPath: outPath, origW: 0, origH: 0, sentW: 0, sentH: 0, cropApplied: null };
+    return {
+      jpegPath: outPath,
+      mimeType: origMeta.mimeType || "image/jpeg",
+      origW: origMeta.width,
+      origH: origMeta.height,
+      sentW: origMeta.width,
+      sentH: origMeta.height,
+      cropApplied: null
+    };
   }
   const cx = hasCrop ? Math.max(0, Math.round(Number(crop.x) || 0)) : 0;
   const cy = hasCrop ? Math.max(0, Math.round(Number(crop.y) || 0)) : 0;
@@ -140,7 +193,7 @@ export async function visionInspectGemini({
         {
           parts: [
             { text: `${systemHint}\n\nUser request: ${prompt}` },
-            { inline_data: { mime_type: "image/jpeg", data: b64 } }
+            { inline_data: { mime_type: prepared.mimeType || "image/jpeg", data: b64 } }
           ]
         }
       ],
@@ -291,8 +344,8 @@ export async function visionInspectGemini({
       answer: answerText || "(empty model response)"
     };
   } finally {
-    if (prepared?.jpegPath) fs.rmSync(prepared.jpegPath, { force: true });
-    if (bodyFile) fs.rmSync(bodyFile, { force: true });
-    if (curlCfgFile) fs.rmSync(curlCfgFile, { force: true });
+    if (prepared?.jpegPath) { try { fs.rmSync(prepared.jpegPath, { force: true }); } catch {} }
+    if (bodyFile) { try { fs.rmSync(bodyFile, { force: true }); } catch {} }
+    if (curlCfgFile) { try { fs.rmSync(curlCfgFile, { force: true }); } catch {} }
   }
 }

@@ -324,21 +324,38 @@ function startTunnel() {
     return;
   }
 
+  function readLiveCfg() {
+    try {
+      return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+      return cfg;
+    }
+  }
+  function formatActiveEndpoint(origin) {
+    const live = readLiveCfg();
+    const isOAuth = String(live.authMode || "").trim().toLowerCase() === "oauth2";
+    return {
+      isOAuth,
+      live,
+      endpoint: isOAuth ? `${origin}/mcp` : `${origin}${live.secretPath}`,
+      masked: isOAuth ? `${origin}/mcp` : `${origin}${maskSecretPath(live.secretPath)}`
+    };
+  }
+
   let child;
   const protocol = cfg.tunnelProtocol || "http2";
 
   if (TUNNEL_MODE === "tailscale-funnel") {
-    const isOAuth = String(cfg.authMode || "").trim().toLowerCase() === "oauth2";
     const dnsName = getTailscaleDnsName();
     if (dnsName) {
       const origin = `https://${dnsName}`;
-      const activeEndpoint = isOAuth ? `${origin}/mcp` : `${origin}${cfg.secretPath}`;
-      try { fs.writeFileSync(URL_FILE, activeEndpoint, "utf8"); } catch {}
+      const ep = formatActiveEndpoint(origin);
+      try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
       console.log(`[hub-daemon] Starting permanent Tailscale Funnel (${origin}) -> 127.0.0.1:${port}...`);
-      if (isOAuth) {
-        console.log(`[READY] Permanent OAuth 2.1 MCP Endpoint: ${origin}/mcp`);
+      if (ep.isOAuth) {
+        console.log(`[READY] Permanent OAuth 2.1 MCP Endpoint: ${ep.endpoint}`);
       } else {
-        console.log(`[READY] Permanent SecretPath MCP Endpoint: ${origin}${maskSecretPath(cfg.secretPath)} (full URL saved to ${URL_FILE})`);
+        console.log(`[READY] Permanent SecretPath MCP Endpoint: ${ep.masked} (full URL saved to ${URL_FILE})`);
       }
       setTimeout(() => selfCheckExternalHttps(origin).catch(() => {}), 3500).unref();
     } else {
@@ -359,9 +376,9 @@ function startTunnel() {
       const m = tsBuf.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i);
       if (m && m[0] !== lastTsUrl) {
         lastTsUrl = m[0];
-        const activeEndpoint = isOAuth ? `${m[0]}/mcp` : `${m[0]}${cfg.secretPath}`;
-        try { fs.writeFileSync(URL_FILE, activeEndpoint, "utf8"); } catch {}
-        console.log(`[READY] Permanent Tailscale Funnel MCP Endpoint: ${isOAuth ? `${m[0]}/mcp` : `${m[0]}${maskSecretPath(cfg.secretPath)}`}`);
+        const ep = formatActiveEndpoint(m[0]);
+        try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
+        console.log(`[READY] Permanent Tailscale Funnel MCP Endpoint: ${ep.masked}`);
         setTimeout(() => selfCheckExternalHttps(m[0]).catch(() => {}), 2500).unref();
       }
     };
@@ -373,10 +390,10 @@ function startTunnel() {
       console.error("[hub-daemon] ngrok binary not found in PATH. Tunnel stopped; local MCP remains available.");
       return;
     }
-    const isOAuth = String(cfg.authMode || "").trim().toLowerCase() === "oauth2";
     const ngArgs = ["http", String(port)];
-    if (cfg.ngrokDomain) ngArgs.push(`--domain=${cfg.ngrokDomain}`);
-    console.log(`[hub-daemon] Starting ngrok tunnel -> 127.0.0.1:${port}${cfg.ngrokDomain ? ` (${cfg.ngrokDomain})` : ""}...`);
+    const liveNg = readLiveCfg();
+    if (liveNg.ngrokDomain) ngArgs.push(`--domain=${liveNg.ngrokDomain}`);
+    console.log(`[hub-daemon] Starting ngrok tunnel -> 127.0.0.1:${port}${liveNg.ngrokDomain ? ` (${liveNg.ngrokDomain})` : ""}...`);
     child = spawn(ngBin, ngArgs, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: !IS_WIN });
     child.stderr?.on("data", (buf) => process.stderr.write(buf));
     let ngExited = false;
@@ -391,9 +408,9 @@ function startTunnel() {
             const data = await res.json();
             const pub = data?.tunnels?.find((t) => /^https:/i.test(t.public_url))?.public_url;
             if (pub) {
-              const activeEndpoint = isOAuth ? `${pub}/mcp` : `${pub}${cfg.secretPath}`;
-              try { fs.writeFileSync(URL_FILE, activeEndpoint, "utf8"); } catch {}
-              console.log(`[READY] ngrok MCP Endpoint: ${isOAuth ? `${pub}/mcp` : `${pub}${maskSecretPath(cfg.secretPath)}`}`);
+              const ep = formatActiveEndpoint(pub);
+              try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
+              console.log(`[READY] ngrok MCP Endpoint: ${ep.masked}`);
               return;
             }
           }
@@ -405,9 +422,10 @@ function startTunnel() {
       console.error(`[hub-daemon] Named tunnel configuration missing: ${TUNNEL_CFG}. Tunnel stopped; local MCP remains available.`);
       return;
     }
-    const tunnelName = cfg.tunnelName || "gemini-hub";
-    const domain = cfg.publicDomain || "YOUR_DOMAIN";
-    const maskedUrl = `https://${domain}${maskSecretPath(cfg.secretPath)}`;
+    const liveNamed = readLiveCfg();
+    const tunnelName = liveNamed.tunnelName || "gemini-hub";
+    const domain = liveNamed.publicDomain || "YOUR_DOMAIN";
+    const maskedUrl = `https://${domain}${maskSecretPath(liveNamed.secretPath)}`;
     fs.rmSync(URL_FILE, { force: true });
     console.log(`[hub-daemon] Starting permanent Cloudflare Named Tunnel (${domain})...`);
     console.log(`[READY] OAuth 2.1 MCP Endpoint: https://${domain}/mcp`);
@@ -434,10 +452,12 @@ function startTunnel() {
       const m = quickBuf.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
       if (m && m[0] !== lastQuickUrl) {
         lastQuickUrl = m[0];
-        const fullUrl = `${m[0]}${cfg.secretPath}`;
-        try { fs.writeFileSync(URL_FILE, fullUrl, "utf8"); } catch {}
+        const ep = formatActiveEndpoint(m[0]);
+        try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
         console.log(`[READY] Temporary OAuth 2.1 MCP Endpoint: ${m[0]}/mcp`);
-        console.log(`[READY] Temporary Legacy Endpoint: ${m[0]}${maskSecretPath(cfg.secretPath)} (full URL saved to ${URL_FILE})`);
+        if (!ep.isOAuth) {
+          console.log(`[READY] Temporary Legacy Endpoint: ${ep.masked} (full URL saved to ${URL_FILE})`);
+        }
       }
     };
     child.stdout.on("data", onData);

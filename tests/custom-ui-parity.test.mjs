@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { loadCustomConsoleHtml } from "../hub/custom-ui/custom-console-hook.mjs";
+import { startAdminConsole } from "../hub/admin-console.mjs";
+
+const REPO_DIR = path.resolve(import.meta.dirname, "..");
+const ADMIN_CONSOLE_PATH = path.join(REPO_DIR, "hub", "admin-console.mjs");
+const CUSTOM_HTML_PATH = path.join(REPO_DIR, "hub", "custom-ui", "console.html");
+
+// Upstream endpoints intentionally replaced or not needed in the custom Argon UI
+const IGNORED_UPSTREAM_APIS = new Set([
+  "/api/pick-folder" // Replaced by in-browser folder picker modal (/api/fs-dirs)
+]);
+
+// Upstream data-action handlers intentionally replaced or omitted
+const IGNORED_UPSTREAM_ACTIONS = new Set([]);
+
+test("custom-ui parity: all upstream /api/* endpoints and data-actions are wired into hub/custom-ui/console.html", () => {
+  const upstreamSrc = fs.readFileSync(ADMIN_CONSOLE_PATH, "utf8");
+  const customHtml = fs.readFileSync(CUSTOM_HTML_PATH, "utf8");
+
+  // 1. Scan upstream backend routes: url.pathname === "/api/..."
+  const apiMatches = [...upstreamSrc.matchAll(/url\.pathname\s*===\s*["'](\/api\/[a-z0-9/_-]+)["']/gi)].map((m) => m[1]);
+  const upstreamApis = [...new Set(apiMatches)].sort();
+  const missingApis = upstreamApis.filter((ep) => !IGNORED_UPSTREAM_APIS.has(ep) && !customHtml.includes(ep));
+  assert.deepEqual(
+    missingApis,
+    [],
+    `发现上游新增 API 尚未接入 hub/custom-ui/console.html: ${missingApis.join(", ")}。请查看 docs/CUSTOM_UI_UPGRADE.md 按需补充对应卡片或加入 IGNORED_UPSTREAM_APIS。`
+  );
+
+  // 2. Scan upstream default UI data-action="..."
+  const actionMatches = [...upstreamSrc.matchAll(/data-action=["']([a-z0-9_-]+)["']/gi)].map((m) => m[1]);
+  const upstreamActions = [...new Set(actionMatches)].sort();
+  const missingActions = upstreamActions.filter(
+    (act) => !IGNORED_UPSTREAM_ACTIONS.has(act) && !customHtml.includes(`"${act}"`) && !customHtml.includes(`'${act}'`)
+  );
+  assert.deepEqual(
+    missingActions,
+    [],
+    `发现上游新增 UI 动作 (data-action) 尚未接入 hub/custom-ui/console.html: ${missingActions.join(", ")}。`
+  );
+});
+
+test("custom-ui integrity: console.html inline <script> parses cleanly and serves / + /api/overview", async () => {
+  const rendered = loadCustomConsoleHtml("test-csrf-token-123");
+  assert.ok(rendered && rendered.includes("LuCI Argon Console"), "Expected custom Argon HTML");
+  assert.ok(rendered.includes('"test-csrf-token-123"'), "Expected injected CSRF token");
+
+  // Syntax-check inline <script>
+  const match = rendered.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, "Expected inline <script> block in console.html");
+  const tmpJs = path.join(os.tmpdir(), `custom_ui_check_${process.pid}.js`);
+  fs.writeFileSync(tmpJs, match[1], "utf8");
+  try {
+    execFileSync(process.execPath, ["--check", tmpJs], { stdio: "pipe" });
+  } finally {
+    try { fs.unlinkSync(tmpJs); } catch {}
+  }
+
+  // Live HTTP smoke test on ephemeral port
+  const handle = startAdminConsole({
+    port: 0,
+    mcpPort: 28790,
+    version: "2.0.6",
+    dataDir: path.join(REPO_DIR, "hub"),
+    getConfig: () => ({ readOnlyMode: false, disableShell: false, secretShield: true, sensitivePathGuard: true, authMode: "legacy", allowedRoots: [] }),
+    updateConfig: (p) => p,
+    rotateSecretPath: () => ({ masked: "/mcp-***" }),
+    getOAuthStatus: () => ({ pin: "ABCD-1234-5678", pinNote: "", activeTokens: [] }),
+    rotatePin: () => "WXYZ-9876-5432",
+    revokeAllTokens: () => ({ revokedTokens: 0 }),
+    revokeToken: () => true,
+    getAgents: () => [],
+    setAgentEnabled: () => {},
+    readAuditRecent: () => [],
+    getRuntimeOverview: () => ({ startedAt: Date.now(), uptimeSec: 5, memoryMb: 40, nodeVersion: process.version, activeConnections: [], recentClients: [], totalHttpCalls: 1, totalAuthFailures: 0 }),
+    maskSecretPath: (p) => p || "/***"
+  });
+
+  await new Promise((r) => handle.server.once("listening", r));
+  const port = handle.server.address().port;
+  try {
+    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.ok(htmlText.includes("LuCI Argon Console"));
+
+    const ovRes = await fetch(`http://127.0.0.1:${port}/api/overview`, {
+      headers: { "X-CSRF-Token": handle.csrfToken }
+    });
+    assert.equal(ovRes.status, 200);
+    const ovJson = await ovRes.json();
+    assert.equal(ovJson.runtime.totalHttpCalls, 1);
+    assert.ok(Array.isArray(ovJson.recentCalls));
+  } finally {
+    handle.close();
+  }
+});

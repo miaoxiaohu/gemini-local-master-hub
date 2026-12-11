@@ -3399,7 +3399,7 @@ function resolveEffectiveAuthMode(cfg = config) {
   return String(cfg?.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
 }
 
-const runtimeTracker = createRuntimeTracker();
+const runtimeTracker = createRuntimeTracker({ dataDir: DATA_DIR });
 
 const httpServer = http.createServer(async (req, res) => {
   let url;
@@ -3641,6 +3641,12 @@ const httpServer = http.createServer(async (req, res) => {
         return;
       }
     }
+    const restConnId = runtimeTracker.beginRequest({
+      principal: requestPrincipal,
+      userNote: requestUserNote,
+      ip: clientIp,
+      body: { method: "tools/call", params: { name: openApiSubRoute.toolName } }
+    });
     const server = createMcpServer({
       principal: requestPrincipal,
       clientId: requestClientId,
@@ -3658,6 +3664,7 @@ const httpServer = http.createServer(async (req, res) => {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Internal tool execution error" }));
     } finally {
+      runtimeTracker.endRequest(restConnId);
       server.close().catch(() => {});
     }
     return;
@@ -3739,12 +3746,6 @@ function maskSecretPath(p) {
   if (!p || p.length <= 10) return "/***";
   return `${p.slice(0, 9)}****`;
 }
-
-httpServer.on("error", (err) => {
-  console.error(`[gemini-local-master-hub] HTTP server error (${err?.code || "UNKNOWN"}): ${err?.message || err}`);
-  try { audit("http_server_error", { code: err?.code, message: err?.message }); } catch {}
-  process.exit(1);
-});
 
 let fatalExiting = false;
 process.on("uncaughtException", (err) => {

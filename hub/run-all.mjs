@@ -52,6 +52,15 @@ if (cliCmd === "doctor" || cliCmd === "install-rule") {
 
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
+const _origLog = console.log.bind(console);
+const _origErr = console.error.bind(console);
+function _logTs() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `[${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}]`;
+}
+console.log = (...args) => _origLog(_logTs(), ...args);
+console.error = (...args) => _origErr(_logTs(), ...args);
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || os.homedir() || "";
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || path.join(USER_HOME, "AppData", "Local");

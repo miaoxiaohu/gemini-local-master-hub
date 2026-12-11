@@ -121,4 +121,27 @@ test("runtime-tracker: records per-user realtime & hourly callSeries buckets acc
   assert.equal(ov.callSeries.realtime.series[0].total, 2);
   assert.equal(ov.callSeries.realtime.series[1].user, "SecretPath");
   assert.equal(ov.callSeries.realtime.series[1].total, 1);
+
+  // Verify startup hydration from audit.jsonl
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gmh-tracker-"));
+  try {
+    const nowIso = new Date().toISOString();
+    const tenMinAgoIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    const twoHoursAgoIso = new Date(Date.now() - 120 * 60_000).toISOString();
+    const lines = [
+      JSON.stringify({ ts: nowIso, tool: "list_dir", principal: "oauth:Gemini", userNote: "办公室电脑" }),
+      JSON.stringify({ ts: tenMinAgoIso, tool: "read_file", principal: "oauth:Gemini", userNote: "办公室电脑" }),
+      JSON.stringify({ ts: twoHoursAgoIso, tool: "old_call", principal: "oauth:Old", userNote: "旧记录" })
+    ].join("\n") + "\n";
+    fs.writeFileSync(path.join(tmpDir, "audit.jsonl"), lines, "utf8");
+
+    const hydrated = createRuntimeTracker({ dataDir: tmpDir }).getOverview();
+    assert.equal(hydrated.callSeries.hourly.series.length, 1);
+    assert.equal(hydrated.callSeries.hourly.series[0].user, "办公室电脑");
+    assert.equal(hydrated.callSeries.hourly.series[0].total, 2);
+    assert.equal(hydrated.callSeries.realtime.series.length, 1);
+    assert.equal(hydrated.callSeries.realtime.series[0].total, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

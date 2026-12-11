@@ -3349,6 +3349,40 @@ function resolveEffectiveAuthMode(cfg = config) {
   return String(cfg?.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
 }
 
+const HUB_STARTED_AT = Date.now();
+const activeConnections = new Map();
+const recentClients = new Map();
+let totalHttpCalls = 0;
+let totalAuthFailures = 0;
+let nextConnSeq = 1;
+
+function recordRecentClient({ principal, userNote, ip, toolLabel }) {
+  const key = `${principal || "unknown"}|${userNote || ""}|${ip || ""}`;
+  const existing = recentClients.get(key);
+  const nowIso = new Date().toISOString();
+  if (existing) {
+    existing.lastSeenAt = nowIso;
+    existing.callCount += 1;
+    if (toolLabel) existing.lastTool = toolLabel;
+    recentClients.delete(key);
+    recentClients.set(key, existing);
+    return;
+  }
+  if (recentClients.size >= 50) {
+    const oldestKey = recentClients.keys().next().value;
+    if (oldestKey !== undefined) recentClients.delete(oldestKey);
+  }
+  recentClients.set(key, {
+    key,
+    principal: principal || "unknown",
+    userNote: userNote || "",
+    ip: ip || "-",
+    lastSeenAt: nowIso,
+    callCount: 1,
+    lastTool: toolLabel || ""
+  });
+}
+
 const httpServer = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
   syncConfigFromDiskIfChanged();
@@ -3456,18 +3490,22 @@ const httpServer = http.createServer(async (req, res) => {
 
   let requestPrincipal = null;
   let requestClientId = "legacy";
+  let requestUserNote = "";
   let requestPolicyOverrides = {};
   if (authMode === "oauth2") {
     if (effectivePathname === "/mcp") {
       const oauthCheck = oauth2.verifyBearerToken(req.headers["authorization"]);
       if (!oauthCheck.ok) {
+        totalAuthFailures += 1;
         recordAuthFailure(clientIp);
         oauth2.sendWwwAuthenticate401(req, res, oauthCheck.expired ? "Access token expired" : "Bearer access token required");
         return;
       }
       requestClientId = String(oauthCheck.client_name || oauthCheck.client_id || "oauth").toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 32);
       requestPrincipal = `oauth:${oauthCheck.client_name || oauthCheck.client_id}`;
+      requestUserNote = oauthCheck.userNote || "";
     } else {
+      totalAuthFailures += 1;
       const limited = recordAuthFailure(clientIp);
       res.writeHead(
         limited ? 429 : 403,
@@ -3483,6 +3521,7 @@ const httpServer = http.createServer(async (req, res) => {
       requestClientId = authRes.clientId;
       requestPolicyOverrides = authRes.policyOverrides;
     } else {
+      totalAuthFailures += 1;
       const limited = recordAuthFailure(clientIp);
       res.writeHead(
         limited ? 429 : 403,
@@ -3632,6 +3671,26 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
+    const rpcMethod = String(body?.method || "unknown");
+    const rpcTool = rpcMethod === "tools/call" ? String(body?.params?.name || "") : "";
+    const connId = `c_${nextConnSeq++}`;
+    totalHttpCalls += 1;
+    activeConnections.set(connId, {
+      id: connId,
+      principal: requestPrincipal,
+      userNote: requestUserNote,
+      method: rpcMethod,
+      toolName: rpcTool,
+      ip: clientIp,
+      startedAt: new Date().toISOString()
+    });
+    recordRecentClient({
+      principal: requestPrincipal,
+      userNote: requestUserNote,
+      ip: clientIp,
+      toolLabel: rpcTool || rpcMethod
+    });
+
     const server = createMcpServer({
       principal: requestPrincipal,
       clientId: requestClientId,
@@ -3639,6 +3698,7 @@ const httpServer = http.createServer(async (req, res) => {
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
+      activeConnections.delete(connId);
       transport.close().catch(() => {});
       server.close().catch(() => {});
     });
@@ -3651,6 +3711,8 @@ const httpServer = http.createServer(async (req, res) => {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Internal MCP transport error" }));
       }
+    } finally {
+      activeConnections.delete(connId);
     }
     return;
   }
@@ -3776,6 +3838,18 @@ if (IS_STDIO_MODE) {
         updateConfigLive({ agents: curAgents });
       },
       readAuditRecent: (opts) => auditLogger.readRecent(opts),
+      getRuntimeOverview: () => ({
+        startedAt: HUB_STARTED_AT,
+        uptimeSec: Math.floor((Date.now() - HUB_STARTED_AT) / 1000),
+        memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        nodeVersion: process.version,
+        activeConnections: Array.from(activeConnections.values()),
+        recentClients: Array.from(recentClients.values())
+          .sort((a, b) => String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")))
+          .slice(0, 12),
+        totalHttpCalls,
+        totalAuthFailures
+      }),
       getMetrics: () => computeToolMetrics({ dataDir: DATA_DIR }),
       validatePolicyPatch: (patch, cur) => validatePolicyPatch(patch, cur),
       getCheckpoints: (limit) => checkpointStore.listCheckpoints({ limit }),

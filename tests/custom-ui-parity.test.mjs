@@ -205,3 +205,53 @@ test("runtime-tracker: records per-user realtime & hourly callSeries buckets acc
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("win32-desktop fallback parity: actions and parameter flags match win32-desktop.ps1", () => {
+  const psPath = path.join(REPO_DIR, "hub", "win32-desktop.ps1");
+  const psSrc = fs.readFileSync(psPath, "utf8");
+  const paramBlockMatch = psSrc.match(/param\s*\(([\s\S]*?)\r?\n\)/);
+  assert.ok(paramBlockMatch, "Expected param(...) block in hub/win32-desktop.ps1");
+  const paramBlock = paramBlockMatch[1];
+
+  const validParams = new Set([...paramBlock.matchAll(/\$([A-Za-z0-9_]+)/g)].map((m) => m[1]));
+  const actionSetMatch = paramBlock.match(/\[ValidateSet\(([^)]+)\)\]\s*\r?\n\s*\[string\]\$Action/);
+  assert.ok(actionSetMatch, "Expected ValidateSet on $Action in hub/win32-desktop.ps1");
+  const validActions = new Set([...actionSetMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+
+  const callerFiles = [
+    path.join(REPO_DIR, "hub", "server.mjs"),
+    path.join(REPO_DIR, "hub", "tools", "desktop-tools.mjs")
+  ];
+  for (const file of callerFiles) {
+    const src = fs.readFileSync(file, "utf8");
+    const blocks = [...src.matchAll(/const\s+psArgs\s*=\s*\[([\s\S]*?)runWin32DesktopFallback\(/g)];
+    assert.ok(blocks.length > 0, `Expected runWin32DesktopFallback call(s) in ${path.basename(file)}`);
+    for (const m of blocks) {
+      const snippet = m[1];
+      for (const actMatch of snippet.matchAll(/"-Action"\s*,\s*"([^"]+)"/g)) {
+        assert.ok(
+          validActions.has(actMatch[1]),
+          `${path.basename(file)} passes invalid -Action "${actMatch[1]}" (valid: ${[...validActions].join(", ")})`
+        );
+      }
+      for (const flagMatch of snippet.matchAll(/"-([A-Z][A-Za-z0-9_]*)"/g)) {
+        assert.ok(
+          validParams.has(flagMatch[1]),
+          `${path.basename(file)} passes unknown parameter -${flagMatch[1]} (valid: ${[...validParams].join(", ")})`
+        );
+      }
+    }
+  }
+
+  if (process.platform === "win32") {
+    const raw = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "list-windows", "-OnScreenOnly", "0"],
+      { encoding: "utf8", timeout: 15000 }
+    );
+    const parsed = JSON.parse(raw.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.backend, "win32-native-fallback");
+    assert.ok(Array.isArray(parsed.windows));
+  }
+});

@@ -182,9 +182,9 @@ function resolvePythonExecutable(liveCfg = config) {
 async function captureToTempPng({ pid, window_id }) {
   const file = path.join(TMP_CAPTURES_DIR, `cap_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
   if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
-    const psArgs = pid && window_id
-      ? ["-Action", "capture", "-OutFile", file, "-Pid", String(pid), "-WindowId", String(window_id)]
-      : ["-Action", "capture", "-OutFile", file];
+    const psArgs = ["-Action", "capture", "-OutPath", file];
+    if (pid) psArgs.push("-TargetPid", String(pid));
+    if (window_id) psArgs.push("-WindowId", String(window_id));
     await runWin32DesktopFallback(psArgs, 20000);
     if (!fs.existsSync(file)) {
       throw new Error("Win32 native screenshot capture completed without producing output image");
@@ -220,7 +220,7 @@ async function clickWithFallback({ pid, window_id, x, y, delivery_mode }) {
     try {
       const psArgs = ["-Action", "click", "-X", String(Math.round(x)), "-Y", String(Math.round(y))];
       if (isWindow) {
-        psArgs.push("-Pid", String(pid), "-WindowId", String(window_id));
+        psArgs.push("-TargetPid", String(pid), "-WindowId", String(window_id));
       }
       const res = await runWin32DesktopFallback(psArgs, 15000);
       return { content: [{ type: "text", text: JSON.stringify(res) }] };

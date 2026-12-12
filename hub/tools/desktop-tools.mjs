@@ -36,10 +36,10 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_list_windows", { app, pid, on_screen_only });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
         try {
-          const psArgs = ["-Action", "list_windows"];
-          if (app) psArgs.push("-AppFilter", app);
-          if (pid) psArgs.push("-Pid", String(pid));
-          if (on_screen_only === false) psArgs.push("-IncludeOffscreen");
+          const psArgs = ["-Action", "list-windows"];
+          if (app) psArgs.push("-App", app);
+          if (pid) psArgs.push("-TargetPid", String(pid));
+          if (on_screen_only === false) psArgs.push("-OnScreenOnly", "0");
           const parsed = await runWin32DesktopFallback(psArgs, 15000);
           return { content: [{ type: "text", text: JSON.stringify(parsed, null, 2) }] };
         } catch (err) {
@@ -82,7 +82,9 @@ export function registerDesktopTools(server, ctx) {
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
         try {
           const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${Date.now()}.png`);
-          const info = await runWin32DesktopFallback(["-Action", "capture", "-OutFile", outFile], 20000);
+          const psArgs = ["-Action", "capture", "-OutPath", outFile];
+          if (max_image_dimension > 0) psArgs.push("-MaxDimension", String(max_image_dimension));
+          const info = await runWin32DesktopFallback(psArgs, 20000);
           return { content: [{ type: "text", text: JSON.stringify({ ...info, imagePath: outFile, backend: "win32-fallback" }, null, 2) }] };
         } catch (err) {
           return { content: [{ type: "text", text: `[desktop_get_desktop_state win32 fallback error] ${err?.message || err}` }], isError: true };
@@ -104,7 +106,7 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_bring_to_front", { pid, window_id });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
         try {
-          const psArgs = ["-Action", "bring_to_front", "-Pid", String(pid)];
+          const psArgs = ["-Action", "bring-to-front", "-TargetPid", String(pid)];
           if (window_id) psArgs.push("-WindowId", String(window_id));
           const res = await runWin32DesktopFallback(psArgs, 10000);
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -136,8 +138,10 @@ export function registerDesktopTools(server, ctx) {
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback() && !args.element_token && args.x !== undefined && args.y !== undefined) {
         try {
           const psArgs = ["-Action", "click", "-X", String(Math.round(args.x)), "-Y", String(Math.round(args.y))];
-          if (args.pid) psArgs.push("-Pid", String(args.pid));
-          if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
+          if (args.scope !== "desktop") {
+            if (args.pid) psArgs.push("-TargetPid", String(args.pid));
+            if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
+          }
           if (args.button) psArgs.push("-Button", args.button);
           if (args.count) psArgs.push("-Count", String(args.count));
           const res = await runWin32DesktopFallback(psArgs, 15000);

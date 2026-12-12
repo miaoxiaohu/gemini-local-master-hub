@@ -213,12 +213,31 @@ export function registerPipelineTools(server, ctx) {
           parsedJson.results.length > 0 &&
           parsedJson.results.every((r) => r && typeof r === "object" && r.ok === false)
         );
+        const handoffRequired = Boolean(
+          parsedJson &&
+          typeof parsedJson === "object" &&
+          !Array.isArray(parsedJson) &&
+          parsedJson.handoffRequired === true
+        );
+        const taskStatusFailed = Boolean(
+          parsedJson &&
+          typeof parsedJson === "object" &&
+          !Array.isArray(parsedJson) &&
+          (
+            ["failed", "timeout", "orphaned", "cancelled"].includes(String(parsedJson.status || "").toLowerCase()) ||
+            (typeof parsedJson.exitCode === "number" && parsedJson.exitCode !== 0) ||
+            (Array.isArray(parsedJson.missingTaskIds) && parsedJson.missingTaskIds.length > 0 && (!Array.isArray(parsedJson.tasks) || parsedJson.tasks.length === 0)) ||
+            (Array.isArray(parsedJson.tasks) && parsedJson.tasks.length > 0 && parsedJson.tasks.some((t) => ["failed", "timeout", "orphaned", "cancelled"].includes(String(t?.status || "").toLowerCase()) || (typeof t?.exitCode === "number" && t.exitCode !== 0)))
+          )
+        );
         const semanticFail = Boolean(
           (parsedJson &&
             typeof parsedJson === "object" &&
             !Array.isArray(parsedJson) &&
             (parsedJson.ok === false || parsedJson.allPassed === false)) ||
-          allBatchResultsFailed
+          allBatchResultsFailed ||
+          handoffRequired ||
+          taskStatusFailed
         );
         const ok = !res?.isError && !semanticFail;
         const rec = {

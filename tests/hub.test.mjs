@@ -13,6 +13,7 @@ import {
   validateToolPathArgs,
   createFileReceiptLedger,
   redactSecrets,
+  redactDeep,
   checkSensitivePath,
   resolvePathWithSecurity,
   createClientResourceLocker
@@ -1981,6 +1982,75 @@ test("v2.0.8 regressions: monotonic policy, desktop_run_steps/mcp_hub(search)/br
     const abortedJson = JSON.parse(abortedRes.content[0].text);
     assert.equal(abortedJson.invokedSteps, 0);
     assert.equal(abortedJson.steps[0].aborted, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v2.0.9 hardening: non-UTF8 edit guard, sensitive sidecars, deep & YAML redaction, fail-closed profile, terminal unread pagination", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gmh-v209-"));
+  try {
+    // 1. editFileSafe and batchEditSafe refuse to corrupt non-UTF-8 (GBK / UTF-16) files
+    const gbkFile = path.join(dir, "gbk.txt");
+    // GBK bytes for "中文abc" (0xD6 0xD0 0xCE 0xC4 + "abc")
+    const gbkBytes = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x61, 0x62, 0x63]);
+    fs.writeFileSync(gbkFile, gbkBytes);
+    assert.throws(
+      () => editFileSafe({ filePath: gbkFile, target: "abc", replacement: "xyz" }),
+      /non-UTF-8/i
+    );
+    assert.deepEqual(fs.readFileSync(gbkFile), gbkBytes, "GBK file must remain byte-identical");
+    assert.throws(
+      () => batchEditSafe([{ filePath: gbkFile, target: "abc", replacement: "xyz" }], (p) => p),
+      /non-UTF-8/i
+    );
+
+    // 2. checkSensitivePath blocks sidecars (.tmp-*, .bak, ~) of blockedPaths single files
+    const fakeSecret = path.join(dir, "secrets.json");
+    const sidecarTmp = path.join(dir, "secrets.json.tmp-1234-abcd");
+    const sidecarBak = path.join(dir, "secrets.json.bak");
+    assert.equal(checkSensitivePath(fakeSecret, { blockedPaths: [fakeSecret] }).blocked, true);
+    assert.equal(checkSensitivePath(sidecarTmp, { blockedPaths: [fakeSecret] }).blocked, true);
+    assert.equal(checkSensitivePath(sidecarBak, { blockedPaths: [fakeSecret] }).blocked, true);
+    assert.equal(checkSensitivePath(path.join(dir, "secrets.json2"), { blockedPaths: [fakeSecret] }).blocked, false);
+
+    // 3. redactDeep still redacts secrets beyond maxDepth (depth 10) + YAML unquoted password
+    let nested = { secret: "AKIAIOSFODNN7EXAMPLE" };
+    for (let i = 0; i < 10; i++) nested = { wrap: nested };
+    const deepRes = redactDeep(nested, { enabled: true, maxDepth: 8 });
+    assert.ok(deepRes.redactedCount >= 1);
+    assert.ok(!JSON.stringify(deepRes.value).includes("AKIAIOSFODNN7EXAMPLE"));
+
+    const yamlRes = redactSecrets("database:\n  password: SuperSecretPass9988!\n  host: localhost\n");
+    assert.ok(yamlRes.redactedCount >= 1);
+    assert.ok(!yamlRes.text.includes("SuperSecretPass9988!"));
+    assert.ok(yamlRes.text.includes("host: localhost"));
+
+    // 4. securityProfile typo fails closed to readonly (empty/undefined remains power for backwards compat)
+    assert.equal(mergeSecurityProfile("powr", null), "readonly");
+    assert.equal(mergeSecurityProfile("power", "standrd"), "readonly");
+    assert.equal(mergeSecurityProfile(undefined, undefined), "power");
+    assert.equal(evaluateToolPolicy("edit_file", {}, { securityProfile: "powr" }).allowed, false);
+    assert.equal(evaluateToolPolicy("read_file", {}, { securityProfile: "powr" }).allowed, true);
+
+    // 5. terminal session unread pagination does not drop head when output exceeds maxChars
+    const tm = createTerminalSessionManager({ defaultIdleTimeoutSec: 30 });
+    try {
+      const started = await tm.startSession({ id: "v209_page", shell: "node", cwd: dir });
+      assert.equal(started.ok, true);
+      const p1 = await tm.sendInput({ id: "v209_page", input: "console.log('AAA_' + 'y'.repeat(1200) + '_BBB');", waitMs: 800, maxChars: 500 });
+      assert.ok(p1.output.includes("AAA_"), "first chunk should preserve head of unread output");
+      assert.equal(p1.hasMoreUnread, true);
+      let combined = p1.output;
+      for (let i = 0; i < 6; i++) {
+        const next = await tm.readOutput({ id: "v209_page", waitMs: 100, maxChars: 500 });
+        combined += next.output;
+        if (!next.hasMoreUnread) break;
+      }
+      assert.ok(combined.includes("_BBB"), "subsequent reads should deliver remaining tail without loss");
+    } finally {
+      await tm.closeSession("v209_page").catch(() => {});
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -111,6 +111,16 @@ const SECRET_RULES = [
       if (val.includes(".") || !looksLikeRealSecretLiteral(val)) return `${prefix}${val}${suffix}`;
       return `${prefix}[REDACTED:secret_value]${suffix}`;
     }
+  },
+  {
+    type: "yaml_unquoted_secret",
+    re: /^([ \t]*(?:-[ \t]+)?(?:[a-z0-9_.-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|bearer[_-]?token|password|passwd)|secret|token)[ \t]*:[ \t]+)([^\s"'#;,()[\]{}]{8,})([ \t]*(?:#.*)?)$/gim,
+    replace: (_m, prefix, val, suffix) => {
+      if (val.includes(".") || val.includes("/") || val.startsWith("${") || !looksLikeRealSecretLiteral(val)) {
+        return `${prefix}${val}${suffix}`;
+      }
+      return `${prefix}[REDACTED:secret_value]${suffix}`;
+    }
   }
 ];
 
@@ -139,12 +149,33 @@ export function redactSecrets(input, { enabled = true } = {}) {
 }
 
 export function redactDeep(value, { enabled = true, maxDepth = 8 } = {}, depth = 0) {
-  if (!enabled || value === null || value === undefined || depth > maxDepth) {
+  if (!enabled || value === null || value === undefined) {
     return { value, redactedCount: 0, types: [] };
   }
   if (typeof value === "string") {
     const r = redactSecrets(value, { enabled });
     return { value: r.text, redactedCount: r.redactedCount, types: r.types };
+  }
+  if (depth > maxDepth) {
+    // Never bypass secret redaction on deep nesting: redact serialized representation safely
+    if (typeof value === "object") {
+      try {
+        const serialized = JSON.stringify(value);
+        if (typeof serialized === "string") {
+          const r = redactSecrets(serialized, { enabled });
+          if (r.redactedCount > 0) {
+            try {
+              return { value: JSON.parse(r.text), redactedCount: r.redactedCount, types: r.types };
+            } catch {
+              return { value: r.text, redactedCount: r.redactedCount, types: r.types };
+            }
+          }
+        }
+      } catch {
+        return { value: "[REDACTED:unserializable_deep_object]", redactedCount: 1, types: ["deep_object"] };
+      }
+    }
+    return { value, redactedCount: 0, types: [] };
   }
   if (Array.isArray(value)) {
     let count = 0;
@@ -302,8 +333,13 @@ export function checkSensitivePath(targetPath, { userHome = os.homedir(), dataDi
     }
   }
   for (const f of files) {
-    if (normPathForCompare(resolved) === normPathForCompare(f)) {
+    const normRes = normPathForCompare(resolved);
+    const normFile = normPathForCompare(f);
+    if (normRes === normFile) {
       return { blocked: true, reason: `Sensitive credential file blocked: "${f}"` };
+    }
+    if (normRes.startsWith(`${normFile}.`) || normRes.startsWith(`${normFile}~`)) {
+      return { blocked: true, reason: `Sensitive credential file blocked (sidecar): "${f}"` };
     }
   }
   if (BROWSER_CREDENTIAL_RE.test(resolved)) {
@@ -478,11 +514,13 @@ const PROFILE_RANK = { readonly: 0, standard: 1, power: 2 };
 
 export function mergeSecurityProfile(globalProfile, overrideProfile) {
   const norm = (p) => {
-    const s = String(p || "power").toLowerCase();
-    return Object.prototype.hasOwnProperty.call(PROFILE_RANK, s) ? s : "power";
+    if (p === undefined || p === null || String(p).trim() === "") return "power";
+    const s = String(p).trim().toLowerCase();
+    // Fail-closed on typo/unknown non-empty profile names
+    return Object.prototype.hasOwnProperty.call(PROFILE_RANK, s) ? s : "readonly";
   };
   const g = norm(globalProfile);
-  if (!overrideProfile) return g;
+  if (overrideProfile === undefined || overrideProfile === null || String(overrideProfile).trim() === "") return g;
   const o = norm(overrideProfile);
   return PROFILE_RANK[o] < PROFILE_RANK[g] ? o : g;
 }
@@ -517,8 +555,12 @@ export function validateToolPathArgs(args, keys, resolvePathSafe) {
 export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
   const name = String(toolName || "");
   const action = String(args?.action || "").toLowerCase();
-  const profileRaw = String(policy.securityProfile || "power").toLowerCase();
-  const effectiveProfile = policy.readOnlyMode ? "readonly" : (profileRaw === "standard" || profileRaw === "readonly" ? profileRaw : "power");
+  const profileRaw = policy.securityProfile === undefined || policy.securityProfile === null || String(policy.securityProfile).trim() === ""
+    ? "power"
+    : String(policy.securityProfile).trim().toLowerCase();
+  const effectiveProfile = policy.readOnlyMode
+    ? "readonly"
+    : (Object.prototype.hasOwnProperty.call(PROFILE_RANK, profileRaw) ? profileRaw : "readonly");
 
   const isWriteOrMutation =
     ALWAYS_WRITE_TOOLS.has(name) ||
@@ -801,6 +843,9 @@ export function createFileReceiptLedger({ dataDir, maxBytes = 5 * 1024 * 1024, d
     if (!prev) return { duplicate: false, key, payloadHash };
     const windowLimit = idempotencyKey ? 300_000 : dedupeWindowMs;
     if (Date.now() - prev.atMs > windowLimit) return { duplicate: false, key, payloadHash };
+    if (idempotencyKey && prev.receipt?.payloadHash && prev.receipt.payloadHash !== payloadHash) {
+      return { duplicate: false, conflict: true, key, payloadHash, priorReceipt: prev.receipt };
+    }
     // Only deduplicate if the file still matches the post-write SHA-256 of the prior receipt
     const curSha = computeFileSha256(filePath);
     if (curSha && prev.receipt.sha256After && curSha === prev.receipt.sha256After) {

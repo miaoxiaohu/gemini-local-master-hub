@@ -32,11 +32,35 @@ export {
   pruneHubStorage,
   createSharedMemorySync
 } from "./lib/storage-memory.mjs";
-export {
+import {
   formatBytesHuman,
   detectFileEncoding,
   systemInspectSafe
 } from "./lib/system-inspect.mjs";
+export {
+  formatBytesHuman,
+  detectFileEncoding,
+  systemInspectSafe
+};
+
+function decodeUtf8StrictOrThrow(filePath, buf) {
+  const enc = detectFileEncoding(filePath);
+  if (enc === "binary" || enc === "utf16le-bom" || enc === "utf16be-bom" || enc === "utf16le" || enc === "non-utf8-text") {
+    throw new Error(
+      `Refusing to edit non-UTF-8 file (${enc}): "${filePath}". Converting or editing it as UTF-8 would corrupt non-ASCII characters (e.g. GBK/UTF-16). Convert to UTF-8 explicitly or use a dedicated encoding-aware script.`
+    );
+  }
+  const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  const payload = hasBom ? buf.subarray(3) : buf;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(payload);
+    return { hasBom, text };
+  } catch {
+    throw new Error(
+      `Refusing to edit non-UTF-8 file (invalid UTF-8 byte sequence): "${filePath}". Editing it as UTF-8 would corrupt characters into U+FFFD.`
+    );
+  }
+}
 
 const DEFAULT_EXCLUDES = new Set([
   ".git",
@@ -150,7 +174,13 @@ function execManagedProcess(exe, args, { cwd, env, timeoutMs = 45000, maxOutputB
       if (stderr.length > maxOutputBytes) stderr = stderr.slice(-maxOutputBytes);
     });
     child.on("error", (err) => done(err, 1));
-    child.on("close", (code) => done(null, code ?? 0));
+    child.on("close", (code, signal) => {
+      if (signal) {
+        done(new Error(`Process terminated by signal ${signal}`), 128);
+      } else {
+        done(null, code === null || code === undefined ? 1 : code);
+      }
+    });
   });
 }
 
@@ -235,8 +265,7 @@ export function editFileSafe({ filePath, target, replacement, replaceAll = false
       actualSha256: sha256Before
     };
   }
-  const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
-  const raw = (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const { hasBom, text: raw } = decodeUtf8StrictOrThrow(filePath, buf);
   const isCrlf = raw.includes("\r\n");
 
   // Normalize to LF for matching so callers never trip over CRLF vs LF
@@ -818,8 +847,7 @@ export function batchEditSafe(edits, resolvePathSafe, { dryRun = false } = {}) {
       const rawBuf = fs.readFileSync(resolved);
       let origMode = null;
       try { origMode = fs.statSync(resolved).mode & 0o777; } catch {}
-      const hasBom = rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf;
-      const rawText = (hasBom ? rawBuf.subarray(3) : rawBuf).toString("utf8");
+      const { hasBom, text: rawText } = decodeUtf8StrictOrThrow(resolved, rawBuf);
       const usesCrlf = rawText.includes("\r\n");
       const norm = rawText.replace(/\r\n/g, "\n");
       const sha256Before = crypto.createHash("sha256").update(rawBuf).digest("hex");

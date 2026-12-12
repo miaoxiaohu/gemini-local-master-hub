@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { loadCustomConsoleHtml, handleCustomAdminRoutes } from "./custom-ui/custom-console-hook.mjs";
 
-// Clean-room local-only Admin Console (loopback-isolated separate port, proxy-header rejection, CSRF token)
+// Clean-room local-only Mission Control & Admin Console
+// (loopback-isolated separate port, proxy-header rejection, CSRF token, SSE live feed, once-per-session auto-popup)
 
 const PROXY_HEADERS = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-connecting-ip", "x-real-ip", "forwarded", "via"];
 
@@ -50,6 +51,77 @@ function writeJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function findChromiumAppBinary() {
+  if (process.platform === "win32") {
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const localApp = process.env.LOCALAPPDATA || "";
+    const candidates = [
+      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      localApp ? path.join(localApp, "Google", "Chrome", "Application", "chrome.exe") : "",
+      localApp ? path.join(localApp, "Microsoft", "Edge", "Application", "msedge.exe") : ""
+    ].filter(Boolean);
+    for (const p of candidates) {
+      try { if (fs.existsSync(p)) return p; } catch {}
+    }
+    return null;
+  }
+  if (process.platform === "darwin") {
+    const candidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    ];
+    for (const p of candidates) {
+      try { if (fs.existsSync(p)) return p; } catch {}
+    }
+  }
+  return null;
+}
+
+function openStudioWindow(url, mode = "app") {
+  try {
+    const wantApp = String(mode || "app").toLowerCase() !== "browser";
+    if (wantApp) {
+      const bin = findChromiumAppBinary();
+      if (bin) {
+        const child = spawn(bin, [`--app=${url}`, "--window-size=1280,840"], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: false
+        });
+        child.on("error", () => {});
+        child.unref();
+        return { ok: true, method: "app-window", binary: path.basename(bin) };
+      }
+    }
+    if (process.platform === "win32") {
+      const child = spawn("cmd.exe", ["/c", "start", "", url], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true
+      });
+      child.on("error", () => {});
+      child.unref();
+      return { ok: true, method: "browser" };
+    }
+    if (process.platform === "darwin") {
+      const child = spawn("open", [url], { detached: true, stdio: "ignore" });
+      child.on("error", () => {});
+      child.unref();
+      return { ok: true, method: "browser" };
+    }
+    const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    return { ok: true, method: "browser" };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
 function pickNativeFolder() {
   return new Promise((resolve) => {
     const plat = process.platform;
@@ -59,13 +131,10 @@ function pickNativeFolder() {
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
         "$d.Description = 'Select workspace folder for Gemini Local Master Hub';",
         "$d.ShowNewFolderButton = $true;",
-        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }"
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
       ].join(" ");
-      execFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], { windowsHide: false, timeout: 120000 }, (err, stdout) => {
-        if (err) {
-          console.error("[admin-console] Native folder picker failed:", err?.message || err);
-          return resolve({ cancelled: true, error: "Native folder picker failed" });
-        }
+      execFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], { timeout: 120000, windowsHide: true }, (err, stdout) => {
+        if (err) return resolve({ cancelled: true, error: err.message });
         const picked = String(stdout || "").trim();
         resolve(picked ? { cancelled: false, path: picked } : { cancelled: true });
       });
@@ -79,17 +148,10 @@ function pickNativeFolder() {
       });
       return;
     }
-    // Linux: try zenity then kdialog
     execFile("zenity", ["--file-selection", "--directory", "--title=Select workspace folder"], { timeout: 120000 }, (err, stdout) => {
-      if (!err && String(stdout || "").trim()) {
-        return resolve({ cancelled: false, path: String(stdout).trim() });
-      }
-      execFile("kdialog", ["--getexistingdirectory", os.homedir()], { timeout: 120000 }, (err2, stdout2) => {
-        if (!err2 && String(stdout2 || "").trim()) {
-          return resolve({ cancelled: false, path: String(stdout2).trim() });
-        }
-        resolve({ cancelled: true, error: "No native GUI folder picker (zenity/kdialog) available" });
-      });
+      if (err) return resolve({ cancelled: true, error: "Native picker requires zenity on Linux; please type the path manually." });
+      const picked = String(stdout || "").trim();
+      resolve(picked ? { cancelled: false, path: picked } : { cancelled: true });
     });
   });
 }
@@ -100,365 +162,897 @@ function renderConsoleHtml(csrfToken) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gemini Local Master Hub · Admin Console</title>
+<title>Gemini Hub · Mission Control</title>
 <style>
   :root {
-    --bg: #0a0f1d;
-    --panel: #11182c;
-    --panel-2: #0d1324;
-    --border: #223050;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
-    --accent: #3b82f6;
-    --accent-2: #22d3ee;
+    --bg: #09090b;
+    --sidebar: #0c0d11;
+    --surface: #11131a;
+    --surface-2: #161923;
+    --surface-hover: #1c202d;
+    --well: #090b10;
+    --border: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --highlight: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --text: #f4f4f5;
+    --text-2: #a1a1aa;
+    --text-3: #71717a;
+    --brand: #6366f1;
+    --brand-2: #38bdf8;
     --ok: #10b981;
     --warn: #f59e0b;
-    --danger: #ef4444;
+    --err: #ef4444;
+    --radius: 14px;
+    --radius-sm: 9px;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
-  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 22px 48px; }
-  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo { width: 38px; height: 38px; border-radius: 10px; background: linear-gradient(135deg, #2563eb, #06b6d4); display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 16px; }
-  h1 { margin: 0; font-size: 18px; }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
-  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
-  .card.wide { grid-column: 1 / -1; }
-  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  .pin-box { background: var(--panel-2); border: 1px dashed #3b82f6; border-radius: 12px; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-  .pin-val { font-size: 22px; font-weight: 700; letter-spacing: 3px; color: #93c5fd; }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid rgba(34,48,80,.6); }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  .mono { font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* Subtle custom scrollbar */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+
+  /* App Shell */
+  .shell {
+    display: grid;
+    grid-template-columns: 236px minmax(0, 1fr);
+    height: 100vh;
+    background:
+      radial-gradient(680px 360px at 28% -12%, rgba(99, 102, 241, 0.12), transparent 65%),
+      radial-gradient(560px 320px at 88% -8%, rgba(56, 189, 248, 0.08), transparent 60%),
+      var(--bg);
+  }
+  @media (max-width: 820px) {
+    .shell { grid-template-columns: 1fr; overflow: auto; }
+    .sidebar { display: none; }
+  }
+
+  /* Left Sidebar */
+  .sidebar {
+    background: rgba(12, 13, 17, 0.88);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    padding: 18px 14px 16px;
+    backdrop-filter: blur(16px);
+  }
+  .brand-row {
+    display: flex; align-items: center; gap: 11px;
+    padding: 4px 6px 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+  }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #4f46e5 0%, #0ea5e9 100%);
+    box-shadow: 0 6px 20px rgba(79, 70, 229, 0.35), inset 0 1px 0 rgba(255,255,255,0.28);
+    display: grid; place-items: center; flex: 0 0 auto;
+  }
+  .brand-title { font-size: 14px; font-weight: 700; letter-spacing: -.2px; color: #fff; }
+  .brand-sub { font-size: 11px; color: var(--text-3); margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+
+  .nav-group-label {
+    font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--text-3); padding: 6px 10px 6px;
+  }
+  .nav-list { display: flex; flex-direction: column; gap: 3px; }
+  .nav-item {
+    width: 100%; border: 1px solid transparent; background: transparent;
+    color: var(--text-2); font-size: 13px; font-weight: 500;
+    padding: 9px 11px; border-radius: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    cursor: pointer; transition: all .15s ease; text-align: left;
+  }
+  .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .nav-item.active {
+    background: linear-gradient(180deg, rgba(255,255,255,0.085), rgba(255,255,255,0.04));
+    border-color: rgba(255,255,255,0.1);
+    color: #fff; font-weight: 600;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.28), var(--highlight);
+  }
+  .nav-left { display: flex; align-items: center; gap: 9px; }
+  .nav-item svg { width: 16px; height: 16px; opacity: .78; flex: 0 0 auto; }
+  .nav-item.active svg { opacity: 1; color: #818cf8; }
+  .nav-pill {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px;
+    background: rgba(255,255,255,0.06); color: var(--text-2); font-weight: 600;
+  }
+  .nav-item.active .nav-pill { background: rgba(99,102,241,0.24); color: #c7d2fe; }
+
+  .sidebar-spacer { flex: 1; }
+
+  .sidebar-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px; box-shadow: var(--highlight);
+    margin-top: 10px;
+  }
+  .sse-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; color: var(--text-2); margin-bottom: 8px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; flex: 0 0 auto; }
+  .dot.pulse { box-shadow: 0 0 0 0 rgba(16,185,129,.7); animation: pulse 2s infinite; }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .dot.off { background: var(--text-3); }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(16,185,129,.65); }
+    70% { box-shadow: 0 0 0 7px rgba(16,185,129,0); }
+    100% { box-shadow: 0 0 0 0 rgba(16,185,129,0); }
+  }
+  @keyframes shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(320%); }
+  }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Main Workspace */
+  .main {
+    display: flex; flex-direction: column; min-width: 0; height: 100vh; overflow: hidden;
+  }
+  .topbar {
+    height: 58px; flex: 0 0 auto;
+    padding: 0 26px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(9, 9, 11, 0.72);
+    backdrop-filter: blur(14px);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .page-title { font-size: 15px; font-weight: 600; color: #fff; white-space: nowrap; }
+  .page-meta { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  /* One-time subtle update banner */
+  .update-banner {
+    display: none;
+    padding: 9px 26px;
+    background: linear-gradient(90deg, rgba(79,70,229,0.2), rgba(14,165,233,0.16));
+    border-bottom: 1px solid rgba(129, 140, 248, 0.28);
+    align-items: center; justify-content: space-between; gap: 12px;
+    font-size: 12.5px; color: #e0e7ff;
+  }
+  .update-banner.show { display: flex; animation: fadeIn .2s ease-out; }
+
+  .content {
+    flex: 1; overflow-y: auto; padding: 22px 26px 48px;
+  }
+  .tab-pane { display: none; max-width: 1120px; margin: 0 auto; }
+  .tab-pane.active { display: block; animation: fadeIn .18s ease-out; }
+
+  /* KPI Metrics Strip */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+  @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 18px;
+    box-shadow: var(--highlight);
+    transition: border-color .16s;
+  }
+  .kpi:hover { border-color: var(--border-strong); }
+  .kpi-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+  .kpi-val { font-size: 28px; font-weight: 700; letter-spacing: -.03em; margin-top: 8px; color: #fff; }
+  .kpi-sub { font-size: 11.5px; color: var(--text-3); margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Cards */
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px;
+    box-shadow: var(--highlight);
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 14px; flex-wrap: wrap;
+  }
+  .card-title { font-size: 14px; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .card-sub { font-size: 12px; color: var(--text-3); }
+
+  /* Live Execution Radar */
+  .radar-card {
+    background: linear-gradient(180deg, rgba(22, 25, 35, 0.95) 0%, rgba(17, 19, 26, 0.95) 100%);
+    border: 1px solid rgba(129, 140, 248, 0.22);
+    border-radius: var(--radius); padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.28), var(--highlight);
+  }
+  .live-call {
+    position: relative; overflow: hidden;
+    background: var(--well); border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 12px; padding: 12px 14px; margin-top: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .live-call::after {
+    content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 32%;
+    background: linear-gradient(90deg, transparent, #38bdf8, #818cf8, transparent);
+    animation: shimmer 1.5s linear infinite;
+  }
+  .radar-idle {
+    background: var(--well); border: 1px dashed rgba(255,255,255,0.1);
+    border-radius: 11px; padding: 13px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    font-size: 12.5px; color: var(--text-2);
+  }
+
+  /* Client Cards */
+  .clients-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .client-card {
+    background: var(--well); border: 1px solid var(--border);
+    border-radius: 12px; padding: 13px;
+    display: flex; flex-direction: column; gap: 9px; transition: all .15s;
+  }
+  .client-card:hover { border-color: var(--border-strong); background: rgba(255,255,255,0.02); }
+  .client-card.busy { border-color: rgba(56,189,248,0.45); box-shadow: 0 0 20px rgba(56,189,248,0.1); }
+  .client-card.online { border-color: rgba(16,185,129,0.32); }
+  .client-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .avatar {
+    width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center;
+    font-weight: 700; font-size: 12.5px; color: #fff; flex: 0 0 auto;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.25);
+  }
+  .client-meta { font-size: 11.5px; color: var(--text-3); line-height: 1.55; }
+
+  /* Dispatch Task Flow */
+  .task-card {
+    background: var(--well); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px 14px; margin-bottom: 10px;
+  }
+  .task-card.running { border-color: rgba(99,102,241,0.45); }
+  .task-flow { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12.5px; }
+  .arrow { color: var(--text-3); font-size: 12px; }
+  .task-log {
+    margin-top: 8px; padding: 10px 12px; border-radius: 9px;
+    background: #05060a; border: 1px solid var(--border);
+    font-size: 11px; color: #d4d4d8; white-space: pre-wrap; word-break: break-all;
+    max-height: 130px; overflow: auto; line-height: 1.5;
+  }
+
+  /* Health Matrix */
+  .health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .health-item {
+    background: var(--well); border: 1px solid var(--border);
+    border-radius: 12px; padding: 13px 14px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .health-item.ok { border-left: 2.5px solid var(--ok); }
+  .health-item.warn { border-left: 2.5px solid var(--warn); }
+  .health-item.err { border-left: 2.5px solid var(--err); }
+  .health-item.off { border-left: 2.5px solid #3f3f46; }
+  .tool-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .tool-chip {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 6px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border); color: var(--text-2);
+  }
+
+  /* Controls & Inputs */
+  button {
+    font-family: inherit;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 6px 12px; font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: all .14s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  button:hover { background: var(--surface-hover); border-color: rgba(255,255,255,0.22); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary {
+    background: linear-gradient(180deg, #6366f1 0%, #4f46e5 100%);
+    border-color: rgba(129,140,248,0.6); color: #fff; font-weight: 600;
+    box-shadow: 0 2px 10px rgba(79,70,229,0.35), inset 0 1px 0 rgba(255,255,255,0.2);
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+  button.ghost:hover { background: rgba(255,255,255,0.06); color: #fff; }
+  button.danger {
+    background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.35); color: #fca5a5;
+  }
+  button.danger:hover { background: rgba(239,68,68,0.22); }
+  button.pause-btn {
+    width: 100%; justify-content: center; padding: 8px 10px;
+    background: rgba(245,158,11,0.1); border-color: rgba(245,158,11,0.3); color: #fcd34d;
+  }
+  button.pause-btn.active {
+    background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.55); color: #fecaca;
+  }
+  button.update-ready {
+    background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.42); color: #6ee7b7;
+  }
+
+  input[type=text], select {
+    font-family: inherit;
+    background: var(--well); color: var(--text);
+    border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+    padding: 7px 10px; font-size: 12.5px; outline: none; transition: border-color .14s;
+  }
+  input[type=text]:focus, select:focus { border-color: var(--brand); }
+
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 10px 0; border-bottom: 1px solid var(--border);
+  }
   .row:last-child { border-bottom: none; }
-  .row-label { font-size: 13px; font-weight: 500; }
-  .row-desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  button { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
-  button:hover { background: #293850; }
-  button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-  button.primary:hover { background: #1d4ed8; }
-  button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.45); color: #fca5a5; }
-  button.danger:hover { background: rgba(239,68,68,.28); }
-  input[type=text], select { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; }
-  input[type=text]:focus, select:focus { border-color: var(--accent); }
-  .switch { position: relative; width: 42px; height: 24px; flex: 0 0 auto; }
+  .row-label { font-size: 13px; font-weight: 500; color: var(--text); }
+  .row-desc { font-size: 11.5px; color: var(--text-3); margin-top: 2px; line-height: 1.45; }
+
+  .switch { position: relative; width: 38px; height: 22px; flex: 0 0 auto; }
   .switch input { opacity: 0; width: 0; height: 0; }
-  .slider { position: absolute; inset: 0; background: #334155; border-radius: 999px; transition: .18s; cursor: pointer; }
-  .slider:before { content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .18s; }
-  .switch input:checked + .slider { background: var(--accent); }
-  .switch input:checked + .slider:before { transform: translateX(18px); }
-  .switch.warn input:checked + .slider { background: var(--warn); }
-  .url-line { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; word-break: break-all; }
-  .tag { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
-  .tag.ok { background: rgba(16,185,129,.16); color: #6ee7b7; }
-  .tag.off { background: rgba(148,163,184,.14); color: #94a3b8; }
-  .tag.err { background: rgba(239,68,68,.18); color: #fca5a5; }
-  .tag.warn { background: rgba(245,158,11,.18); color: #fcd34d; }
-  .agents-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
-  .agent-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .slider {
+    position: absolute; inset: 0; background: #27272a; border: 1px solid var(--border-strong);
+    border-radius: 999px; transition: .18s; cursor: pointer;
+  }
+  .slider:before {
+    content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px;
+    background: #fff; border-radius: 50%; transition: .18s; box-shadow: 0 1px 3px rgba(0,0,0,.4);
+  }
+  .switch input:checked + .slider { background: var(--brand); border-color: var(--brand); }
+  .switch input:checked + .slider:before { transform: translateX(16px); }
+  .switch.warn input:checked + .slider { background: var(--warn); border-color: var(--warn); }
+
+  .tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 500;
+  }
+  .tag.ok { background: rgba(16,185,129,0.14); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.25); }
+  .tag.busy { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.32); }
+  .tag.off { background: rgba(255,255,255,0.05); color: var(--text-2); border: 1px solid var(--border); }
+  .tag.warn { background: rgba(245,158,11,0.15); color: #fcd34d; border: 1px solid rgba(245,158,11,0.28); }
+  .tag.err { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.3); }
+
+  .url-line {
+    background: var(--well); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 11px; font-size: 12px; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 8px; word-break: break-all;
+  }
+  .pin-box {
+    background: var(--well); border: 1px dashed rgba(99,102,241,0.45);
+    border-radius: 12px; padding: 13px 15px; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 12px;
+  }
+  .pin-val { font-size: 22px; font-weight: 700; letter-spacing: 4px; color: #a5b4fc; }
+
+  .agents-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .agent-item {
+    background: var(--well); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; display: flex; flex-direction: column; gap: 7px;
+  }
   .agent-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .audit-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .audit-table th, .audit-table td { text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(34,48,80,.6); vertical-align: top; }
-  .audit-table th { color: var(--muted); font-weight: 600; }
-  .audit-scroll { max-height: 320px; overflow: auto; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; }
-  .toast { position: fixed; right: 20px; bottom: 20px; background: #1e293b; border: 1px solid #3b82f6; color: #f8fafc; padding: 10px 14px; border-radius: 10px; font-size: 13px; display: none; z-index: 99; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+
+  /* Tables */
+  .table-wrap {
+    max-height: 360px; overflow: auto;
+    background: var(--well); border: 1px solid var(--border); border-radius: 12px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th {
+    color: var(--text-3); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+    background: rgba(17,19,26,0.92); position: sticky; top: 0; backdrop-filter: blur(8px);
+  }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: rgba(255,255,255,0.02); }
+
+  /* Update Dialog (Opened only when user clicks Check Update or Update Banner) */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 120;
+    background: rgba(4, 5, 10, 0.72); backdrop-filter: blur(10px);
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; animation: fadeIn .16s ease-out; }
+  .modal-card {
+    width: 100%; max-width: 500px;
+    background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 18px; padding: 22px 24px;
+    box-shadow: 0 28px 80px rgba(0,0,0,0.75), var(--highlight);
+  }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .modal-ver {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: var(--well); border: 1px solid var(--border);
+    border-radius: 11px; padding: 11px 14px; margin-bottom: 12px;
+  }
+  .modal-notes {
+    background: var(--well); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 13px; font-size: 12px; color: var(--text-2);
+    max-height: 170px; overflow: auto; white-space: pre-wrap; line-height: 1.6; margin-bottom: 14px;
+  }
+  .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
+
+  .toast {
+    position: fixed; right: 22px; bottom: 22px;
+    background: rgba(22, 25, 35, 0.96); border: 1px solid var(--border-strong);
+    color: #fff; padding: 10px 15px; border-radius: 11px; font-size: 12.5px;
+    display: none; z-index: 140; box-shadow: 0 14px 36px rgba(0,0,0,0.6);
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="brand">
-      <div class="logo">GH</div>
-      <div>
-        <h1>Gemini Local Master Hub <span style="font-weight:400;color:var(--muted);font-size:14px;">· Admin Console</span></h1>
-        <div class="sub" id="subtitle">Loading local hub state...</div>
+<div class="shell">
+  <!-- ==================== LEFT SIDEBAR ==================== -->
+  <aside class="sidebar">
+    <div class="brand-row">
+      <div class="brand-mark">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      </div>
+      <div style="min-width:0;">
+        <div class="brand-title">Gemini Hub</div>
+        <div class="brand-sub"><span class="mono" id="verBadge">v-</span><span>·</span><span id="osBadge">-</span></div>
       </div>
     </div>
-    <div class="header-right">
-      <span class="pill"><span class="dot"></span><span id="osBadge">-</span></span>
-      <span class="pill mono" id="verBadge">v-</span>
-      <button id="langBtn">EN / 中文</button>
-      <button class="primary" id="refreshBtn">刷新 / Refresh</button>
-    </div>
-  </header>
 
-  <div class="grid">
-    <!-- Card 1: Endpoints & Tunnel -->
-    <div class="card">
-      <h2><span data-i18n="endpointsTitle">MCP 接入端点与穿透</span><span class="tag ok" id="tunnelTag">-</span></h2>
-      <div id="secretPathSection">
-        <div class="row-desc" style="margin-bottom:8px;" data-i18n="secretUrlHint">快速直连链接（SecretPath · 推荐 Gemini 网页/桌面端一步直连）：</div>
-        <div class="url-line">
-          <span class="mono" id="legacyUrl">-</span>
-          <div style="display:flex;gap:6px;flex-shrink:0;">
-            <button onclick="copyLegacy()" data-i18n="copyFullUrl">复制完整链接</button>
-            <button class="danger" id="rotateSecretBtn" data-i18n="rotateSecret">一键换锁</button>
+    <div class="nav-group-label" data-i18n="navConsole">控制台</div>
+    <nav class="nav-list" role="tablist">
+      <button class="nav-item active" data-tab="live">
+        <span class="nav-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span data-i18n="tabLive">实时总览</span>
+        </span>
+        <span class="nav-pill num" id="badgeLive">0</span>
+      </button>
+      <button class="nav-item" data-tab="health">
+        <span class="nav-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span data-i18n="tabHealth">功能与健康</span>
+        </span>
+        <span class="nav-pill num" id="badgeHealth">-</span>
+      </button>
+      <button class="nav-item" data-tab="security">
+        <span class="nav-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span data-i18n="tabSecurity">安全与接入</span>
+        </span>
+      </button>
+      <button class="nav-item" data-tab="audit">
+        <span class="nav-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span data-i18n="tabAudit">审计与性能</span>
+        </span>
+      </button>
+    </nav>
+
+    <div class="sidebar-spacer"></div>
+
+    <div class="sidebar-card">
+      <div class="sse-row">
+        <span style="display:flex;align-items:center;gap:7px;"><span class="dot pulse" id="sseDot"></span><span id="sseLabel">实时推送在线</span></span>
+        <span class="mono" style="font-size:11px;color:var(--text-3);" id="portBadge">:-</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;">
+        <button id="checkUpdateBtn" style="width:100%;">检查更新</button>
+        <button class="pause-btn" id="quickPauseBtn">暂停远程写入</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ==================== MAIN WORKSPACE ==================== -->
+  <div class="main">
+    <div class="topbar">
+      <div class="topbar-left">
+        <div class="page-title" id="topPageTitle">实时总览</div>
+        <div class="page-meta mono" id="subtitle">Loading...</div>
+      </div>
+      <div class="topbar-actions">
+        <span class="card-sub num" id="liveUpdatedAt"></span>
+        <button class="ghost" id="popoutBtn" title="以独立桌面小窗打开">独立小窗</button>
+        <button class="ghost" id="langBtn">EN / 中文</button>
+        <button class="primary" id="refreshBtn">刷新</button>
+      </div>
+    </div>
+
+    <!-- One-time non-intrusive update notification bar -->
+    <div class="update-banner" id="updateBanner">
+      <div style="display:flex;align-items:center;gap:9px;">
+        <span class="dot"></span>
+        <span id="updateBannerText">发现新版本</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="primary" id="bannerViewUpdBtn" style="padding:4px 10px;">查看更新</button>
+        <button class="ghost" id="bannerDismissBtn" style="padding:4px 8px;">不再提示</button>
+      </div>
+    </div>
+
+    <div class="content">
+      <!-- ==================== TAB 1: LIVE MISSION CONTROL ==================== -->
+      <section class="tab-pane active" id="tab-live">
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-top"><span data-i18n="kpiInFlight">此刻执行中</span><span class="dot off" id="kpiFlightDot"></span></div>
+            <div class="kpi-val num" id="kpiInFlightVal">0</div>
+            <div class="kpi-sub" id="kpiInFlightSub">等待云端指令</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span data-i18n="kpiClients">控制通道</span><span class="tag off" id="kpiClientsTag">0 活跃</span></div>
+            <div class="kpi-val num" id="kpiClientsVal">0</div>
+            <div class="kpi-sub" id="kpiClientsSub">Gemini / Muse / Cue / Dot</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span data-i18n="kpiTasks">派活任务</span><span class="tag off" id="kpiTasksTag">0 运行中</span></div>
+            <div class="kpi-val num" id="kpiTasksVal">0</div>
+            <div class="kpi-sub" id="kpiTasksSub">dispatch_agent / shell / build</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-top"><span data-i18n="kpiHealth">功能就绪度</span><span class="tag ok" id="kpiHealthTag">-</span></div>
+            <div class="kpi-val num" id="kpiHealthVal">-</div>
+            <div class="kpi-sub" id="kpiHealthSub">工具组与子系统实时体检</div>
           </div>
         </div>
-      </div>
-      <div id="oauthUrlSection" style="display:none;">
-        <div class="row-desc" style="margin-bottom:8px;" data-i18n="oauthUrlHint">OAuth 2.1 标准端点（Client ID/Secret 留空，弹窗输下方一次性 PIN 批准）：</div>
-        <div class="url-line"><span class="mono" id="oauthUrl">-</span><button onclick="copyText(document.getElementById('oauthUrl').textContent)">Copy</button></div>
-      </div>
-      <div class="row-desc" id="inactiveEndpointNote" style="margin-top:4px;font-size:11px;"></div>
-      <div class="row" style="margin-top:8px;">
-        <div>
-          <div class="row-label" data-i18n="tunnelModeLabel">穿透模式 (重启守护进程生效)</div>
-          <div class="row-desc" data-i18n="tunnelModeDesc">Tailscale Funnel 无需买域名即可获得永久固定 HTTPS</div>
-        </div>
-        <select id="tunnelModeSel">
-          <option value="tailscale-funnel">Tailscale Funnel (固定免域名)</option>
-          <option value="cloudflare-quick">Cloudflare Quick Tunnel</option>
-          <option value="cloudflare-named">Cloudflare Named Tunnel</option>
-          <option value="ngrok">ngrok Tunnel</option>
-          <option value="none">Local Only (仅本机)</option>
-        </select>
-      </div>
-    </div>
 
-    <!-- Card 2: OAuth 2.1 One-Time PIN & Tokens -->
-    <div class="card" id="oauthCard">
-      <h2><span data-i18n="oauthTitle">OAuth 2.1 一次性本地门禁</span><span class="tag ok" id="tokenCountTag">0 tokens</span></h2>
-      <div id="oauthInactiveBanner" style="display:none;background:var(--panel-2);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;">
-        <div class="row-desc" data-i18n="oauthOffHint" style="margin-bottom:8px;">当前为「快速直连链接 (SecretPath)」模式，OAuth 2.1 端点与 .well-known 探测已彻底关闭（零冲突、免弹窗）。如需接入 Claude / ChatGPT 远端 MCP 或启用一次性 PIN 门禁，可一键切换：</div>
-        <button class="primary" id="switchToOauthBtn" data-i18n="switchToOauth">切换为 OAuth 2.1 模式</button>
-      </div>
-      <div id="oauthActiveBody">
-        <div class="pin-box">
-          <div>
-            <div class="row-desc" data-i18n="pinLabel">当前一次性授权 PIN（批准后自动轮换）</div>
-            <div class="pin-val mono" id="pinVal">----</div>
+        <div class="radar-card">
+          <div class="card-head" style="margin-bottom:10px;">
+            <div class="card-title"><span class="dot pulse"></span><span data-i18n="radarTitle">此刻正在干嘛 · 实时执行雷达</span></div>
+            <span class="card-sub">每次工具调用通过 SSE 实时推送</span>
           </div>
-          <div style="display:flex;gap:6px;">
-            <button onclick="copyText(document.getElementById('pinVal').textContent)">Copy</button>
-            <button id="rotatePinBtn" data-i18n="rotatePin">换新 PIN</button>
+          <div id="inFlightBox"></div>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="whoControlTitle">谁在控制 · 多端通道与资源锁</div>
+              <button id="releaseAllLocksBtn" class="danger">释放全部锁</button>
+            </div>
+            <div class="clients-grid" id="liveClientsGrid"></div>
+            <div id="liveLocksBox" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="dispatchBoardTitle">派活给谁 · 异步任务调度流</div>
+              <button id="refreshTasksBtn">刷新任务</button>
+            </div>
+            <div id="tasksBoardBox" style="max-height:420px;overflow:auto;"></div>
           </div>
         </div>
-        <div id="tokenList" style="max-height:130px;overflow:auto;margin-bottom:10px;"></div>
-        <button class="danger" style="width:100%;" id="revokeAllBtn" data-i18n="revokeAll">紧急吊销全部 OAuth Token（立即断开所有远端会话）</button>
-      </div>
-    </div>
 
-    <!-- Card 3: Security Switches -->
-    <div class="card">
-      <h2><span data-i18n="secTitle">实时安全策略（立即生效）</span></h2>
-      <div class="row">
-        <div><div class="row-label" data-i18n="secProfile">安全权限档位 (securityProfile)</div><div class="row-desc" data-i18n="secProfileDesc">power 全权 / standard 仅允许读写与改码（禁用 shell/命令） / readonly 只读</div></div>
-        <select id="secProfileSel">
-          <option value="power">power (全权)</option>
-          <option value="standard">standard (仅改码·禁命令)</option>
-          <option value="readonly">readonly (纯只读)</option>
-        </select>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="pauseWrites">紧急暂停所有写入与执行 (423 Locked)</div><div class="row-desc" data-i18n="pauseWritesDesc">一键熔断远程改码、文件写入、命令与外部 MCP 调用</div></div>
-        <label class="switch warn"><input type="checkbox" id="swPauseWrites"><span class="slider"></span></label>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="readOnly">只读模式 (Read-Only)</div><div class="row-desc" data-i18n="readOnlyDesc">禁止写文件、改码、执行脚本、点击桌面或操作浏览器</div></div>
-        <label class="switch warn"><input type="checkbox" id="swReadOnly"><span class="slider"></span></label>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="disableShell">禁用 Shell / 派活执行</div><div class="row-desc" data-i18n="disableShellDesc">阻止 run_shell / run_script / run_checks / dispatch_agent</div></div>
-        <label class="switch warn"><input type="checkbox" id="swDisableShell"><span class="slider"></span></label>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="secretShield">Secret Shield 自动脱敏</div><div class="row-desc" data-i18n="secretShieldDesc">返回云端前自动遮蔽 API Key / Token / JWT / PEM 私钥</div></div>
-        <label class="switch"><input type="checkbox" id="swSecretShield"><span class="slider"></span></label>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="sensitiveGuard">敏感目录红线黑名单</div><div class="row-desc" data-i18n="sensitiveGuardDesc">拦截 .ssh / .aws / .npmrc / Keychain / 浏览器密码库与悬空软链</div></div>
-        <label class="switch"><input type="checkbox" id="swSensitiveGuard"><span class="slider"></span></label>
-      </div>
-      <div class="row">
-        <div><div class="row-label" data-i18n="authMode">HTTP 鉴权模式（二选一）</div><div class="row-desc" data-i18n="authModeDesc">非黑即白切换，彻底杜绝 .well-known 探测冲突</div></div>
-        <select id="authModeSel">
-          <option value="legacy" data-i18n="optSecretPath">快速直连链接 (SecretPath · 推荐 Gemini)</option>
-          <option value="oauth2" data-i18n="optOAuth2">OAuth 2.1 标准门禁 (PIN · Claude/ChatGPT)</option>
-        </select>
-      </div>
-    </div>
-
-    <!-- Card 4: Allowed Roots -->
-    <div class="card">
-      <h2><span data-i18n="rootsTitle">授权工作区白名单</span></h2>
-      <div class="row">
-        <div><div class="row-label" data-i18n="allowAll">允许访问本机任意路径 (allowAllPaths)</div><div class="row-desc" data-i18n="allowAllDesc">开启时仍受上方敏感目录红线保护</div></div>
-        <label class="switch warn"><input type="checkbox" id="swAllowAll"><span class="slider"></span></label>
-      </div>
-      <div id="rootsList" style="margin:10px 0;max-height:150px;overflow:auto;"></div>
-      <div style="display:flex;gap:6px;">
-        <input type="text" id="newRootInput" style="flex:1;" placeholder="C:\\projects or /Users/me/code">
-        <button id="pickFolderBtn" data-i18n="pickFolder">选目录...</button>
-        <button class="primary" id="addRootBtn" data-i18n="add">添加</button>
-      </div>
-    </div>
-
-    <!-- Card 5: Pluggable Agents -->
-    <div class="card wide">
-      <h2><span data-i18n="agentsTitle">本机可插拔多智能体（dispatch_agent）</span><span class="sub" data-i18n="agentsHint">仅你明确开启的 CLI 会开放给云端派活</span></h2>
-      <div class="agents-grid" id="agentsGrid"></div>
-    </div>
-
-    <!-- Card 5b: Checkpoints -->
-    <div class="card">
-      <h2><span data-i18n="cpTitle">整批改码 Checkpoints（一键回滚）</span><button id="refreshCpBtn">Refresh</button></h2>
-      <div id="cpList" style="max-height:190px;overflow:auto;"></div>
-    </div>
-
-    <!-- Card 5c: External MCP Hub -->
-    <div class="card">
-      <h2><span data-i18n="mcpHubTitle">外部 stdio MCP 聚合（mcp_hub）</span><button id="scanMcpBtn" data-i18n="scanMcp">扫描本机 IDE</button></h2>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
-        <button data-action="mcp-preset" data-val="ast-grep">+ ast-grep</button>
-        <button data-action="mcp-preset" data-val="serena">+ serena</button>
-        <button data-action="mcp-preset" data-val="context7">+ context7</button>
-      </div>
-      <div id="mcpHubList" style="max-height:190px;overflow:auto;"></div>
-    </div>
-
-    <!-- Card 5d: Tool Groups Profile -->
-    <div class="card">
-      <h2><span data-i18n="toolGroupsTitle">按需工具组裁剪（节省上下文 Token）</span><button id="resetToolGroupsBtn">All</button></h2>
-      <div id="toolGroupsList" style="display:flex;flex-wrap:wrap;gap:8px;padding:6px 0;"></div>
-    </div>
-
-    <!-- Card 5e: Multi-Client & Resource Locks -->
-    <div class="card">
-      <h2><span data-i18n="clientsLocksTitle">多端路由与实时资源锁</span><button id="releaseAllLocksBtn" class="danger">Release All</button></h2>
-      <div id="clientsLocksList" style="max-height:190px;overflow:auto;"></div>
-    </div>
-
-    <!-- Card 5f: Tool Metrics (Calls / Error Rate / P95 Latency) -->
-    <div class="card wide">
-      <h2><span data-i18n="metricsTitle">单工具调用统计与耗时看板（P95 / 错误率）</span><button id="refreshMetricsBtn">Refresh</button></h2>
-      <div style="max-height:200px;overflow:auto;">
-        <table class="audit-table">
-          <thead><tr><th>Tool</th><th>Calls</th><th>OK</th><th>Err/Blk</th><th>Error %</th><th>Avg</th><th>P95</th><th>Max</th></tr></thead>
-          <tbody id="metricsBody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Card 6: Live Audit Log -->
-    <div class="card wide">
-      <h2>
-        <span data-i18n="auditTitle">实时工具调用审计日志（JSONL · 已脱敏）</span>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <input type="text" id="auditFilter" placeholder="Filter tool..." style="width:160px;">
-          <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;"><input type="checkbox" id="auditOnlyErr"> Errors only</label>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" data-i18n="recentLiveTitle">最近实时动态</div>
+            <span class="card-sub">按调用方实时追踪</span>
+          </div>
+          <div class="table-wrap" style="max-height:240px;">
+            <table>
+              <thead><tr><th>时间</th><th>控制方</th><th>工具</th><th>动作摘要</th><th>状态</th><th>耗时</th></tr></thead>
+              <tbody id="recentActivityBody"></tbody>
+            </table>
+          </div>
         </div>
-      </h2>
-      <div class="audit-scroll">
-        <table class="audit-table">
-          <thead><tr><th>Time</th><th>Tool</th><th>Status</th><th>Duration</th><th>Detail</th></tr></thead>
-          <tbody id="auditBody"></tbody>
-        </table>
-      </div>
+      </section>
+
+      <!-- ==================== TAB 2: HEALTH MATRIX & TOOLS ==================== -->
+      <section class="tab-pane" id="tab-health">
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div class="card-title" data-i18n="subsystemsTitle">子系统与依赖健康体检（哪些正常 / 哪些未加载）</div>
+            <button id="refreshHealthBtn">重新体检</button>
+          </div>
+          <div class="health-grid" id="subsystemsGrid"></div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div class="card-title" data-i18n="toolGroupsMatrixTitle">9 大工具组加载矩阵</div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="card-sub" id="toolGroupsSummary">-</span>
+              <button id="resetToolGroupsBtn">全部开启</button>
+            </div>
+          </div>
+          <div class="health-grid" id="toolGroupsMatrix"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="agentsTitle">本机可插拔多智能体</div>
+              <span class="card-sub">仅开启的 CLI 可被派活</span>
+            </div>
+            <div class="agents-grid" id="agentsGrid"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="mcpHubTitle">外部 stdio MCP 聚合</div>
+              <button id="scanMcpBtn" data-i18n="scanMcp">扫描本机 IDE</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+              <button data-action="mcp-preset" data-val="ast-grep">+ ast-grep</button>
+              <button data-action="mcp-preset" data-val="serena">+ serena</button>
+              <button data-action="mcp-preset" data-val="context7">+ context7</button>
+            </div>
+            <div id="mcpHubList" style="max-height:260px;overflow:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: SECURITY & ACCESS ==================== -->
+      <section class="tab-pane" id="tab-security">
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="popupTitle">桌面面板弹出与更新</div>
+              <span class="tag ok" id="autoOpenTag">-</span>
+            </div>
+            <div class="row">
+              <div>
+                <div class="row-label" data-i18n="autoOpenLabel">自动弹出时机</div>
+                <div class="row-desc" data-i18n="autoOpenDesc">每次启动最多自动弹 1 次，绝不重复叠开窗口</div>
+              </div>
+              <select id="autoOpenSel">
+                <option value="on-client">客户端首次接入弹 1 次</option>
+                <option value="on-start">服务启动时弹 1 次</option>
+                <option value="off">仅手动打开</option>
+              </select>
+            </div>
+            <div class="row">
+              <div>
+                <div class="row-label" data-i18n="winModeLabel">窗口形态</div>
+                <div class="row-desc" data-i18n="winModeDesc">独立小窗使用无地址栏 App 窗口</div>
+              </div>
+              <select id="winModeSel">
+                <option value="app">独立桌面小窗</option>
+                <option value="browser">默认浏览器标签</option>
+              </select>
+            </div>
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="manualCheckUpdateBtn">检查新版本</button>
+              <button id="simulateUpdateBtn">模拟新版本提示</button>
+              <button class="ghost" id="testPopoutBtn">弹出独立小窗</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="endpointsTitle">MCP 接入端点与穿透</div>
+              <span class="tag ok" id="tunnelTag">-</span>
+            </div>
+            <div id="secretPathSection">
+              <div class="row-desc" style="margin-bottom:8px;">快速直连链接（SecretPath）：</div>
+              <div class="url-line">
+                <span class="mono" id="legacyUrl">-</span>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button onclick="copyLegacy()">复制</button>
+                  <button class="danger" id="rotateSecretBtn">换锁</button>
+                </div>
+              </div>
+            </div>
+            <div id="oauthUrlSection" style="display:none;">
+              <div class="row-desc" style="margin-bottom:8px;">OAuth 2.1 标准端点：</div>
+              <div class="url-line"><span class="mono" id="oauthUrl">-</span><button onclick="copyText(document.getElementById('oauthUrl').textContent)">Copy</button></div>
+            </div>
+            <div class="row-desc" id="inactiveEndpointNote" style="margin-top:4px;"></div>
+            <div class="row" style="margin-top:8px;">
+              <div><div class="row-label">穿透模式</div><div class="row-desc">修改后需重启守护进程生效</div></div>
+              <select id="tunnelModeSel">
+                <option value="tailscale-funnel">Tailscale Funnel</option>
+                <option value="cloudflare-quick">Cloudflare Quick</option>
+                <option value="cloudflare-named">Cloudflare Named</option>
+                <option value="ngrok">ngrok</option>
+                <option value="none">Local Only</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div class="card">
+            <div class="card-head"><div class="card-title" data-i18n="secTitle">实时安全策略</div></div>
+            <div class="row">
+              <div><div class="row-label">权限档位 (securityProfile)</div><div class="row-desc">power 全权 / standard 仅改码 / readonly 只读</div></div>
+              <select id="secProfileSel">
+                <option value="power">power</option>
+                <option value="standard">standard</option>
+                <option value="readonly">readonly</option>
+              </select>
+            </div>
+            <div class="row">
+              <div><div class="row-label">紧急暂停写入 (423 Locked)</div><div class="row-desc">一键熔断远程写入、改码与命令执行</div></div>
+              <label class="switch warn"><input type="checkbox" id="swPauseWrites"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div><div class="row-label">只读模式</div><div class="row-desc">禁止一切文件写入与桌面操作</div></div>
+              <label class="switch warn"><input type="checkbox" id="swReadOnly"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div><div class="row-label">禁用 Shell / 派活</div><div class="row-desc">阻止 run_shell / run_script / dispatch_agent</div></div>
+              <label class="switch warn"><input type="checkbox" id="swDisableShell"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div><div class="row-label">Secret Shield 自动脱敏</div><div class="row-desc">返回云端前遮蔽密钥与 Token</div></div>
+              <label class="switch"><input type="checkbox" id="swSecretShield"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div><div class="row-label">敏感目录红线保护</div><div class="row-desc">拦截 .ssh / .aws / 浏览器密码库</div></div>
+              <label class="switch"><input type="checkbox" id="swSensitiveGuard"><span class="slider"></span></label>
+            </div>
+            <div class="row">
+              <div><div class="row-label">HTTP 鉴权模式</div><div class="row-desc">SecretPath 与 OAuth 2.1 二选一</div></div>
+              <select id="authModeSel">
+                <option value="legacy">SecretPath 直连</option>
+                <option value="oauth2">OAuth 2.1 (PIN)</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:16px;">
+            <div class="card" id="oauthCard">
+              <div class="card-head">
+                <div class="card-title">OAuth 2.1 一次性门禁</div>
+                <span class="tag off" id="tokenCountTag">OFF</span>
+              </div>
+              <div id="oauthInactiveBanner" style="display:none;">
+                <div class="row-desc" style="margin-bottom:10px;">当前使用快速直连模式，OAuth 2.1 已关闭。</div>
+                <button class="primary" id="switchToOauthBtn">切换为 OAuth 2.1</button>
+              </div>
+              <div id="oauthActiveBody">
+                <div class="pin-box">
+                  <div>
+                    <div class="row-desc">一次性授权 PIN</div>
+                    <div class="pin-val mono" id="pinVal">----</div>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    <button onclick="copyText(document.getElementById('pinVal').textContent)">Copy</button>
+                    <button id="rotatePinBtn">换新</button>
+                  </div>
+                </div>
+                <div id="tokenList" style="max-height:110px;overflow:auto;margin-bottom:10px;"></div>
+                <button class="danger" style="width:100%;" id="revokeAllBtn">吊销全部 OAuth Token</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><div class="card-title">授权工作区白名单</div></div>
+              <div class="row">
+                <div><div class="row-label">允许访问任意路径</div><div class="row-desc">仍受敏感目录红线保护</div></div>
+                <label class="switch warn"><input type="checkbox" id="swAllowAll"><span class="slider"></span></label>
+              </div>
+              <div id="rootsList" style="margin:8px 0;max-height:120px;overflow:auto;"></div>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="newRootInput" style="flex:1;" placeholder="E:\\projects">
+                <button id="pickFolderBtn">选目录</button>
+                <button class="primary" id="addRootBtn">添加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">改码 Checkpoints（一键回滚）</div>
+            <button id="refreshCpBtn">刷新</button>
+          </div>
+          <div id="cpList" style="max-height:200px;overflow:auto;"></div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: AUDIT & METRICS ==================== -->
+      <section class="tab-pane" id="tab-audit">
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div class="card-title" data-i18n="metricsTitle">单工具调用统计与耗时（P95 / 错误率）</div>
+            <button id="refreshMetricsBtn">刷新</button>
+          </div>
+          <div class="table-wrap" style="max-height:240px;">
+            <table>
+              <thead><tr><th>Tool</th><th>Calls</th><th>OK</th><th>Err/Blk</th><th>Error %</th><th>Avg</th><th>P95</th><th>Max</th></tr></thead>
+              <tbody id="metricsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" data-i18n="auditTitle">工具调用审计日志（已脱敏）</div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="auditFilter" placeholder="筛选工具名..." style="width:170px;">
+              <label style="font-size:12px;color:var(--text-2);display:flex;align-items:center;gap:5px;"><input type="checkbox" id="auditOnlyErr"> 仅看异常</label>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Time</th><th>Client</th><th>Tool</th><th>Status</th><th>Duration</th><th>Detail</th></tr></thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 </div>
+
 <div class="toast" id="toast"></div>
+
+<!-- Update Dialog (User-initiated via Check Update or Update Banner) -->
+<div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <div style="font-size:15px;font-weight:700;color:#fff;" id="updModalTitle">版本更新</div>
+        <div class="row-desc" id="updModalSub">您可以选择立即更新，或跳过此版本</div>
+      </div>
+      <button class="ghost" id="updCloseX" style="padding:4px 8px;">×</button>
+    </div>
+    <div class="modal-ver">
+      <span class="tag off mono" id="updCurVer">v-</span>
+      <span class="arrow">→</span>
+      <span class="tag ok mono" id="updNewVer">v-</span>
+      <span class="tag off" id="updMetaTag">-</span>
+    </div>
+    <div class="modal-notes" id="updNotes">-</div>
+    <div class="task-log mono" id="updProgressLog" style="display:none;margin-bottom:12px;"></div>
+    <div class="modal-actions">
+      <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="margin-right:auto;font-size:12px;color:#818cf8;text-decoration:none;">查看 Release</a>
+      <button id="updSkipBtn">跳过此版本</button>
+      <button id="updSnoozeBtn">暂不更新</button>
+      <button class="primary" id="updNowBtn">立即更新</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const CSRF = ${JSON.stringify(csrfToken)};
 let STATE = null;
+let LIVE = null;
+let HEALTH = null;
+let UPDATE_INFO = null;
 let LANG = "zh";
+let LAST_SCANNED_MCP = [];
+
+const CLIENT_STYLES = {
+  gemini: { label: "Gemini", color: "linear-gradient(135deg,#4f46e5,#38bdf8)", short: "G" },
+  muse:   { label: "Meta Muse", color: "linear-gradient(135deg,#7c3aed,#ec4899)", short: "M" },
+  cue:    { label: "Manus Cue", color: "linear-gradient(135deg,#0891b2,#22d3ee)", short: "C" },
+  dot:    { label: "ChatGPT Dot", color: "linear-gradient(135deg,#059669,#34d399)", short: "D" },
+  xuexue: { label: "雪雪", color: "linear-gradient(135deg,#e11d48,#fb7185)", short: "雪" },
+  today:  { label: "Today", color: "linear-gradient(135deg,#d97706,#fbbf24)", short: "T" },
+  legacy: { label: "SecretPath", color: "linear-gradient(135deg,#52525b,#71717a)", short: "L" },
+  stdio:  { label: "Local Stdio", color: "linear-gradient(135deg,#3f3f46,#52525b)", short: "S" },
+  local:  { label: "Local Hub", color: "linear-gradient(135deg,#3f3f46,#52525b)", short: "H" }
+};
+
+function clientMeta(id) {
+  const key = String(id || "local").toLowerCase();
+  return CLIENT_STYLES[key] || {
+    label: id || "Unknown",
+    color: "linear-gradient(135deg,#4f46e5,#0ea5e9)",
+    short: String(id || "?").slice(0, 1).toUpperCase()
+  };
+}
+
+const TAB_TITLES = {
+  zh: { live: "实时总览", health: "功能与健康", security: "安全与接入", audit: "审计与性能" },
+  en: { live: "Mission Control", health: "Health & Modules", security: "Security & Access", audit: "Audit & Metrics" }
+};
+
 const I18N = {
   zh: {
-    endpointsTitle: "MCP 接入端点与穿透",
-    secretUrlHint: "快速直连链接（SecretPath · 推荐 Gemini 网页/桌面端一步直连）：",
-    copyFullUrl: "复制完整链接",
-    rotateSecret: "一键换锁",
-    oauthUrlHint: "OAuth 2.1 标准端点（Client ID/Secret 留空，弹窗输下方一次性 PIN 批准）：",
-    oauthOffHint: "当前为「快速直连链接 (SecretPath)」模式，OAuth 2.1 与 .well-known 探测已彻底关闭（零冲突、免弹窗）。如需接入 Claude / ChatGPT 远端 MCP 或启用一次性 PIN 门禁，可一键切换：",
-    switchToOauth: "切换为 OAuth 2.1 模式",
-    tunnelModeLabel: "穿透模式（重启守护进程生效）",
-    tunnelModeDesc: "Tailscale Funnel 无需买域名即可获得永久固定 HTTPS",
-    oauthTitle: "OAuth 2.1 一次性本地门禁",
-    pinLabel: "当前一次性授权 PIN（批准后自动轮换）",
-    rotatePin: "换新 PIN",
-    revokeAll: "紧急吊销全部 OAuth Token（立即断开所有远端会话）",
-    secTitle: "实时安全策略（立即生效）",
-    secProfile: "安全权限档位 (securityProfile)",
-    secProfileDesc: "power 全权 / standard 仅允许读写与改码（禁用 shell/命令） / readonly 只读",
-    pauseWrites: "紧急暂停所有写入与执行 (423 Locked)",
-    pauseWritesDesc: "一键熔断远程改码、文件写入、命令与外部 MCP 调用",
-    readOnly: "只读模式 (Read-Only)",
-    readOnlyDesc: "禁止写文件、改码、执行脚本、点击桌面或操作浏览器",
-    disableShell: "禁用 Shell / 派活执行",
-    disableShellDesc: "阻止 run_shell / run_script / run_checks / dispatch_agent",
-    secretShield: "Secret Shield 自动脱敏",
-    secretShieldDesc: "返回云端前自动遮蔽 API Key / Token / JWT / PEM 私钥",
-    sensitiveGuard: "敏感目录红线黑名单",
-    sensitiveGuardDesc: "拦截 .ssh / .aws / .npmrc / Keychain / 浏览器密码库与悬空软链",
-    authMode: "HTTP 鉴权模式（二选一）",
-    authModeDesc: "非黑即白切换，彻底杜绝 .well-known 探测冲突",
-    optSecretPath: "快速直连链接 (SecretPath · 推荐 Gemini)",
-    optOAuth2: "OAuth 2.1 标准门禁 (PIN · Claude/ChatGPT)",
-    rootsTitle: "授权工作区白名单",
-    allowAll: "允许访问本机任意路径 (allowAllPaths)",
-    allowAllDesc: "开启时仍受上方敏感目录红线保护",
-    pickFolder: "选目录...",
-    add: "添加",
-    agentsTitle: "本机可插拔多智能体（dispatch_agent）",
-    agentsHint: "仅你明确开启的 CLI 会开放给云端派活",
-    cpTitle: "整批改码 Checkpoints（一键回滚）",
-    mcpHubTitle: "外部 stdio MCP 聚合（mcp_hub）",
-    scanMcp: "扫描本机 IDE",
-    toolGroupsTitle: "按需工具组裁剪（节省上下文 Token）",
-    clientsLocksTitle: "多端路由与实时资源锁",
-    metricsTitle: "单工具调用统计与耗时看板（P95 / 错误率）",
-    auditTitle: "实时工具调用审计日志（JSONL · 已脱敏）"
+    navConsole: "控制台", tabLive: "实时总览", tabHealth: "功能与健康", tabSecurity: "安全与接入", tabAudit: "审计与性能",
+    kpiInFlight: "此刻执行中", kpiClients: "控制通道", kpiTasks: "派活任务", kpiHealth: "功能就绪度",
+    radarTitle: "此刻正在干嘛 · 实时执行雷达", whoControlTitle: "谁在控制 · 多端通道与资源锁",
+    dispatchBoardTitle: "派活给谁 · 异步任务调度流", recentLiveTitle: "最近实时动态",
+    subsystemsTitle: "子系统与依赖健康体检（哪些正常 / 哪些未加载）", toolGroupsMatrixTitle: "9 大工具组加载矩阵",
+    agentsTitle: "本机可插拔多智能体", mcpHubTitle: "外部 stdio MCP 聚合", scanMcp: "扫描本机 IDE",
+    popupTitle: "桌面面板弹出与更新", autoOpenLabel: "自动弹出时机", autoOpenDesc: "每次启动最多自动弹 1 次，绝不重复叠开窗口",
+    winModeLabel: "窗口形态", winModeDesc: "独立小窗使用无地址栏 App 窗口", endpointsTitle: "MCP 接入端点与穿透",
+    secTitle: "实时安全策略", metricsTitle: "单工具调用统计与耗时（P95 / 错误率）", auditTitle: "工具调用审计日志（已脱敏）"
   },
   en: {
-    endpointsTitle: "MCP Endpoints & Tunnel",
-    secretUrlHint: "Quick Direct URL (SecretPath · Best for Gemini Web/Desktop 1-step setup):",
-    copyFullUrl: "Copy Full URL",
-    rotateSecret: "Rotate SecretPath",
-    oauthUrlHint: "OAuth 2.1 Standard Endpoint (leave Client ID/Secret blank, approve with PIN below):",
-    oauthOffHint: "Quick Direct URL (SecretPath) mode is active — OAuth 2.1 and .well-known discovery are completely off (zero discovery conflicts). Switch below for Claude / ChatGPT remote MCP or one-time PIN gating:",
-    switchToOauth: "Switch to OAuth 2.1 Mode",
-    tunnelModeLabel: "Tunnel Mode (restart daemon to apply)",
-    tunnelModeDesc: "Tailscale Funnel gives a free permanent *.ts.net HTTPS URL without owning a domain",
-    oauthTitle: "OAuth 2.1 One-Time Local Owner Gate",
-    pinLabel: "Current One-Time Approval PIN (auto-rotates after use)",
-    rotatePin: "Rotate PIN",
-    revokeAll: "Emergency Revoke All OAuth Tokens",
-    secTitle: "Live Security Policy (instant effect)",
-    secProfile: "Security Profile (securityProfile)",
-    secProfileDesc: "power (full) / standard (edits only, no shell/commands) / readonly",
-    pauseWrites: "Emergency Pause Writes & Exec (423 Locked)",
-    pauseWritesDesc: "Immediately blocks all remote edits, writes, shell & external MCP calls",
-    readOnly: "Read-Only Mode",
-    readOnlyDesc: "Blocks file writes, edits, scripts, desktop clicks, and browser mutations",
-    disableShell: "Disable Shell & Agent Execution",
-    disableShellDesc: "Blocks run_shell / run_script / run_checks / dispatch_agent(run)",
-    secretShield: "Secret Shield Auto-Redaction",
-    secretShieldDesc: "Redacts API keys, tokens, JWTs & PEM private keys before sending to cloud",
-    sensitiveGuard: "Sensitive Path Hard Blacklist",
-    sensitiveGuardDesc: "Blocks .ssh / .aws / .npmrc / Keychain / browser credential DBs & dangling symlinks",
-    authMode: "HTTP Auth Mode (2-Way)",
-    authModeDesc: "Clean binary toggle — zero .well-known discovery conflicts",
-    optSecretPath: "Quick Direct URL (SecretPath · Best for Gemini)",
-    optOAuth2: "OAuth 2.1 Owner Gate (PIN · Claude/ChatGPT)",
-    rootsTitle: "Allowed Workspace Roots",
-    allowAll: "Allow All Paths (allowAllPaths)",
-    allowAllDesc: "Sensitive Path Blacklist still protects credential stores",
-    pickFolder: "Browse...",
-    add: "Add",
-    agentsTitle: "Pluggable Local Agents (dispatch_agent)",
-    agentsHint: "Only explicitly enabled CLIs can be dispatched by cloud models",
-    cpTitle: "Atomic Edit Checkpoints (1-Click Rollback)",
-    mcpHubTitle: "External stdio MCP Aggregator (mcp_hub)",
-    scanMcp: "Scan Local IDEs",
-    toolGroupsTitle: "Tool Groups Profile (Save Context Tokens)",
-    clientsLocksTitle: "Multi-Client Routes & Active Locks",
-    metricsTitle: "Per-Tool Latency & Error Rate Metrics (P95)",
-    auditTitle: "Live Tool Audit Log (JSONL · Secret-Redacted)"
+    navConsole: "Console", tabLive: "Mission Control", tabHealth: "Health & Tools", tabSecurity: "Security & Access", tabAudit: "Audit & Metrics",
+    kpiInFlight: "Running Now", kpiClients: "Control Channels", kpiTasks: "Dispatched Tasks", kpiHealth: "Modules Ready",
+    radarTitle: "Live Execution Radar", whoControlTitle: "Active Clients & Resource Locks",
+    dispatchBoardTitle: "Task Dispatch Pipeline", recentLiveTitle: "Recent Live Activity",
+    subsystemsTitle: "Subsystems & Dependencies Health", toolGroupsMatrixTitle: "Tool Groups Matrix",
+    agentsTitle: "Pluggable Local Agents", mcpHubTitle: "External stdio MCP Hub", scanMcp: "Scan Local IDEs",
+    popupTitle: "Desktop Window & Updates", autoOpenLabel: "Auto-Open Trigger", autoOpenDesc: "Opens at most once per session — never stacks windows",
+    winModeLabel: "Window Mode", winModeDesc: "App mode opens a frameless desktop window", endpointsTitle: "Endpoints & Tunnel",
+    secTitle: "Live Security Policy", metricsTitle: "Tool Latency & Error Rate (P95)", auditTitle: "Tool Audit Log (Redacted)"
   }
 };
 
@@ -468,6 +1062,11 @@ function applyI18n() {
     const k = el.getAttribute("data-i18n");
     if (dict[k]) el.textContent = dict[k];
   });
+  const activeNav = document.querySelector(".nav-item.active");
+  if (activeNav) {
+    const t = activeNav.getAttribute("data-tab");
+    document.getElementById("topPageTitle").textContent = (TAB_TITLES[LANG] || TAB_TITLES.zh)[t] || t;
+  }
 }
 
 function toast(msg) {
@@ -475,41 +1074,338 @@ function toast(msg) {
   t.textContent = msg;
   t.style.display = "block";
   clearTimeout(window._t);
-  window._t = setTimeout(() => { t.style.display = "none"; }, 2400);
+  window._t = setTimeout(() => { t.style.display = "none"; }, 2600);
 }
 
-async function apiGet(path) {
-  const r = await fetch(path, { headers: { "X-CSRF-Token": CSRF } });
+function maybeReloadOnStaleCsrf(status) {
+  if (status !== 403) return false;
+  try {
+    const last = Number(sessionStorage.getItem("hub_csrf_reload_ts") || 0);
+    if (Date.now() - last > 3000) {
+      sessionStorage.setItem("hub_csrf_reload_ts", String(Date.now()));
+      location.reload();
+      return true;
+    }
+  } catch {}
+  return false;
+}
+async function apiGet(p) {
+  const r = await fetch(p, { headers: { "X-CSRF-Token": CSRF } });
+  if (maybeReloadOnStaleCsrf(r.status)) return {};
   return r.json();
 }
-async function apiPost(path, body = {}) {
-  const r = await fetch(path, {
+async function apiPost(p, body = {}) {
+  const r = await fetch(p, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
     body: JSON.stringify(body)
   });
+  if (maybeReloadOnStaleCsrf(r.status)) return { ok: false, reloaded: true };
   return r.json();
 }
 
 function copyText(txt) {
   if (!txt || txt === "-") return;
-  navigator.clipboard?.writeText(txt).then(() => toast("Copied!")).catch(() => toast(txt));
+  navigator.clipboard?.writeText(txt).then(() => toast("已复制到剪贴板")).catch(() => toast(txt));
 }
 function copyLegacy() {
   if (STATE?.endpoints?.legacyFull) copyText(STATE.endpoints.legacyFull);
 }
-
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+function fmtMs(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return n + "ms";
+  if (n < 60000) return (n / 1000).toFixed(1) + "s";
+  const m = Math.floor(n / 60000);
+  const s = Math.floor((n % 60000) / 1000);
+  return m + "m " + s + "s";
+}
+function fmtAgo(iso) {
+  if (!iso) return "从未活跃";
+  const diff = Math.max(0, Date.now() - Date.parse(iso));
+  if (diff < 5000) return "刚刚";
+  if (diff < 60000) return Math.floor(diff / 1000) + "秒前";
+  if (diff < 3600000) return Math.floor(diff / 60000) + "分钟前";
+  return iso.replace("T", " ").slice(5, 19);
+}
+
+// Sidebar tab navigation
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.onclick = () => {
+    const id = btn.getAttribute("data-tab");
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === "tab-" + id));
+    document.getElementById("topPageTitle").textContent = (TAB_TITLES[LANG] || TAB_TITLES.zh)[id] || id;
+    if (id === "health") refreshHealth();
+    if (id === "audit") { refreshMetrics(); refreshAudit(); }
+  };
+});
+
+async function refreshLive() {
+  try {
+    const lv = await apiGet("/api/live");
+    LIVE = lv;
+    renderLive(lv);
+  } catch {}
+}
+
+function renderLive(lv) {
+  if (!lv) return;
+  const inFlight = lv.inFlight || [];
+  const clients = lv.clients || [];
+  const tasks = lv.tasks || [];
+  const runningTasks = tasks.filter((t) => t.status === "running");
+  const activeClients = clients.filter((c) => c.status === "busy" || c.status === "online");
+
+  document.getElementById("badgeLive").textContent = String(inFlight.length + runningTasks.length);
+  document.getElementById("kpiInFlightVal").textContent = String(inFlight.length);
+  document.getElementById("kpiInFlightSub").textContent = inFlight.length
+    ? (clientMeta(inFlight[0].clientId).label + " · " + inFlight[0].toolName)
+    : "空闲待命中";
+  document.getElementById("kpiFlightDot").className = "dot " + (inFlight.length ? "pulse" : "off");
+
+  document.getElementById("kpiClientsVal").textContent = String(clients.length);
+  document.getElementById("kpiClientsTag").textContent = activeClients.length + " 活跃";
+  document.getElementById("kpiClientsTag").className = "tag " + (activeClients.length ? "ok" : "off");
+  document.getElementById("kpiClientsSub").textContent = activeClients.length
+    ? ("主控: " + activeClients.map((c) => clientMeta(c.id).label).join(", "))
+    : ("已接入 " + clients.length + " 条独立通道");
+
+  document.getElementById("kpiTasksVal").textContent = String(runningTasks.length);
+  document.getElementById("kpiTasksTag").textContent = runningTasks.length ? (runningTasks.length + " 运行中") : ("共 " + tasks.length + " 条");
+  document.getElementById("kpiTasksTag").className = "tag " + (runningTasks.length ? "busy" : "off");
+  document.getElementById("kpiTasksSub").textContent = runningTasks.length
+    ? (clientMeta(runningTasks[0].requestedBy).label + " → " + runningTasks[0].target)
+    : "暂无运行中的派活任务";
+
+  const qBtn = document.getElementById("quickPauseBtn");
+  qBtn.classList.toggle("active", Boolean(lv.pauseWrites));
+  qBtn.textContent = lv.pauseWrites ? "已熔断写入（点此恢复）" : "暂停远程写入";
+
+  document.getElementById("liveUpdatedAt").textContent = "已运行 " + fmtMs((lv.uptimeSec || 0) * 1000);
+
+  // In-Flight Radar
+  const box = document.getElementById("inFlightBox");
+  if (!inFlight.length) {
+    box.innerHTML = '<div class="radar-idle"><span style="display:flex;align-items:center;gap:8px;"><span class="dot"></span>当前所有通道空闲待命 —— 客户端调用工具时会在此实时显示进度</span><span class="tag off mono">' + esc(lv.securityProfile) + '</span></div>';
+  } else {
+    box.innerHTML = inFlight.map((c) => {
+      const cm = clientMeta(c.clientId);
+      return '<div class="live-call">' +
+        '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
+          '<div class="avatar" style="background:' + cm.color + ';">' + esc(cm.short) + '</div>' +
+          '<div style="min-width:0;">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<strong style="font-size:13px;">' + esc(cm.label) + '</strong>' +
+              '<span class="arrow">→</span>' +
+              '<span class="tag busy mono">' + esc(c.toolName) + '</span>' +
+            '</div>' +
+            '<div class="row-desc mono" style="margin-top:3px;word-break:break-all;">' + esc(c.argsSummary || "executing...") + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="mono num" style="font-size:12.5px;font-weight:600;color:#7dd3fc;">' + fmtMs(c.elapsedMs) + '</div>' +
+      '</div>';
+    }).join("");
+  }
+
+  // Clients Grid
+  const cg = document.getElementById("liveClientsGrid");
+  if (!clients.length) {
+    cg.innerHTML = '<div class="row-desc">单通道模式（暂未检测到活跃客户端）</div>';
+  } else {
+    cg.innerHTML = clients.map((c) => {
+      const cm = clientMeta(c.id);
+      const stLabel = c.status === "busy" ? "执行中" : (c.status === "online" ? "在线" : (c.status === "idle" ? "近期" : "待命"));
+      const stClass = c.status === "busy" ? "busy" : (c.status === "online" ? "ok" : "off");
+      const perm = [c.securityProfile, c.readOnlyMode ? "只读" : "", c.disableShell ? "禁Shell" : "", c.pauseWrites ? "423" : ""].filter(Boolean).join(" · ");
+      return '<div class="client-card ' + esc(c.status) + '">' +
+        '<div class="client-head">' +
+          '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
+            '<div class="avatar" style="background:' + cm.color + ';">' + esc(cm.short) + '</div>' +
+            '<div style="min-width:0;"><div style="font-size:13px;font-weight:600;color:#fff;">' + esc(cm.label) + '</div><div class="mono" style="font-size:10.5px;color:var(--text-3);">' + esc(c.id) + '</div></div>' +
+          '</div>' +
+          '<span class="tag ' + stClass + '">' + stLabel + '</span>' +
+        '</div>' +
+        '<div class="client-meta">' +
+          (c.currentTool ? ('<div>正在调用 <span class="mono" style="color:#7dd3fc;">' + esc(c.currentTool) + '</span></div>') :
+            (c.lastTool ? ('<div>最近 <span class="mono" style="color:var(--text-2);">' + esc(c.lastTool) + '</span></div>') : '<div>最近 -</div>')) +
+          '<div class="num">' + esc(fmtAgo(c.lastSeenAt)) + ' · ' + c.totalCalls + ' 次 · <span class="mono">' + esc(perm || "power") + '</span></div>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+  }
+
+  // Active Locks
+  const locks = lv.activeLocks || {};
+  const lockKeys = Object.keys(locks);
+  const lb = document.getElementById("liveLocksBox");
+  if (!lockKeys.length) {
+    lb.innerHTML = '<div class="row-desc">当前无独占桌面或浏览器资源锁</div>';
+  } else {
+    lb.innerHTML = lockKeys.map((slot) => {
+      const lk = locks[slot];
+      const cm = clientMeta(lk.owner);
+      return '<div class="row" style="padding:7px 0;"><div><div class="row-label mono">' + esc(slot) + ' → ' + esc(cm.label) + '</div><div class="row-desc">' + esc(lk.tool) + ' · ' + (lk.inFlight ? "执行中" : (lk.remainingSec + "s 冷却")) + '</div></div><button class="danger" data-action="release-lock" data-val="' + encodeURIComponent(slot) + '">释放</button></div>';
+    }).join("");
+  }
+
+  // Dispatch Tasks Board
+  const tb = document.getElementById("tasksBoardBox");
+  if (!tasks.length) {
+    tb.innerHTML = '<div class="row-desc">暂无后台派活记录。当客户端调用 dispatch_agent 或异步命令时，这里会展示「发起方 → 执行方」的实时流。</div>';
+  } else {
+    tb.innerHTML = tasks.slice(0, 14).map((t) => {
+      const from = clientMeta(t.requestedBy);
+      const stCls = t.status === "running" ? "busy" : (t.status === "done" || t.status === "completed" ? "ok" : (t.status === "cancelled" ? "warn" : "err"));
+      const stTxt = t.status === "running" ? "运行中" : (t.status === "done" || t.status === "completed" ? "已完成" : (t.status === "cancelled" ? "已终止" : t.status));
+      const tail = (t.stderrTail || t.stdoutTail || "").trim();
+      return '<div class="task-card ' + (t.status === "running" ? "running" : "") + '">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+          '<div class="task-flow">' +
+            '<span class="tag off">' + esc(from.label) + '</span>' +
+            '<span class="arrow">→</span>' +
+            '<span class="tag ok mono">' + esc(t.target) + '</span>' +
+            '<span class="tag ' + stCls + '">' + esc(stTxt) + '</span>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:8px;">' +
+            '<span class="mono num" style="font-size:11px;color:var(--text-3);">' + fmtMs(t.elapsedMs) + (t.pid ? (" · PID " + t.pid) : "") + '</span>' +
+            (t.status === "running" ? ('<button class="danger" data-action="cancel-task" data-val="' + encodeURIComponent(t.id) + '">终止</button>') : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="row-desc mono" style="margin-top:6px;word-break:break-all;">' + esc(t.label) + '</div>' +
+        (tail ? ('<details style="margin-top:6px;"><summary style="font-size:11px;color:var(--text-3);cursor:pointer;">输出尾部</summary><div class="task-log mono">' + esc(tail) + '</div></details>') : '') +
+      '</div>';
+    }).join("");
+  }
+
+  // Recent Activity
+  const rb = document.getElementById("recentActivityBody");
+  const recent = lv.recentActivity || [];
+  rb.innerHTML = recent.slice(0, 20).map((r) => {
+    const cm = clientMeta(r.clientId);
+    return '<tr>' +
+      '<td class="mono num" style="white-space:nowrap;color:var(--text-3);">' + esc((r.ts || "").replace("T", " ").slice(11, 19)) + '</td>' +
+      '<td><span class="tag off">' + esc(cm.label) + '</span></td>' +
+      '<td class="mono">' + esc(r.toolName) + '</td>' +
+      '<td class="mono" style="max-width:340px;word-break:break-all;color:var(--text-2);">' + esc(r.argsSummary || "-") + '</td>' +
+      '<td>' + (r.ok ? '<span class="tag ok">OK</span>' : '<span class="tag err">ERR</span>') + '</td>' +
+      '<td class="mono num">' + fmtMs(r.durationMs) + '</td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="6" style="color:var(--text-3);padding:14px;">本次启动后暂无调用记录（历史记录在「审计与性能」查看）。</td></tr>';
+}
+
+async function refreshHealth() {
+  try {
+    const h = await apiGet("/api/health-matrix");
+    HEALTH = h;
+    renderHealth(h);
+  } catch {}
+}
+
+function renderHealth(h) {
+  if (!h) return;
+  const sum = h.summary || {};
+  document.getElementById("badgeHealth").textContent = (sum.loadedTools || 0) + "/" + (sum.totalTools || 0);
+  document.getElementById("kpiHealthVal").textContent = (sum.loadedTools || 0) + " / " + (sum.totalTools || 0);
+  document.getElementById("kpiHealthTag").textContent = sum.warnSubsystems ? (sum.warnSubsystems + " 提醒") : "全部就绪";
+  document.getElementById("kpiHealthTag").className = "tag " + (sum.warnSubsystems ? "warn" : "ok");
+  document.getElementById("kpiHealthSub").textContent = "子系统 " + (sum.okSubsystems || 0) + "/" + (sum.totalSubsystems || 0) + " 正常 · 未加载 " + (sum.unloadedTools || 0);
+
+  const sg = document.getElementById("subsystemsGrid");
+  sg.innerHTML = (h.subsystems || []).map((s) => {
+    const tagTxt = s.status === "ok" ? "正常" : (s.status === "warn" ? "需检查" : (s.status === "err" ? "异常" : "待机"));
+    return '<div class="health-item ' + esc(s.status) + '">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+        '<strong style="font-size:13px;color:#fff;">' + esc(s.name) + '</strong>' +
+        '<span class="tag ' + esc(s.status) + '">' + tagTxt + '</span>' +
+      '</div>' +
+      '<div class="mono" style="font-size:11px;color:var(--text-2);word-break:break-all;">' + esc(s.detail) + '</div>' +
+      '<div class="row-desc">' + esc(s.reason) + '</div>' +
+    '</div>';
+  }).join("");
+
+  document.getElementById("toolGroupsSummary").textContent = "已加载 " + (sum.loadedTools || 0) + " / " + (sum.totalTools || 0);
+  const gm = document.getElementById("toolGroupsMatrix");
+  gm.innerHTML = (h.groups || []).map((g) => {
+    const stTxt = g.status === "ok" ? "已加载" : (g.status === "warn" ? "策略受限" : "未加载");
+    return '<div class="health-item ' + esc(g.status) + '">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+        '<div><strong style="font-size:13px;color:#fff;">' + esc(g.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-3);">(' + g.toolCount + ')</span></div>' +
+        '<label class="switch"><input type="checkbox" data-action="toggle-tool-group" data-val="' + encodeURIComponent(g.id) + '" ' + (g.enabled ? "checked" : "") + '><span class="slider"></span></label>' +
+      '</div>' +
+      '<div><span class="tag ' + esc(g.status) + '">' + stTxt + '</span> <span class="mono" style="font-size:11px;color:var(--text-3);">' + esc(g.id) + '</span></div>' +
+      '<div class="row-desc">' + esc(g.reason) + '</div>' +
+      '<div class="tool-chips">' + (g.tools || []).map((t) => '<span class="tool-chip mono">' + esc(t) + '</span>').join("") + '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function renderUpdateUi(u) {
+  if (!u) return;
+  UPDATE_INFO = u;
+  const btn = document.getElementById("checkUpdateBtn");
+  const banner = document.getElementById("updateBanner");
+  if (u.updateAvailable && u.latest) {
+    btn.classList.add("update-ready");
+    btn.textContent = "发现新版本 v" + u.latest;
+  } else {
+    btn.classList.remove("update-ready");
+    btn.textContent = "检查更新";
+  }
+  if (u.shouldPrompt && u.latest) {
+    document.getElementById("updateBannerText").textContent = "发现新版本 v" + u.latest + "（当前 v" + u.current + "）";
+    banner.classList.add("show");
+  } else {
+    banner.classList.remove("show");
+  }
+  document.getElementById("updCurVer").textContent = "当前 v" + (u.current || "-");
+  document.getElementById("updNewVer").textContent = "最新 v" + (u.latest || u.current || "-");
+  document.getElementById("updMetaTag").textContent = (u.source || "github") + " · " + (u.installType || "local");
+  document.getElementById("updNotes").textContent = u.releaseNotes || "包含最新功能与修复。";
+  document.getElementById("updReleaseLink").href = u.releaseUrl || "#";
+}
+
+function openUpdateModal() {
+  if (!UPDATE_INFO) return;
+  renderUpdateUi(UPDATE_INFO);
+  document.getElementById("updProgressLog").style.display = "none";
+  document.getElementById("updNowBtn").disabled = false;
+  document.getElementById("updNowBtn").textContent = "立即更新";
+  document.getElementById("updateModal").classList.add("open");
+}
+
+async function refreshUpdate(forceCheck = false) {
+  try {
+    const u = forceCheck ? await apiPost("/api/update/check") : await apiGet("/api/update");
+    renderUpdateUi(u);
+    if (forceCheck) {
+      if (u?.updateAvailable) {
+        openUpdateModal();
+      } else {
+        toast("当前已是最新版本 v" + (u?.current || "-") + (u?.latest ? ("（线上 v" + u.latest + "）") : ""));
+      }
+    }
+  } catch {}
 }
 
 async function refreshAll() {
   const s = await apiGet("/api/state");
   STATE = s;
-  document.getElementById("osBadge").textContent = s.platform + " (" + s.arch + ")";
+  document.getElementById("osBadge").textContent = s.platform;
   document.getElementById("verBadge").textContent = "v" + s.version;
-  document.getElementById("subtitle").textContent = "Loopback-only Admin Port " + s.adminPort + " · MCP Port " + s.mcpPort + " · Data: " + s.dataDir;
+  document.getElementById("portBadge").textContent = ":" + s.mcpPort;
+  document.getElementById("subtitle").textContent = "MCP :" + s.mcpPort + " · Studio :" + s.adminPort + " · " + s.dataDir;
   document.getElementById("tunnelTag").textContent = s.tunnelMode || "auto";
+
+  const autoOpen = s.policy.autoOpenStudio || "on-client";
+  const winMode = s.policy.studioWindowMode || "app";
+  document.getElementById("autoOpenSel").value = autoOpen;
+  document.getElementById("winModeSel").value = winMode;
+  document.getElementById("autoOpenTag").textContent = autoOpen === "off" ? "手动" : (autoOpen === "on-start" ? "启动弹1次" : "接入弹1次");
+  document.getElementById("autoOpenTag").className = "tag " + (autoOpen === "off" ? "off" : "ok");
+
   const isOAuth = s.policy.authMode === "oauth2";
   document.getElementById("oauthUrl").textContent = s.endpoints.oauthUrl;
   document.getElementById("legacyUrl").textContent = s.endpoints.legacyMasked;
@@ -517,23 +1413,19 @@ async function refreshAll() {
   document.getElementById("oauthUrlSection").style.display = isOAuth ? "block" : "none";
   document.getElementById("oauthInactiveBanner").style.display = isOAuth ? "none" : "block";
   document.getElementById("oauthActiveBody").style.display = isOAuth ? "block" : "none";
-  document.getElementById("inactiveEndpointNote").textContent = isOAuth
-    ? (LANG === "zh" ? "当前为严格 OAuth 2.1 模式，SecretPath 入口已彻底关闭。" : "Strict OAuth 2.1 active — SecretPath route is closed.")
-    : (LANG === "zh" ? "当前为快速直连模式，/mcp OAuth 入口已关闭（如 URL 意外泄露可点右侧「一键换锁」立即作废旧链接）。" : "Quick Direct mode active — OAuth /mcp is off. Click Rotate SecretPath anytime if your URL leaked.");
+  document.getElementById("inactiveEndpointNote").textContent = isOAuth ? "当前为 OAuth 2.1 模式，SecretPath 已关闭。" : "当前为 SecretPath 快速直连模式。";
   document.getElementById("tunnelModeSel").value = s.tunnelMode || "cloudflare-quick";
 
   document.getElementById("pinVal").textContent = s.oauth.pin;
   const tokTag = document.getElementById("tokenCountTag");
-  tokTag.textContent = isOAuth ? (s.oauth.activeTokens.length + " active") : (LANG === "zh" ? "未启用" : "OFF");
+  tokTag.textContent = isOAuth ? (s.oauth.activeTokens.length + " active") : "OFF";
   tokTag.className = "tag " + (isOAuth ? "ok" : "off");
   const tl = document.getElementById("tokenList");
-  if (!s.oauth.activeTokens.length) {
-    tl.innerHTML = '<div class="row-desc">No active OAuth 2.1 tokens yet.</div>';
-  } else {
-    tl.innerHTML = s.oauth.activeTokens.map((t) =>
-      '<div class="row" style="padding:6px 0;"><div><div class="row-label">' + esc(t.client_name) + '</div><div class="row-desc mono">' + esc(t.id) + ' · last: ' + esc(t.lastUsedAt || "never") + '</div></div><button class="danger" data-action="revoke-token" data-val="' + encodeURIComponent(t.id) + '">Revoke</button></div>'
-    ).join("");
-  }
+  tl.innerHTML = s.oauth.activeTokens.length
+    ? s.oauth.activeTokens.map((t) =>
+        '<div class="row" style="padding:6px 0;"><div><div class="row-label">' + esc(t.client_name) + '</div><div class="row-desc mono">' + esc(t.id) + '</div></div><button class="danger" data-action="revoke-token" data-val="' + encodeURIComponent(t.id) + '">吊销</button></div>'
+      ).join("")
+    : '<div class="row-desc">暂无活跃 OAuth Token</div>';
 
   document.getElementById("secProfileSel").value = s.policy.securityProfile || "power";
   document.getElementById("swPauseWrites").checked = Boolean(s.policy.pauseWrites);
@@ -544,115 +1436,57 @@ async function refreshAll() {
   document.getElementById("authModeSel").value = isOAuth ? "oauth2" : "legacy";
   document.getElementById("swAllowAll").checked = Boolean(s.policy.allowAllPaths);
 
-  const rl = document.getElementById("rootsList");
-  rl.innerHTML = (s.policy.allowedRoots || []).map((r) =>
+  document.getElementById("rootsList").innerHTML = (s.policy.allowedRoots || []).map((r) =>
     '<div class="row" style="padding:6px 0;"><span class="mono" style="font-size:12px;word-break:break-all;">' + esc(r) + '</span><button class="danger" data-action="remove-root" data-val="' + encodeURIComponent(r) + '">×</button></div>'
-  ).join("") || '<div class="row-desc">No roots configured.</div>';
+  ).join("") || '<div class="row-desc">暂无白名单目录</div>';
 
-  const ag = document.getElementById("agentsGrid");
-  ag.innerHTML = (s.agents || []).map((a) =>
-    '<div class="agent-item"><div class="agent-top"><strong style="font-size:13px;">' + esc(a.label) + '</strong><label class="switch"><input type="checkbox" ' + (a.enabled ? "checked" : "") + ' data-action="toggle-agent" data-val="' + encodeURIComponent(a.id) + '"><span class="slider"></span></label></div>' +
-    '<div><span class="tag ' + (a.installed ? "ok" : "off") + '">' + (a.installed ? "Installed" : "Not found") + '</span> <span class="mono" style="font-size:11px;color:var(--muted);">' + esc(a.id) + '</span></div>' +
-    '<div class="row-desc mono" style="font-size:11px;word-break:break-all;">' + esc(a.resolvedCommand || a.command || "-") + '</div></div>'
+  document.getElementById("agentsGrid").innerHTML = (s.agents || []).map((a) =>
+    '<div class="agent-item"><div class="agent-top"><strong style="font-size:13px;color:#fff;">' + esc(a.label) + '</strong><label class="switch"><input type="checkbox" ' + (a.enabled ? "checked" : "") + ' data-action="toggle-agent" data-val="' + encodeURIComponent(a.id) + '"><span class="slider"></span></label></div>' +
+    '<div><span class="tag ' + (a.installed ? "ok" : "off") + '">' + (a.installed ? "已安装" : "未找到") + '</span> <span class="mono" style="font-size:11px;color:var(--text-3);">' + esc(a.id) + '</span></div>' +
+    '<div class="row-desc mono" style="word-break:break-all;">' + esc(a.resolvedCommand || a.command || "-") + '</div></div>'
   ).join("");
 
-  renderToolGroups(s);
-  renderClientsLocks(s);
-
-  await Promise.all([refreshAudit(), refreshCheckpoints(), refreshMcpHub(), refreshMetrics()]);
+  await Promise.all([refreshLive(), refreshHealth(), refreshUpdate(false), refreshAudit(), refreshCheckpoints(), refreshMcpHub(), refreshMetrics()]);
 }
 
 async function refreshMetrics() {
   try {
     const res = await apiGet("/api/metrics");
-    const body = document.getElementById("metricsBody");
-    const list = (res.tools || []).slice(0, 20);
-    body.innerHTML = list.map((m) =>
-      '<tr><td class="mono">' + esc(m.tool) + '</td><td class="mono">' + m.calls + '</td><td class="mono">' + m.okCount + '</td><td class="mono">' + (m.errorCount + m.blockedCount) + '</td><td class="mono">' + m.errorRate + '%</td><td class="mono">' + m.avgMs + 'ms</td><td class="mono">' + m.p95Ms + 'ms</td><td class="mono">' + m.maxMs + 'ms</td></tr>'
-    ).join("") || '<tr><td colspan="8" style="color:var(--muted);padding:10px;">No tool metrics yet.</td></tr>';
+    const list = (res.tools || []).slice(0, 25);
+    document.getElementById("metricsBody").innerHTML = list.map((m) =>
+      '<tr><td class="mono">' + esc(m.tool) + '</td><td class="mono num">' + m.calls + '</td><td class="mono num">' + m.okCount + '</td><td class="mono num">' + (m.errorCount + m.blockedCount) + '</td><td class="mono num">' + m.errorRate + '%</td><td class="mono num">' + m.avgMs + 'ms</td><td class="mono num">' + m.p95Ms + 'ms</td><td class="mono num">' + m.maxMs + 'ms</td></tr>'
+    ).join("") || '<tr><td colspan="8" style="color:var(--text-3);padding:12px;">暂无统计数据</td></tr>';
   } catch {}
-}
-
-function renderToolGroups(s) {
-  const box = document.getElementById("toolGroupsList");
-  const catalog = s.toolGroupsCatalog || {};
-  const names = Object.keys(catalog);
-  const active = Array.isArray(s.policy?.enabledToolGroups) && s.policy.enabledToolGroups.length ? s.policy.enabledToolGroups : names;
-  box.innerHTML = names.map((g) => {
-    const cnt = (catalog[g] || []).length;
-    const checked = active.includes(g) ? "checked" : "";
-    return '<label style="display:flex;align-items:center;gap:5px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;"><input type="checkbox" data-action="toggle-tool-group" data-val="' + encodeURIComponent(g) + '" ' + checked + '> <span class="mono">' + esc(g) + '</span> <span style="color:var(--muted);">(' + cnt + ')</span></label>';
-  }).join("") || '<div class="row-desc">All tools active.</div>';
-}
-
-function renderClientsLocks(s) {
-  const box = document.getElementById("clientsLocksList");
-  const clients = s.clientsState?.clients || [];
-  const locks = s.clientsState?.activeLocks || {};
-  const lockKeys = Object.keys(locks);
-  let html = "";
-  if (clients.length) {
-    html += clients.map((c) => {
-      const tags = [
-        c.readOnlyMode ? "RO" : "",
-        c.disableShell ? "NoShell" : "",
-        c.securityProfile ? c.securityProfile : "",
-        c.pauseWrites ? "423" : "",
-        c.enabledToolGroups ? ("groups:" + c.enabledToolGroups.join(",")) : "all-tools"
-      ].filter(Boolean).join(" · ");
-      return '<div class="row" style="padding:5px 0;"><div><div class="row-label mono" style="font-size:12px;">' + esc(c.id) + '</div><div class="row-desc">' + esc(tags) + '</div></div></div>';
-    }).join("");
-  } else {
-    html += '<div class="row-desc">Single-client SecretPath / OAuth2 mode (no clientPaths configured).</div>';
-  }
-  if (lockKeys.length) {
-    html += '<div class="row-desc" style="margin-top:6px;">Active Resource Locks:</div>' + lockKeys.map((slot) => {
-      const lk = locks[slot];
-      return '<div class="row" style="padding:5px 0;"><div><div class="row-label mono" style="font-size:12px;">🔒 ' + esc(slot) + ' → ' + esc(lk.owner) + '</div><div class="row-desc">' + esc(lk.tool) + ' · ' + (lk.inFlight ? "running" : (lk.remainingSec + "s grace")) + '</div></div><button class="danger" data-action="release-lock" data-val="' + encodeURIComponent(slot) + '">Release</button></div>';
-    }).join("");
-  } else {
-    html += '<div class="row-desc" style="margin-top:6px;">No active desktop/browser locks.</div>';
-  }
-  box.innerHTML = html;
 }
 
 async function refreshCheckpoints() {
   try {
     const res = await apiGet("/api/checkpoints?limit=12");
-    const box = document.getElementById("cpList");
     const list = res.checkpoints || [];
-    if (!list.length) {
-      box.innerHTML = '<div class="row-desc">No checkpoints recorded yet.</div>';
-      return;
-    }
-    box.innerHTML = list.map((cp) =>
-      '<div class="row" style="padding:6px 0;"><div><div class="row-label mono" style="font-size:12px;">' + esc(cp.id) + '</div><div class="row-desc">' + esc(cp.tool) + ' · ' + (cp.files?.length || 0) + ' file(s) · ' + esc((cp.ts || "").replace("T"," ").slice(0,19)) + '</div></div><button class="danger" data-action="restore-cp" data-val="' + encodeURIComponent(cp.id) + '">Restore</button></div>'
-    ).join("");
+    document.getElementById("cpList").innerHTML = list.length
+      ? list.map((cp) =>
+          '<div class="row" style="padding:7px 0;"><div><div class="row-label mono" style="font-size:12px;">' + esc(cp.id) + '</div><div class="row-desc">' + esc(cp.tool) + ' · ' + (cp.files?.length || 0) + ' file(s) · ' + esc((cp.ts || "").replace("T"," ").slice(0,19)) + '</div></div><button class="danger" data-action="restore-cp" data-val="' + encodeURIComponent(cp.id) + '">回滚</button></div>'
+        ).join("")
+      : '<div class="row-desc">暂无 Checkpoints 记录</div>';
   } catch {}
 }
-
-let LAST_SCANNED_MCP = [];
 
 async function refreshMcpHub() {
   try {
     const res = await apiGet("/api/mcp-hub");
-    const box = document.getElementById("mcpHubList");
     const list = res.servers || [];
-    if (!list.length) {
-      box.innerHTML = '<div class="row-desc">No externalMcpServers configured in config.json. Click Scan to discover local IDE MCPs.</div>';
-      return;
-    }
-    box.innerHTML = list.map((srv) =>
-      '<div class="row" style="padding:6px 0;gap:6px;">' +
-      '<div style="min-width:0;flex:1;"><div class="row-label">' + esc(srv.id) + ' <span class="tag ' + (srv.connected ? "ok" : (srv.enabled ? "off" : "warn")) + '">' + (srv.connected ? ("connected · " + srv.toolCount) : (srv.enabled ? srv.mode : "disabled")) + '</span></div>' +
-      '<div class="row-desc mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;">' + esc(srv.command + " " + (srv.args || []).join(" ")) + '</div></div>' +
-      '<div style="display:flex;gap:4px;flex-shrink:0;">' +
-      '<button data-action="mcp-toggle" data-val="' + encodeURIComponent(srv.id) + '">' + (srv.enabled ? "Off" : "On") + '</button>' +
-      '<button data-action="mcp-mode" data-val="' + encodeURIComponent(srv.id) + '">' + (srv.mode === "direct" ? "→catalog" : "→direct") + '</button>' +
-      '<button data-action="mcp-reconnect" data-val="' + encodeURIComponent(srv.id) + '">↻</button>' +
-      '<button class="danger" data-action="mcp-remove" data-val="' + encodeURIComponent(srv.id) + '">×</button>' +
-      '</div></div>'
-    ).join("");
+    document.getElementById("mcpHubList").innerHTML = list.length
+      ? list.map((srv) =>
+          '<div class="row" style="padding:7px 0;gap:6px;">' +
+          '<div style="min-width:0;flex:1;"><div class="row-label">' + esc(srv.id) + ' <span class="tag ' + (srv.connected ? "ok" : (srv.enabled ? "off" : "warn")) + '">' + (srv.connected ? ("connected · " + srv.toolCount) : (srv.enabled ? srv.mode : "disabled")) + '</span></div>' +
+          '<div class="row-desc mono" style="overflow:hidden;text-overflow:ellipsis;">' + esc(srv.command + " " + (srv.args || []).join(" ")) + '</div></div>' +
+          '<div style="display:flex;gap:4px;flex-shrink:0;">' +
+          '<button data-action="mcp-toggle" data-val="' + encodeURIComponent(srv.id) + '">' + (srv.enabled ? "关" : "开") + '</button>' +
+          '<button data-action="mcp-reconnect" data-val="' + encodeURIComponent(srv.id) + '">重连</button>' +
+          '<button class="danger" data-action="mcp-remove" data-val="' + encodeURIComponent(srv.id) + '">×</button>' +
+          '</div></div>'
+        ).join("")
+      : '<div class="row-desc">未配置外部 stdio MCP，点击「扫描本机 IDE」可自动发现。</div>';
   } catch {}
 }
 
@@ -660,33 +1494,29 @@ async function refreshAudit() {
   const tool = document.getElementById("auditFilter").value.trim();
   const onlyErrors = document.getElementById("auditOnlyErr").checked ? "1" : "0";
   const res = await apiGet("/api/audit?limit=80&tool=" + encodeURIComponent(tool) + "&onlyErrors=" + onlyErrors);
-  const body = document.getElementById("auditBody");
-  body.innerHTML = (res.entries || []).map((e) => {
+  document.getElementById("auditBody").innerHTML = (res.entries || []).map((e) => {
     const statusTag = e.blockedBy ? '<span class="tag warn">BLOCKED</span>' : (e.ok === false ? '<span class="tag err">ERR</span>' : '<span class="tag ok">OK</span>');
-    const redTag = e.redactedCount > 0 ? ' <span class="tag warn">🔒 ' + e.redactedCount + '</span>' : "";
     const detail = typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail || "");
-    return '<tr><td class="mono" style="white-space:nowrap;color:var(--muted);">' + esc((e.ts || "").replace("T"," ").slice(0,19)) + '</td><td class="mono">' + esc(e.tool) + '</td><td>' + statusTag + redTag + '</td><td class="mono">' + (e.durationMs != null ? e.durationMs + "ms" : "-") + '</td><td class="mono" style="word-break:break-all;max-width:460px;">' + esc(detail.slice(0, 220)) + '</td></tr>';
-  }).join("") || '<tr><td colspan="5" style="color:var(--muted);padding:14px;">No audit records yet.</td></tr>';
+    const who = String(e.principal || "local").replace(/^client:/, "");
+    return '<tr><td class="mono num" style="white-space:nowrap;color:var(--text-3);">' + esc((e.ts || "").replace("T"," ").slice(0,19)) + '</td><td><span class="tag off">' + esc(who) + '</span></td><td class="mono">' + esc(e.tool) + '</td><td>' + statusTag + '</td><td class="mono num">' + (e.durationMs != null ? e.durationMs + "ms" : "-") + '</td><td class="mono" style="word-break:break-all;max-width:420px;color:var(--text-2);">' + esc(detail.slice(0, 220)) + '</td></tr>';
+  }).join("") || '<tr><td colspan="6" style="color:var(--text-3);padding:14px;">暂无审计记录</td></tr>';
 }
 
 async function savePolicy(patch) {
   const r = await apiPost("/api/policy", patch);
-  if (r && r.ok === false) {
-    toast(r.error || "Policy rejected");
-    return;
-  }
-  const rr = Array.isArray(r?.restartRequired) && r.restartRequired.length ? (" (Restart required: " + r.restartRequired.join(", ") + ")") : "";
-  toast("Saved" + rr);
+  if (r && r.ok === false) { toast(r.error || "保存失败"); return; }
+  const rr = Array.isArray(r?.restartRequired) && r.restartRequired.length ? ("（需重启: " + r.restartRequired.join(", ") + "）") : "";
+  toast("已保存" + rr);
   await refreshAll();
 }
 async function toggleAgent(id, enabled) {
   await apiPost("/api/agent-toggle", { id, enabled });
-  toast(id + ": " + (enabled ? "enabled" : "disabled"));
+  toast(id + ": " + (enabled ? "已开启" : "已关闭"));
   await refreshAll();
 }
 async function revokeOne(id) {
   await apiPost("/api/oauth/revoke", { id });
-  toast("Token revoked");
+  toast("已吊销 Token");
   await refreshAll();
 }
 async function removeRoot(rootPath) {
@@ -694,6 +1524,8 @@ async function removeRoot(rootPath) {
   await savePolicy({ allowedRoots: next });
 }
 
+document.getElementById("autoOpenSel").onchange = (e) => savePolicy({ autoOpenStudio: e.target.value });
+document.getElementById("winModeSel").onchange = (e) => savePolicy({ studioWindowMode: e.target.value });
 document.getElementById("secProfileSel").onchange = (e) => savePolicy({ securityProfile: e.target.value });
 document.getElementById("swPauseWrites").onchange = (e) => savePolicy({ pauseWrites: e.target.checked });
 document.getElementById("swReadOnly").onchange = (e) => savePolicy({ readOnlyMode: e.target.checked });
@@ -703,6 +1535,65 @@ document.getElementById("swSensitiveGuard").onchange = (e) => savePolicy({ sensi
 document.getElementById("authModeSel").onchange = (e) => savePolicy({ authMode: e.target.value });
 document.getElementById("tunnelModeSel").onchange = (e) => savePolicy({ tunnelMode: e.target.value });
 document.getElementById("swAllowAll").onchange = (e) => savePolicy({ allowAllPaths: e.target.checked });
+document.getElementById("quickPauseBtn").onclick = () => savePolicy({ pauseWrites: !Boolean(STATE?.policy?.pauseWrites) });
+
+async function triggerPopout() {
+  const r = await apiPost("/api/studio/popout", { mode: "app" });
+  toast(r.ok ? "已弹出独立桌面小窗" : (r.error || "弹出失败"));
+}
+document.getElementById("popoutBtn").onclick = triggerPopout;
+document.getElementById("testPopoutBtn").onclick = triggerPopout;
+
+// User-driven update checks (never auto-pops modal unless user clicks!)
+document.getElementById("checkUpdateBtn").onclick = () => {
+  if (UPDATE_INFO?.updateAvailable) openUpdateModal();
+  else refreshUpdate(true);
+};
+document.getElementById("manualCheckUpdateBtn").onclick = () => refreshUpdate(true);
+document.getElementById("bannerViewUpdBtn").onclick = () => openUpdateModal();
+document.getElementById("bannerDismissBtn").onclick = async () => {
+  const u = await apiPost("/api/update/skip", { version: UPDATE_INFO?.latest });
+  renderUpdateUi(u);
+  toast("已忽略本次版本提示");
+};
+document.getElementById("simulateUpdateBtn").onclick = async () => {
+  const u = await apiPost("/api/update/simulate", {});
+  renderUpdateUi(u);
+  toast("已触发一次顶部新版本提示（可点「查看更新」）");
+};
+document.getElementById("updCloseX").onclick = () => document.getElementById("updateModal").classList.remove("open");
+document.getElementById("updSnoozeBtn").onclick = async () => {
+  const u = await apiPost("/api/update/snooze", { hours: 24 });
+  renderUpdateUi(u);
+  document.getElementById("updateModal").classList.remove("open");
+  toast("已暂不更新");
+};
+document.getElementById("updSkipBtn").onclick = async () => {
+  const u = await apiPost("/api/update/skip", { version: UPDATE_INFO?.latest });
+  renderUpdateUi(u);
+  document.getElementById("updateModal").classList.remove("open");
+  toast("已跳过版本 v" + (UPDATE_INFO?.latest || ""));
+};
+document.getElementById("updNowBtn").onclick = async () => {
+  const btn = document.getElementById("updNowBtn");
+  const logBox = document.getElementById("updProgressLog");
+  btn.disabled = true;
+  btn.textContent = "正在更新...";
+  logBox.style.display = "block";
+  logBox.textContent = "正在执行更新，请稍候...";
+  const res = await apiPost("/api/update/apply", {});
+  if (res.ok) {
+    logBox.textContent = (res.output || "更新完成") + (res.restartNeeded ? "\\n\\n更新成功，请重启本机服务生效。" : "");
+    btn.textContent = "已完成";
+    toast("更新成功");
+    setTimeout(() => refreshUpdate(false), 800);
+  } else {
+    logBox.textContent = res.error || "自动更新未能完成";
+    btn.disabled = false;
+    btn.textContent = "重试更新";
+    toast(res.error || "更新失败");
+  }
+};
 
 document.getElementById("addRootBtn").onclick = async () => {
   const val = document.getElementById("newRootInput").value.trim();
@@ -717,48 +1608,41 @@ document.getElementById("pickFolderBtn").onclick = async () => {
     document.getElementById("newRootInput").value = res.path;
     const cur = STATE?.policy?.allowedRoots || [];
     if (!cur.includes(res.path)) await savePolicy({ allowedRoots: [...cur, res.path] });
-  } else if (res.error) {
-    toast(res.error);
-  }
+  } else if (res.error) toast(res.error);
 };
 document.getElementById("rotateSecretBtn").onclick = async () => {
-  if (!confirm(LANG === "zh" ? "立即生成新 SecretPath？旧链接会立刻失效，需在 Gemini 关联应用中更新为新链接。" : "Rotate SecretPath now? Your old URL will stop working immediately.")) return;
+  if (!confirm("生成新 SecretPath？旧链接会立刻失效。")) return;
   const r = await apiPost("/api/secret-path/rotate");
-  if (r.ok) {
-    toast(LANG === "zh" ? "已换新锁！请点击「复制完整链接」更新客户端" : "SecretPath rotated! Copy the new URL.");
-    await refreshAll();
-  }
+  if (r.ok) { toast("已换新锁，请复制新链接"); await refreshAll(); }
 };
 document.getElementById("switchToOauthBtn").onclick = () => savePolicy({ authMode: "oauth2" });
-document.getElementById("rotatePinBtn").onclick = async () => {
-  await apiPost("/api/oauth/rotate-pin");
-  toast("PIN rotated");
-  await refreshAll();
-};
+document.getElementById("rotatePinBtn").onclick = async () => { await apiPost("/api/oauth/rotate-pin"); toast("PIN 已轮换"); await refreshAll(); };
 document.getElementById("revokeAllBtn").onclick = async () => {
-  if (!confirm("Revoke ALL OAuth 2.1 tokens immediately?")) return;
+  if (!confirm("吊销全部 OAuth 2.1 Token？")) return;
   const r = await apiPost("/api/oauth/revoke-all");
-  toast("Revoked " + r.revokedTokens + " token(s) & rotated PIN");
+  toast("已吊销 " + r.revokedTokens + " 个 Token");
   await refreshAll();
 };
 document.getElementById("refreshCpBtn").onclick = () => refreshCheckpoints();
 document.getElementById("refreshMetricsBtn").onclick = () => refreshMetrics();
+document.getElementById("refreshHealthBtn").onclick = () => refreshHealth();
+document.getElementById("refreshTasksBtn").onclick = () => refreshLive();
 document.getElementById("scanMcpBtn").onclick = async () => {
   const r = await apiPost("/api/mcp-hub/scan");
   const found = r.discovered || [];
   LAST_SCANNED_MCP = found;
   const box = document.getElementById("mcpHubList");
-  if (!found.length) { toast("No IDE MCP configs found"); return; }
-  box.innerHTML = '<div class="row-desc" style="margin-bottom:6px;">Discovered ' + found.length + ' local IDE MCP server(s):</div>' + found.map((d) =>
-    '<div class="row" style="padding:5px 0;gap:6px;"><div style="min-width:0;flex:1;"><div class="row-label">' + esc(d.id) + ' <span class="tag off">' + esc(d.source) + '</span></div><div class="row-desc mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;">' + esc(d.command + " " + (d.args || []).join(" ")) + '</div></div><button class="primary" data-action="mcp-import" data-val="' + encodeURIComponent(d.id) + '">Import</button></div>'
+  if (!found.length) { toast("未扫描到本机 IDE MCP"); return; }
+  box.innerHTML = found.map((d) =>
+    '<div class="row" style="padding:6px 0;gap:6px;"><div style="min-width:0;flex:1;"><div class="row-label">' + esc(d.id) + ' <span class="tag off">' + esc(d.source) + '</span></div><div class="row-desc mono">' + esc(d.command + " " + (d.args || []).join(" ")) + '</div></div><button class="primary" data-action="mcp-import" data-val="' + encodeURIComponent(d.id) + '">导入</button></div>'
   ).join("");
-  toast("Found " + found.length + " MCP server(s)");
+  toast("发现 " + found.length + " 个 MCP 服务");
 };
 document.getElementById("resetToolGroupsBtn").onclick = () => savePolicy({ enabledToolGroups: [] });
 document.getElementById("releaseAllLocksBtn").onclick = async () => {
   const r = await apiPost("/api/locks/release", {});
-  toast("Released " + (r.released || 0) + " lock(s)");
-  await refreshAll();
+  toast("已释放 " + (r.released || 0) + " 个资源锁");
+  await refreshLive();
 };
 document.getElementById("refreshBtn").onclick = () => refreshAll();
 document.getElementById("langBtn").onclick = () => { LANG = LANG === "zh" ? "en" : "zh"; applyI18n(); };
@@ -772,14 +1656,14 @@ document.addEventListener("click", (e) => {
   const val = decodeURIComponent(btn.getAttribute("data-val") || "");
   if (action === "remove-root") removeRoot(val);
   else if (action === "revoke-token") revokeOne(val);
-  else if (action === "restore-cp") {
-    if (!confirm("Restore checkpoint " + val + "?")) return;
-    apiPost("/api/checkpoints/restore", { id: val }).then((r) => {
-      toast(r.ok ? ("Restored " + r.restoredCount + " file(s)") : (r.error || "Restore failed"));
-      refreshAll();
-    });
+  else if (action === "cancel-task") {
+    if (!confirm("确定立即终止任务 " + val + " ？")) return;
+    apiPost("/api/tasks/cancel", { id: val }).then((r) => { toast(r.ok ? "已终止任务" : (r.error || "终止失败")); refreshLive(); });
+  } else if (action === "restore-cp") {
+    if (!confirm("回滚检查点 " + val + "？")) return;
+    apiPost("/api/checkpoints/restore", { id: val }).then((r) => { toast(r.ok ? ("已回滚 " + r.restoredCount + " 个文件") : (r.error || "回滚失败")); refreshAll(); });
   } else if (action === "release-lock") {
-    apiPost("/api/locks/release", { slot: val }).then(() => { toast("Lock released: " + val); refreshAll(); });
+    apiPost("/api/locks/release", { slot: val }).then(() => { toast("已释放锁"); refreshLive(); });
   } else if (action === "mcp-import") {
     const item = LAST_SCANNED_MCP.find((x) => x.id === val);
     if (!item) return;
@@ -791,16 +1675,8 @@ document.addEventListener("click", (e) => {
     if (!cur[val]) return;
     cur[val] = { ...cur[val], enabled: cur[val].enabled === false };
     savePolicy({ externalMcpServers: cur });
-  } else if (action === "mcp-mode") {
-    const cur = { ...(STATE?.policy?.externalMcpServers || {}) };
-    if (!cur[val]) return;
-    cur[val] = { ...cur[val], mode: cur[val].mode === "direct" ? "catalog" : "direct" };
-    savePolicy({ externalMcpServers: cur });
   } else if (action === "mcp-reconnect") {
-    apiPost("/api/mcp-hub/reconnect", { server: val }).then((r) => {
-      toast(r.ok ? ("Reconnected " + val) : (r.error || "Reconnect failed"));
-      refreshAll();
-    });
+    apiPost("/api/mcp-hub/reconnect", { server: val }).then((r) => { toast(r.ok ? ("已重连 " + val) : (r.error || "重连失败")); refreshAll(); });
   } else if (action === "mcp-remove") {
     const cur = { ...(STATE?.policy?.externalMcpServers || {}) };
     delete cur[val];
@@ -818,12 +1694,10 @@ document.addEventListener("click", (e) => {
     savePolicy({ externalMcpServers: cur });
   }
 });
+
 document.addEventListener("change", (e) => {
   const inp = e.target?.closest?.('input[data-action="toggle-agent"]');
-  if (inp) {
-    toggleAgent(decodeURIComponent(inp.getAttribute("data-val") || ""), Boolean(inp.checked));
-    return;
-  }
+  if (inp) { toggleAgent(decodeURIComponent(inp.getAttribute("data-val") || ""), Boolean(inp.checked)); return; }
   const tg = e.target?.closest?.('input[data-action="toggle-tool-group"]');
   if (tg) {
     const checked = [...document.querySelectorAll('input[data-action="toggle-tool-group"]:checked')].map((el) => decodeURIComponent(el.getAttribute("data-val") || ""));
@@ -832,9 +1706,49 @@ document.addEventListener("change", (e) => {
   }
 });
 
+let _liveRefreshTimer = null;
+function scheduleLiveRefresh() {
+  if (_liveRefreshTimer) return;
+  _liveRefreshTimer = setTimeout(() => {
+    _liveRefreshTimer = null;
+    refreshLive();
+  }, 250);
+}
+
+function connectSse() {
+  try {
+    const es = new EventSource("/api/events?csrf=" + encodeURIComponent(CSRF));
+    es.onopen = () => {
+      document.getElementById("sseDot").className = "dot pulse";
+      document.getElementById("sseLabel").textContent = "实时推送在线";
+    };
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data || "{}");
+        if (msg.type === "client_presence" && msg.event === "connect") {
+          toast(clientMeta(msg.clientId).label + " 已接入控制");
+        }
+        if ((msg.type === "update_available" || msg.type === "update_state") && msg.update) {
+          renderUpdateUi(msg.update);
+        }
+        if (msg.type !== "hello") scheduleLiveRefresh();
+      } catch {}
+    };
+    es.onerror = () => {
+      document.getElementById("sseDot").className = "dot warn";
+      document.getElementById("sseLabel").textContent = "重连中...";
+      fetch("/api/live", { headers: { "X-CSRF-Token": CSRF } })
+        .then((r) => maybeReloadOnStaleCsrf(r.status))
+        .catch(() => {});
+    };
+  } catch {}
+}
+
 applyI18n();
 refreshAll();
-setInterval(() => refreshAudit().catch(() => {}), 5000);
+connectSse();
+setInterval(() => refreshLive().catch(() => {}), 2500);
+setInterval(() => refreshAudit().catch(() => {}), 8000);
 </script>
 </body>
 </html>`;
@@ -868,11 +1782,79 @@ export function startAdminConsole({
   toolGroupsCatalog = {},
   getClientsState = () => ({ clients: [], activeLocks: {} }),
   releaseLock = () => ({ released: 0 }),
+  getLiveSnapshot = () => ({ ts: new Date().toISOString(), uptimeSec: 0, inFlight: [], recentActivity: [], clients: [], activeLocks: {}, tasks: [], runningTasksCount: 0 }),
+  getHealthMatrix = () => ({ summary: {}, subsystems: [], groups: [] }),
+  getTasksList = () => [],
+  cancelTask = async () => ({ ok: false }),
+  getUpdateStatus = () => ({ current: version, latest: null, updateAvailable: false, shouldPrompt: false }),
+  checkUpdateNow = async () => getUpdateStatus(),
+  snoozeUpdate = () => getUpdateStatus(),
+  skipUpdate = () => getUpdateStatus(),
+  simulateUpdate = () => getUpdateStatus(),
+  runSelfUpdate = async () => ({ ok: false, error: "Self-update not configured" }),
+  subscribeLive = null,
   tunnelModeOverride = "",
   maskSecretPath
 }) {
   const csrfToken = crypto.randomBytes(24).toString("hex");
   const urlFile = path.join(dataDir, "current-public-url.txt");
+  const autoOpenStampFile = path.join(dataDir, ".studio-auto-open.json");
+  const sseClients = new Set();
+  let lastUiHeartbeatMs = 0;
+  let hasAutoOpenedOnce = false;
+  let unsubscribeLive = null;
+
+  function wasRecentlyAutoOpenedAcrossRestarts(windowMs = 90000) {
+    try {
+      if (!fs.existsSync(autoOpenStampFile)) return false;
+      const d = JSON.parse(fs.readFileSync(autoOpenStampFile, "utf8"));
+      return Number.isFinite(d?.atMs) && (Date.now() - d.atMs) < windowMs;
+    } catch { return false; }
+  }
+  function markAutoOpenedStamp() {
+    try {
+      fs.writeFileSync(autoOpenStampFile, JSON.stringify({ atMs: Date.now() }), "utf8");
+    } catch {}
+  }
+
+  function isUiOpen() {
+    return sseClients.size > 0 || (Date.now() - lastUiHeartbeatMs) < 15000;
+  }
+
+  function broadcastSse(evt) {
+    if (!sseClients.size) return;
+    const payload = `data: ${JSON.stringify(evt)}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(payload); } catch { sseClients.delete(res); }
+    }
+  }
+
+  if (typeof subscribeLive === "function") {
+    unsubscribeLive = subscribeLive((evt) => broadcastSse(evt));
+  }
+
+  function maybeAutoOpen(trigger, clientId = "") {
+    if (process.env.GEMINI_HUB_NO_AUTO_OPEN === "1" || process.env.NODE_ENV === "test") return;
+    if (hasAutoOpenedOnce) return;
+    const cfg = getConfig() || {};
+    const mode = String(cfg.autoOpenStudio || "on-client").trim().toLowerCase();
+    if (mode === "off") return;
+    if (trigger === "start" && mode !== "on-start") return;
+    if (trigger === "client" && mode !== "on-client") return;
+    if (isUiOpen() || wasRecentlyAutoOpenedAcrossRestarts(90000)) {
+      hasAutoOpenedOnce = true;
+      return;
+    }
+    hasAutoOpenedOnce = true;
+    markAutoOpenedStamp();
+    const effectivePort = server.address()?.port || port;
+    const targetUrl = `http://127.0.0.1:${effectivePort}`;
+    const winMode = String(cfg.studioWindowMode || "app").trim().toLowerCase();
+    const out = openStudioWindow(targetUrl, winMode);
+    if (out.ok) {
+      console.log(`[admin-console] Auto-opened Mission Control once (${out.method}) for ${clientId || trigger}: ${targetUrl}`);
+    }
+  }
 
   function resolveEffectiveTunnelMode(cfg) {
     const ov = String(tunnelModeOverride || process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE || "").trim().toLowerCase();
@@ -901,7 +1883,6 @@ export function startAdminConsole({
   }
 
   const server = http.createServer(async (req, res) => {
-    // Hard loopback + anti-proxy boundary
     if (!isLoopbackAddress(req.socket?.remoteAddress)) {
       writeJson(res, 403, { error: "Admin console accepts loopback connections only." });
       return;
@@ -943,6 +1924,7 @@ export function startAdminConsole({
     }
 
     if (url.pathname === "/" && req.method === "GET") {
+      lastUiHeartbeatMs = Date.now();
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -953,7 +1935,41 @@ export function startAdminConsole({
       return;
     }
 
-    // All /api/* endpoints require CSRF header + same-origin check
+    if (url.pathname === "/api/events" && req.method === "GET") {
+      const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+      if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+        writeJson(res, 403, { error: "Cross-site request blocked." });
+        return;
+      }
+      if (!safeEq(url.searchParams.get("csrf"), csrfToken)) {
+        writeJson(res, 403, { error: "Invalid CSRF token." });
+        return;
+      }
+      lastUiHeartbeatMs = Date.now();
+      hasAutoOpenedOnce = true;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Connection": "keep-alive"
+      });
+      res.write(`data: ${JSON.stringify({ type: "hello", ts: new Date().toISOString() })}\n\n`);
+      sseClients.add(res);
+      const ping = setInterval(() => {
+        try {
+          lastUiHeartbeatMs = Date.now();
+          res.write(": ping\n\n");
+        } catch {
+          clearInterval(ping);
+          sseClients.delete(res);
+        }
+      }, 15000);
+      req.on("close", () => {
+        clearInterval(ping);
+        sseClients.delete(res);
+      });
+      return;
+    }
+
     const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
     if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
       writeJson(res, 403, { error: "Cross-site request blocked." });
@@ -966,9 +1982,86 @@ export function startAdminConsole({
 
     try {
       if (handleCustomAdminRoutes({ req, res, url, dataDir, readAuditRecent, getRuntimeOverview, writeJson })) {
+        lastUiHeartbeatMs = Date.now();
+        return;
+      }
+
+      if (url.pathname === "/api/live" && req.method === "GET") {
+        lastUiHeartbeatMs = Date.now();
+        writeJson(res, 200, getLiveSnapshot());
+        return;
+      }
+
+      if (url.pathname === "/api/health-matrix" && req.method === "GET") {
+        writeJson(res, 200, getHealthMatrix());
+        return;
+      }
+
+      if (url.pathname === "/api/tasks" && req.method === "GET") {
+        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 25));
+        writeJson(res, 200, { tasks: getTasksList(limit) });
+        return;
+      }
+
+      if (url.pathname === "/api/tasks/cancel" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (!body?.id) {
+          writeJson(res, 400, { ok: false, error: "Missing task id" });
+          return;
+        }
+        const out = await cancelTask(String(body.id));
+        writeJson(res, out?.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (url.pathname === "/api/update" && req.method === "GET") {
+        writeJson(res, 200, getUpdateStatus());
+        return;
+      }
+
+      if (url.pathname === "/api/update/check" && req.method === "POST") {
+        const out = await checkUpdateNow();
+        writeJson(res, 200, out);
+        return;
+      }
+
+      if (url.pathname === "/api/update/snooze" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = snoozeUpdate(body?.hours ?? 24);
+        writeJson(res, 200, out);
+        return;
+      }
+
+      if (url.pathname === "/api/update/skip" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = skipUpdate(body?.version || "");
+        writeJson(res, 200, out);
+        return;
+      }
+
+      if (url.pathname === "/api/update/simulate" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = simulateUpdate(body?.version || "", body?.notes || "");
+        writeJson(res, 200, out);
+        return;
+      }
+
+      if (url.pathname === "/api/update/apply" && req.method === "POST") {
+        const out = await runSelfUpdate();
+        writeJson(res, out?.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (url.pathname === "/api/studio/popout" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const mode = String(body?.mode || getConfig()?.studioWindowMode || "app").toLowerCase();
+        const targetUrl = `http://127.0.0.1:${effectivePort}`;
+        const out = openStudioWindow(targetUrl, mode);
+        writeJson(res, out.ok ? 200 : 500, out);
         return;
       }
       if (url.pathname === "/api/state" && req.method === "GET") {
+        lastUiHeartbeatMs = Date.now();
         const cfg = getConfig();
         writeJson(res, 200, {
           version,
@@ -993,7 +2086,13 @@ export function startAdminConsole({
             allowAllPaths: Boolean(cfg.allowAllPaths),
             allowedRoots: Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [],
             enabledToolGroups: Array.isArray(cfg.enabledToolGroups) ? cfg.enabledToolGroups : [],
-            externalMcpServers: (cfg.externalMcpServers && typeof cfg.externalMcpServers === "object") ? cfg.externalMcpServers : {}
+            externalMcpServers: (cfg.externalMcpServers && typeof cfg.externalMcpServers === "object") ? cfg.externalMcpServers : {},
+            autoOpenStudio: ["on-client", "on-start", "off"].includes(String(cfg.autoOpenStudio || "").toLowerCase())
+              ? String(cfg.autoOpenStudio).toLowerCase()
+              : "on-client",
+            studioWindowMode: ["app", "browser"].includes(String(cfg.studioWindowMode || "").toLowerCase())
+              ? String(cfg.studioWindowMode).toLowerCase()
+              : "app"
           },
           toolGroupsCatalog,
           clientsState: getClientsState(),
@@ -1017,17 +2116,32 @@ export function startAdminConsole({
 
       if (url.pathname === "/api/policy" && req.method === "POST") {
         const body = await readJsonBody(req);
-        const allowedKeys = ["readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard", "authMode", "allowAllPaths", "allowedRoots", "tunnelMode", "securityProfile", "pauseWrites", "externalMcpServers", "enabledToolGroups", "visionProxyUrl", "allowedOrigins"];
+        const allowedKeys = [
+          "readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard",
+          "authMode", "allowAllPaths", "allowedRoots", "tunnelMode", "securityProfile",
+          "pauseWrites", "externalMcpServers", "enabledToolGroups", "visionProxyUrl",
+          "allowedOrigins", "autoOpenStudio", "studioWindowMode"
+        ];
         const patch = {};
         for (const k of allowedKeys) {
           if (Object.prototype.hasOwnProperty.call(body, k)) {
             if (k === "authMode") {
               patch[k] = String(body[k] || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
             } else if (k === "securityProfile") {
-              const sp = String(body[k] || "power").trim().toLowerCase();
-              patch[k] = ["power", "standard", "readonly"].includes(sp) ? sp : "power";
+              const sp = String(body[k] ?? "").trim().toLowerCase();
+              if (!["power", "standard", "readonly"].includes(sp)) {
+                writeJson(res, 400, { ok: false, error: `Invalid securityProfile "${sp}". Allowed: power, standard, readonly.` });
+                return;
+              }
+              patch[k] = sp;
             } else if (k === "pauseWrites") {
               patch[k] = Boolean(body[k]);
+            } else if (k === "autoOpenStudio") {
+              const m = String(body[k] || "on-client").trim().toLowerCase();
+              patch[k] = ["on-client", "on-start", "off"].includes(m) ? m : "on-client";
+            } else if (k === "studioWindowMode") {
+              const w = String(body[k] || "app").trim().toLowerCase();
+              patch[k] = ["app", "browser"].includes(w) ? w : "app";
             } else {
               patch[k] = body[k];
             }
@@ -1207,14 +2321,30 @@ export function startAdminConsole({
   });
 
   server.listen(port, "127.0.0.1", () => {
-    console.log(`[admin-console] Local-only Studio UI ready at http://127.0.0.1:${port} (never exposed to tunnel)`);
+    console.log(`[admin-console] Local-only Mission Control ready at http://127.0.0.1:${port} (never exposed to tunnel)`);
+    setTimeout(() => maybeAutoOpen("start", "hub"), 800).unref();
   });
 
   return {
     server,
     port,
     csrfToken,
+    notifyClientActivity: (clientId, event) => {
+      if (event === "connect" || event === "tool_start") {
+        maybeAutoOpen("client", clientId);
+      }
+    },
+    notifyUpdateAvailable: () => {
+      // Already broadcast via subscribeLive("update_available"); no duplicate SSE or forced popup
+    },
+    openWindow: (mode) => {
+      const effectivePort = server.address()?.port || port;
+      return openStudioWindow(`http://127.0.0.1:${effectivePort}`, mode || getConfig()?.studioWindowMode || "app");
+    },
     close: () => {
+      try { if (typeof unsubscribeLive === "function") unsubscribeLive(); } catch {}
+      for (const r of sseClients) { try { r.end(); } catch {} }
+      sseClients.clear();
       try { server.close(); } catch {}
     }
   };

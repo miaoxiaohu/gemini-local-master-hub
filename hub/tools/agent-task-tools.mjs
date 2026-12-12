@@ -105,6 +105,10 @@ export function registerAgentTaskTools(server, ctx) {
       timeoutSec: z.number().int().min(30).max(1800).optional().default(600).describe("Max runtime before automatic process-tree termination (default 600s)")
     },
     async ({ prompt, workspaceDir, tier, model, mode, effort, fullPermissions, conversationId, timeoutSec }) => {
+      const reg = buildAgentRegistry();
+      if (reg?.entries?.agy && !reg.entries.agy.enabled) {
+        return { content: [{ type: "text", text: "[dispatch_antigravity] Agent 'agy' is disabled in config.json -> agents.agy.enabled." }], isError: true };
+      }
       const resolvedDir = resolvePathSafe(workspaceDir);
       const liveCfg = readFreshConfigSafe();
       audit("dispatch_antigravity", { workspaceDir: resolvedDir, tier, model: model || "(cfg)", mode, effort: effort || null, conversationId, timeoutSec, prompt: prompt.slice(0, 200) });
@@ -123,6 +127,10 @@ export function registerAgentTaskTools(server, ctx) {
       timeoutSec: z.number().int().min(15).max(900).optional().default(180).describe("Max runtime before automatic process-tree termination (default 180s)")
     },
     async ({ prompt, workspaceDir, model, timeoutSec }) => {
+      const reg = buildAgentRegistry();
+      if (reg?.entries?.gemini && !reg.entries.gemini.enabled) {
+        return { content: [{ type: "text", text: "[dispatch_gemini_cli] Agent 'gemini' is disabled in config.json -> agents.gemini.enabled." }], isError: true };
+      }
       const resolvedDir = resolvePathSafe(workspaceDir);
       const liveCfg = readFreshConfigSafe();
       audit("dispatch_gemini_cli", { workspaceDir: resolvedDir, model: model || liveCfg.geminiCliDefaultModel || "(cli-default)", timeoutSec, prompt: prompt.slice(0, 200) });
@@ -445,7 +453,7 @@ export function registerAgentTaskTools(server, ctx) {
     },
     async ({ taskId }) => {
       audit("cancel_task", { taskId });
-      const task = loadTask(taskId);
+      let task = loadTask(taskId);
       if (!task) {
         return { content: [{ type: "text", text: `Task not found: ${taskId}` }], isError: true };
       }
@@ -471,6 +479,8 @@ export function registerAgentTaskTools(server, ctx) {
           const deadline = Date.now() + 3500;
           while (task.status === "running" && Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, 50));
+            const refreshed = loadTask(taskId);
+            if (refreshed) task = refreshed;
           }
         }
         if (task.status !== "cancelled") note = "Cancellation was not confirmed.";

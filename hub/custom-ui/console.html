@@ -67,6 +67,19 @@
   .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(45,206,137,.2); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px rgba(251,99,64,.22); }
+  .dot.pulse { animation: ssePulse 2s infinite; }
+  @keyframes ssePulse { 0%, 100% { box-shadow: 0 0 0 2px rgba(45,206,137,.35); } 50% { box-shadow: 0 0 0 6px rgba(45,206,137,.08); } }
+  .upd-banner { display: none; margin: 12px 24px 0; padding: 10px 16px; border-radius: 10px; background: linear-gradient(90deg, rgba(94,114,228,.12), rgba(17,205,239,.12)); border: 1px solid rgba(94,114,228,.35); align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .upd-banner.open { display: flex; }
+  .ov-row-extra { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 18px; align-items: stretch; }
+  .ov-row-extra > .card { display: flex; flex-direction: column; min-width: 0; }
+  .health-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .health-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+  .health-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+  .health-name { font-size: 12px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .health-detail { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .upd-log { display: none; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 11px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin-top: 10px; color: var(--text); }
   .content { padding: 20px 24px 44px; max-width: 1320px; width: 100%; margin: 0 auto; }
   /* Argon Hero + KPI Row */
   .argon-hero { background: linear-gradient(87deg, #5e72e4 0%, #825ee4 100%); border-radius: 12px; padding: 20px 24px 56px; color: #fff; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; box-shadow: 0 8px 24px rgba(94,114,228,.24); }
@@ -197,7 +210,10 @@
   .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--muted); font-size: 12px; }
   @media (max-width: 1100px) {
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .ov-row-top, .ov-row-bottom { grid-template-columns: 1fr; }
+    .ov-row-top, .ov-row-bottom, .ov-row-extra { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .health-grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 960px) {
     .cfg-grid { grid-template-columns: 1fr; }
@@ -257,13 +273,24 @@
         <div class="crumb"><span data-i18n="crumbPrefix">系统 /</span> <span id="crumbCurrent" style="color:var(--text);font-weight:700;">总览</span></div>
       </div>
       <div class="topbar-right">
+        <span class="pill" title="SSE Live Stream"><span class="dot" id="sseDot"></span><span id="sseLabel">实时在线</span></span>
         <span class="pill"><span class="dot"></span><span id="osBadge">-</span></span>
         <span class="pill mono" id="verBadge">v-</span>
+        <button type="button" id="checkUpdateBtn" data-i18n="checkUpdate">检查更新</button>
+        <button type="button" id="popoutBtn" data-i18n="popoutWin">独立窗口</button>
         <button type="button" id="themeBtn">☀ / 🌙</button>
         <button type="button" id="langBtn">EN / 中文</button>
         <button type="button" class="primary" id="refreshBtn" data-i18n="refresh">刷新</button>
       </div>
     </header>
+
+    <div class="upd-banner" id="updateBanner">
+      <div style="font-size:13px;font-weight:600;color:var(--text);" id="updateBannerText">发现新版本</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="primary sm" id="bannerViewUpdBtn" data-i18n="viewUpdate">查看更新</button>
+        <button type="button" class="sm" id="bannerDismissBtn" data-i18n="ignoreUpdate">忽略此版本</button>
+      </div>
+    </div>
 
     <main class="content">
       <!-- OVERVIEW TAB -->
@@ -364,6 +391,32 @@
               <tbody id="ovRecentCallsBody"></tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      <div class="ov-row-extra" data-group="overview">
+        <!-- Overview Card 5: Background Async Tasks -->
+        <div class="card">
+          <h2>
+            <span data-i18n="ovTasksTitle">后台异步任务队列</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="tag note" id="ovTasksBadge">0 running</span>
+              <button type="button" class="sm" id="refreshTasksBtn">Refresh</button>
+            </div>
+          </h2>
+          <div id="ovTasksList" style="max-height:260px;overflow:auto;"></div>
+        </div>
+
+        <!-- Overview Card 6: Subsystem Health Matrix -->
+        <div class="card">
+          <h2>
+            <span data-i18n="ovHealthTitle">子系统健康矩阵</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="sub" id="ovHealthSummary">-</span>
+              <button type="button" class="sm" id="refreshHealthBtn">Refresh</button>
+            </div>
+          </h2>
+          <div class="health-grid" id="ovHealthGrid"></div>
         </div>
       </div>
 
@@ -501,6 +554,34 @@
           <div id="toolGroupsList" style="display:flex;flex-wrap:wrap;gap:8px;padding:6px 0;"></div>
         </div>
 
+        <!-- Card 4d: Desktop Console & Updater -->
+        <div class="card wide" data-group="security">
+          <h2><span data-i18n="studioUpdTitle">桌面控制台与更新检查</span><span class="sub" id="updStatusInline">-</span></h2>
+          <div class="row">
+            <div><div class="row-label" data-i18n="autoOpenLabel">自动弹出控制台 (autoOpenStudio)</div><div class="row-desc" data-i18n="autoOpenDesc">客户端首次连入或服务启动时自动弹出独立小窗（单会话去重）</div></div>
+            <select id="autoOpenSel">
+              <option value="on-client">on-client (首次连入时)</option>
+              <option value="on-start">on-start (启动时)</option>
+              <option value="off">off (关闭自动弹出)</option>
+            </select>
+          </div>
+          <div class="row">
+            <div><div class="row-label" data-i18n="winModeLabel">弹窗窗口模式 (studioWindowMode)</div><div class="row-desc" data-i18n="winModeDesc">app 无边框独立桌面窗口 / browser 普通浏览器标签页</div></div>
+            <select id="winModeSel">
+              <option value="app">app (独立无边框小窗)</option>
+              <option value="browser">browser (普通标签页)</option>
+            </select>
+          </div>
+          <div class="row">
+            <div><div class="row-label" data-i18n="updActionLabel">版本更新与窗口测试</div><div class="row-desc" data-i18n="updActionDesc">支持双源（GitHub Releases + npm）检测；测试弹窗或模拟提示</div></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="sm" id="testPopoutBtn" data-i18n="testPopout">弹出小窗</button>
+              <button type="button" class="primary sm" id="manualCheckUpdateBtn" data-i18n="checkUpdate">检查更新</button>
+              <button type="button" class="sm" id="simulateUpdateBtn" data-i18n="simUpdate">模拟提示</button>
+            </div>
+          </div>
+        </div>
+
         <!-- Card 5: Pluggable Agents -->
         <div class="card wide" data-group="agents">
           <h2><span data-i18n="agentsTitle">本机可插拔多智能体（dispatch_agent）</span><span class="sub" data-i18n="agentsHint">仅你明确开启的 CLI 会开放给云端派活</span></h2>
@@ -563,6 +644,24 @@
     <div class="modal-foot">
       <button type="button" id="folderCancelBtn">取消</button>
       <button type="button" class="primary" id="folderSelectBtn">选择当前目录</button>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="updateModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <span id="updModalTitle">发现新版本</span>
+      <button type="button" class="sm" id="updCloseX">×</button>
+    </div>
+    <div style="padding:16px 18px;">
+      <div class="row-label" id="updVersionLine" style="margin-bottom:6px;">-</div>
+      <div class="row-desc" id="updNotesLine" style="white-space:pre-wrap;max-height:140px;overflow:auto;">-</div>
+      <pre class="upd-log mono" id="updProgressLog"></pre>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="updSkipBtn">跳过此版本</button>
+      <button type="button" id="updSnoozeBtn">24h 后提醒</button>
+      <button type="button" class="primary" id="updNowBtn">立即更新</button>
     </div>
   </div>
 </div>
@@ -645,7 +744,22 @@ const I18N = {
     toolGroupsTitle: "按需工具组裁剪（节省上下文 Token）",
     clientsLocksTitle: "多端路由与实时资源锁",
     metricsTitle: "单工具调用统计与耗时看板（P95 / 错误率）",
-    auditTitle: "实时工具调用审计日志（JSONL · 已脱敏）"
+    auditTitle: "实时工具调用审计日志（JSONL · 已脱敏）",
+    checkUpdate: "检查更新",
+    popoutWin: "独立窗口",
+    viewUpdate: "查看更新",
+    ignoreUpdate: "忽略此版本",
+    ovTasksTitle: "后台异步任务队列",
+    ovHealthTitle: "子系统健康矩阵",
+    studioUpdTitle: "桌面控制台与更新检查",
+    autoOpenLabel: "自动弹出控制台 (autoOpenStudio)",
+    autoOpenDesc: "客户端首次连入或服务启动时自动弹出独立小窗（单会话去重）",
+    winModeLabel: "弹窗窗口模式 (studioWindowMode)",
+    winModeDesc: "app 无边框独立桌面窗口 / browser 普通浏览器标签页",
+    updActionLabel: "版本更新与窗口测试",
+    updActionDesc: "支持双源（GitHub Releases + npm）检测；测试弹窗或模拟提示",
+    testPopout: "弹出小窗",
+    simUpdate: "模拟提示"
   },
   en: {
     navGroupMonitor: "Monitor",
@@ -719,7 +833,22 @@ const I18N = {
     toolGroupsTitle: "Tool Groups Profile (Save Context Tokens)",
     clientsLocksTitle: "Multi-Client Routes & Active Locks",
     metricsTitle: "Per-Tool Latency & Error Rate Metrics (P95)",
-    auditTitle: "Live Tool Audit Log (JSONL · Secret-Redacted)"
+    auditTitle: "Live Tool Audit Log (JSONL · Secret-Redacted)",
+    checkUpdate: "Check Update",
+    popoutWin: "Pop Out",
+    viewUpdate: "View Update",
+    ignoreUpdate: "Skip Version",
+    ovTasksTitle: "Background Async Tasks",
+    ovHealthTitle: "Subsystem Health Matrix",
+    studioUpdTitle: "Desktop Console & Updater",
+    autoOpenLabel: "Auto-Open Studio (autoOpenStudio)",
+    autoOpenDesc: "Auto-open frameless window once on first client connect or startup",
+    winModeLabel: "Window Mode (studioWindowMode)",
+    winModeDesc: "app (frameless desktop window) / browser (regular tab)",
+    updActionLabel: "Updates & Window Test",
+    updActionDesc: "Dual-source update check (GitHub Releases + npm)",
+    testPopout: "Test Pop-Out",
+    simUpdate: "Simulate Notice"
   }
 };
 
@@ -797,8 +926,18 @@ function toast(msg) {
   window._t = setTimeout(() => { t.style.display = "none"; }, 2400);
 }
 
+let _reloadingForCsrf = false;
+function maybeReloadOnStaleCsrf(status) {
+  if (status === 403 && !_reloadingForCsrf) {
+    _reloadingForCsrf = true;
+    toast(LANG === "zh" ? "服务已重启，正在自动刷新令牌..." : "Hub restarted, reloading token...");
+    setTimeout(() => location.reload(), 600);
+  }
+}
+
 async function apiGet(path) {
   const r = await fetch(path, { headers: { "X-CSRF-Token": CSRF } });
+  maybeReloadOnStaleCsrf(r.status);
   return r.json();
 }
 async function apiPost(path, body = {}) {
@@ -807,6 +946,7 @@ async function apiPost(path, body = {}) {
     headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
     body: JSON.stringify(body)
   });
+  maybeReloadOnStaleCsrf(r.status);
   return r.json();
 }
 
@@ -884,6 +1024,10 @@ async function refreshAll() {
   document.getElementById("swSensitiveGuard").checked = Boolean(s.policy.sensitivePathGuard);
   document.getElementById("authModeSel").value = isOAuth ? "oauth2" : "legacy";
   document.getElementById("swAllowAll").checked = Boolean(s.policy.allowAllPaths);
+  const aoEl = document.getElementById("autoOpenSel");
+  if (aoEl) aoEl.value = s.policy.autoOpenStudio || "on-client";
+  const wmEl = document.getElementById("winModeSel");
+  if (wmEl) wmEl.value = s.policy.studioWindowMode || "app";
 
   const rl = document.getElementById("rootsList");
   rl.innerHTML = (s.policy.allowedRoots || []).map((r) =>
@@ -899,7 +1043,122 @@ async function refreshAll() {
 
   renderToolGroups(s);
   renderClientsLocks(s);
-  await Promise.all([refreshAudit(), refreshOverview(), refreshCheckpoints(), refreshMcpHub(), refreshMetrics()]);
+  await Promise.all([refreshAudit(), refreshOverview(), refreshLive(), refreshHealth(), refreshUpdate(false), refreshCheckpoints(), refreshMcpHub(), refreshMetrics()]);
+}
+
+let UPDATE_INFO = null;
+
+function renderUpdateUi(u) {
+  if (!u || typeof u !== "object") return;
+  UPDATE_INFO = u;
+  const banner = document.getElementById("updateBanner");
+  const bannerTxt = document.getElementById("updateBannerText");
+  const inline = document.getElementById("updStatusInline");
+  const btn = document.getElementById("checkUpdateBtn");
+  if (inline) {
+    inline.textContent = u.updateAvailable
+      ? ("v" + (u.current || "") + " → v" + (u.latest || "") + (u.source ? (" (" + u.source + ")") : ""))
+      : ((LANG === "zh" ? "当前已是最新 v" : "Up to date v") + (u.current || STATE?.version || ""));
+  }
+  if (btn) {
+    btn.classList.toggle("primary", Boolean(u.updateAvailable));
+    btn.textContent = u.updateAvailable ? ("⬆ v" + (u.latest || "new")) : ((I18N[LANG] || I18N.zh).checkUpdate);
+  }
+  if (banner) {
+    const show = Boolean(u.updateAvailable && u.shouldPrompt !== false);
+    banner.classList.toggle("open", show);
+    if (bannerTxt && u.latest) {
+      bannerTxt.textContent = (LANG === "zh" ? "发现新版本 v" : "New version available: v") + u.latest + " (" + (LANG === "zh" ? "当前 v" : "current v") + (u.current || "") + ")";
+    }
+  }
+}
+
+function openUpdateModal() {
+  const u = UPDATE_INFO;
+  if (!u) return;
+  document.getElementById("updModalTitle").textContent = (LANG === "zh" ? "发现新版本 v" : "Update Available v") + (u.latest || "");
+  document.getElementById("updVersionLine").textContent = "v" + (u.current || "") + " → v" + (u.latest || "") + " · " + (u.installType || "git") + (u.source ? (" · " + u.source) : "");
+  document.getElementById("updNotesLine").textContent = u.notes || (u.releaseUrl || "");
+  const logBox = document.getElementById("updProgressLog");
+  if (logBox) { logBox.style.display = "none"; logBox.textContent = ""; }
+  const nowBtn = document.getElementById("updNowBtn");
+  if (nowBtn) { nowBtn.disabled = false; nowBtn.textContent = LANG === "zh" ? "立即更新" : "Update Now"; }
+  document.getElementById("updateModal").classList.add("open");
+}
+
+async function refreshUpdate(force = false) {
+  try {
+    const u = force ? await apiPost("/api/update/check", {}) : await apiGet("/api/update");
+    renderUpdateUi(u);
+    if (force) {
+      if (u?.updateAvailable) openUpdateModal();
+      else toast(LANG === "zh" ? "当前已是最新版本" : "Already up to date");
+    }
+  } catch {}
+}
+
+async function refreshHealth() {
+  try {
+    const h = await apiGet("/api/health-matrix");
+    const grid = document.getElementById("ovHealthGrid");
+    const sum = document.getElementById("ovHealthSummary");
+    if (sum && h?.summary) {
+      sum.textContent = (h.summary.loadedTools || 0) + "/" + (h.summary.totalTools || 0) + " tools · " + (h.summary.okSubsystems || 0) + " OK";
+    }
+    if (!grid) return;
+    const list = h?.subsystems || [];
+    grid.innerHTML = list.map((sub) => {
+      const cls = sub.status === "ok" ? "ok" : (sub.status === "warn" ? "warn" : "off");
+      return '<div class="health-item" title="' + esc(sub.reason || sub.detail || "") + '">' +
+        '<div class="health-top"><span class="health-name">' + esc(sub.name || sub.id) + '</span><span class="tag ' + cls + '">' + esc(String(sub.status || "off").toUpperCase()) + '</span></div>' +
+        '<div class="health-detail mono">' + esc(sub.detail || "-") + '</div>' +
+      '</div>';
+    }).join("") || '<div class="row-desc">-</div>';
+  } catch {}
+}
+
+function renderTasksList(tasks) {
+  const box = document.getElementById("ovTasksList");
+  const badge = document.getElementById("ovTasksBadge");
+  if (!box) return;
+  const list = Array.isArray(tasks) ? tasks : [];
+  const runningCnt = list.filter((t) => t.status === "running").length;
+  if (badge) {
+    badge.textContent = runningCnt + (LANG === "zh" ? " 运行中" : " running");
+    badge.className = "tag " + (runningCnt > 0 ? "warn" : "ok");
+  }
+  if (!list.length) {
+    box.innerHTML = '<div class="row-desc">' + (LANG === "zh" ? "暂无后台异步任务记录。" : "No background tasks yet.") + '</div>';
+    return;
+  }
+  box.innerHTML = list.slice(0, 15).map((t) => {
+    const stCls = t.status === "running" ? "warn" : (t.status === "done" ? "ok" : (t.status === "failed" || t.status === "timeout" ? "err" : "off"));
+    const sec = Math.round((Number(t.elapsedMs) || 0) / 1000);
+    const cancelBtn = t.status === "running"
+      ? '<button type="button" class="danger sm" data-action="cancel-task" data-val="' + encodeURIComponent(t.id) + '">' + (LANG === "zh" ? "终止" : "Stop") + '</button>'
+      : '';
+    return '<div class="conn-item" style="padding:8px 10px;">' +
+      '<div style="min-width:0;flex:1;">' +
+        '<div class="row-label" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span class="tag ' + stCls + '">' + esc(t.status) + '</span><span class="mono" style="font-size:12px;">' + esc(t.requestedBy || "local") + ' → ' + esc(t.target || t.requestedTool || "task") + '</span></div>' +
+        '<div class="row-desc mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(t.label || t.id) + '">' + esc(t.label || t.id) + ' · ' + sec + 's</div>' +
+      '</div>' +
+      cancelBtn +
+    '</div>';
+  }).join("");
+}
+
+async function refreshLive() {
+  try {
+    const [live, tasksRes] = await Promise.all([
+      apiGet("/api/live"),
+      apiGet("/api/tasks?limit=15")
+    ]);
+    renderTasksList(tasksRes?.tasks || live?.tasks || []);
+    if (STATE && live?.activeLocks) {
+      STATE.clientsState = { ...(STATE.clientsState || {}), activeLocks: live.activeLocks };
+      renderClientsLocks(STATE);
+    }
+  } catch {}
 }
 
 async function refreshMetrics() {
@@ -1343,6 +1602,69 @@ document.getElementById("swSecretShield").onchange = (e) => savePolicy({ secretS
 document.getElementById("swSensitiveGuard").onchange = (e) => savePolicy({ sensitivePathGuard: e.target.checked });
 document.getElementById("authModeSel").onchange = (e) => savePolicy({ authMode: e.target.value });
 document.getElementById("tunnelModeSel").onchange = (e) => savePolicy({ tunnelMode: e.target.value });
+document.getElementById("autoOpenSel").onchange = (e) => savePolicy({ autoOpenStudio: e.target.value });
+document.getElementById("winModeSel").onchange = (e) => savePolicy({ studioWindowMode: e.target.value });
+
+async function triggerPopout() {
+  const r = await apiPost("/api/studio/popout", { mode: "app" });
+  toast(r.ok ? (LANG === "zh" ? "已弹出独立桌面小窗" : "Popped out desktop window") : (r.error || "Pop-out failed"));
+}
+document.getElementById("popoutBtn").onclick = triggerPopout;
+document.getElementById("testPopoutBtn").onclick = triggerPopout;
+document.getElementById("checkUpdateBtn").onclick = () => {
+  if (UPDATE_INFO?.updateAvailable) openUpdateModal();
+  else refreshUpdate(true);
+};
+document.getElementById("manualCheckUpdateBtn").onclick = () => refreshUpdate(true);
+document.getElementById("bannerViewUpdBtn").onclick = () => openUpdateModal();
+document.getElementById("bannerDismissBtn").onclick = async () => {
+  const u = await apiPost("/api/update/skip", { version: UPDATE_INFO?.latest });
+  renderUpdateUi(u);
+  toast(LANG === "zh" ? "已忽略此版本提示" : "Skipped this version");
+};
+document.getElementById("simulateUpdateBtn").onclick = async () => {
+  const u = await apiPost("/api/update/simulate", {});
+  renderUpdateUi(u);
+  toast(LANG === "zh" ? "已触发顶部新版本提示" : "Simulated update banner");
+};
+document.getElementById("updCloseX").onclick = () => document.getElementById("updateModal").classList.remove("open");
+document.getElementById("updateModal").onclick = (e) => {
+  if (e.target?.id === "updateModal") document.getElementById("updateModal").classList.remove("open");
+};
+document.getElementById("updSnoozeBtn").onclick = async () => {
+  const u = await apiPost("/api/update/snooze", { hours: 24 });
+  renderUpdateUi(u);
+  document.getElementById("updateModal").classList.remove("open");
+  toast(LANG === "zh" ? "已延后 24 小时提醒" : "Snoozed for 24h");
+};
+document.getElementById("updSkipBtn").onclick = async () => {
+  const u = await apiPost("/api/update/skip", { version: UPDATE_INFO?.latest });
+  renderUpdateUi(u);
+  document.getElementById("updateModal").classList.remove("open");
+  toast(LANG === "zh" ? "已跳过版本 v" + (UPDATE_INFO?.latest || "") : "Skipped v" + (UPDATE_INFO?.latest || ""));
+};
+document.getElementById("updNowBtn").onclick = async () => {
+  const btn = document.getElementById("updNowBtn");
+  const logBox = document.getElementById("updProgressLog");
+  btn.disabled = true;
+  btn.textContent = LANG === "zh" ? "正在更新..." : "Updating...";
+  logBox.style.display = "block";
+  logBox.textContent = LANG === "zh" ? "正在执行更新，请稍候..." : "Applying update...";
+  const res = await apiPost("/api/update/apply", {});
+  if (res.ok) {
+    logBox.textContent = (res.output || "Updated") + (res.restartNeeded ? "\n\n更新完成，请重启托盘服务生效。" : "");
+    btn.textContent = LANG === "zh" ? "已完成" : "Done";
+    toast(LANG === "zh" ? "更新成功" : "Update applied");
+    setTimeout(() => refreshUpdate(false), 800);
+  } else {
+    logBox.textContent = res.error || "Update failed";
+    btn.disabled = false;
+    btn.textContent = LANG === "zh" ? "重试更新" : "Retry";
+    toast(res.error || "Update failed");
+  }
+};
+document.getElementById("refreshHealthBtn").onclick = () => refreshHealth();
+document.getElementById("refreshTasksBtn").onclick = () => refreshLive();
 document.getElementById("swAllowAll").onchange = (e) => savePolicy({ allowAllPaths: e.target.checked });
 
 document.getElementById("addRootBtn").onclick = async () => {
@@ -1506,6 +1828,12 @@ document.addEventListener("click", async (e) => {
   const val = decodeURIComponent(btn.getAttribute("data-val") || "");
   if (action === "remove-root") removeRoot(val);
   else if (action === "revoke-token") revokeOne(val);
+  else if (action === "cancel-task") {
+    if (!confirm((LANG === "zh" ? "确定立即终止后台任务 " : "Cancel task ") + val + "?")) return;
+    const r = await apiPost("/api/tasks/cancel", { id: val });
+    toast(r.ok ? ((LANG === "zh" ? "已终止任务: " : "Cancelled: ") + val) : (r.error || "Cancel failed"));
+    await refreshLive();
+  }
   else if (action === "edit-token-note") {
     const row = document.getElementById("edit-" + val);
     if (row) {
@@ -1585,12 +1913,59 @@ document.addEventListener("change", (e) => {
   }
 });
 
+let _sseTimer = null;
+function scheduleLiveSync() {
+  if (_sseTimer) return;
+  _sseTimer = setTimeout(() => {
+    _sseTimer = null;
+    if (ACTIVE_SEC === "overview") {
+      refreshOverview().catch(() => {});
+      refreshLive().catch(() => {});
+    }
+  }, 250);
+}
+
+function connectSse() {
+  try {
+    const es = new EventSource("/api/events?csrf=" + encodeURIComponent(CSRF));
+    es.onopen = () => {
+      const dot = document.getElementById("sseDot");
+      const lbl = document.getElementById("sseLabel");
+      if (dot) dot.className = "dot pulse";
+      if (lbl) lbl.textContent = LANG === "zh" ? "实时在线" : "Live";
+    };
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data || "{}");
+        if ((msg.type === "update_available" || msg.type === "update_state") && msg.update) {
+          renderUpdateUi(msg.update);
+        }
+        if (msg.type !== "hello") scheduleLiveSync();
+      } catch {}
+    };
+    es.onerror = () => {
+      const dot = document.getElementById("sseDot");
+      const lbl = document.getElementById("sseLabel");
+      if (dot) dot.className = "dot warn";
+      if (lbl) lbl.textContent = LANG === "zh" ? "重连中..." : "Reconnecting...";
+      fetch("/api/live", { headers: { "X-CSRF-Token": CSRF } })
+        .then((r) => maybeReloadOnStaleCsrf(r.status))
+        .catch(() => {});
+    };
+  } catch {}
+}
+
 applyI18n();
 switchSection("overview");
 refreshAll();
+connectSse();
 setInterval(() => {
-  if (ACTIVE_SEC === "overview") refreshOverview().catch(() => {});
-  else if (ACTIVE_SEC === "audit") refreshAudit().catch(() => {});
+  if (ACTIVE_SEC === "overview") {
+    refreshOverview().catch(() => {});
+    refreshLive().catch(() => {});
+  } else if (ACTIVE_SEC === "audit") {
+    refreshAudit().catch(() => {});
+  }
 }, 3000);
 </script>
 </body>

@@ -81,7 +81,7 @@ import {
 
 const IS_WIN = process.platform === "win32";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-let HUB_VERSION = "2.0.8";
+let HUB_VERSION = "2.0.9";
 try {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8").replace(/^\uFEFF/, ""));
   if (pkgJson?.version) HUB_VERSION = String(pkgJson.version);
@@ -348,9 +348,14 @@ function updateConfigLive(patch = {}) {
   const prevPause = Boolean(config.pauseWrites);
   const currentOnDisk = readFreshConfigSafe();
   const merged = { ...currentOnDisk, ...patch };
-  const tmp = `${CONFIG_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
-  fs.renameSync(tmp, CONFIG_PATH);
+  const tmp = `${CONFIG_PATH}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
+    fs.renameSync(tmp, CONFIG_PATH);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   config = merged;
   try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
   if (!prevPause && Boolean(config.pauseWrites) && !IS_STDIO_MODE && config.desktopNotifications !== false) {
@@ -385,12 +390,29 @@ const DEFAULT_CWD = getDefaultCwd();
 const AGY_BIN = config.agyPath || (IS_WIN ? path.join(LOCAL_APPDATA, "agy", "bin", "agy.exe") : "agy");
 const GEMINI_CLI_BIN = config.geminiCliPath || (IS_WIN ? "gemini.cmd" : "gemini");
 
-// ---- Automatic GitHub Release Update Checker (non-blocking, every 24h) ----
+// ---- Automatic Dual-Source Update Checker (GitHub Releases + npm registry fallback, every 2h) ----
+let updateSnoozedUntilMs = 0;
+const clientUpdateNotifiedAt = new Map();
+
+function detectInstallType() {
+  try {
+    if (fs.existsSync(path.join(ROOT_DIR, ".git"))) return "git";
+  } catch {}
+  const norm = ROOT_DIR.replace(/\\/g, "/").toLowerCase();
+  if (norm.includes("/node_modules/gemini-local-master-hub")) return "npm-global";
+  return "standalone";
+}
+
 let updateState = {
   current: HUB_VERSION,
   latest: null,
   updateAvailable: false,
   releaseUrl: `https://github.com/${GITHUB_REPO}/releases/latest`,
+  releaseNotes: "",
+  publishedAt: null,
+  source: null,
+  installType: detectInstallType(),
+  simulated: false,
   checkedAt: null
 };
 
@@ -403,33 +425,215 @@ function compareSemver(a, b) {
   return 0;
 }
 
-async function checkForUpdates() {
-  if (config.disableUpdateCheck) return updateState;
+function shouldPromptUpdate() {
+  if (!updateState.updateAvailable || !updateState.latest) return false;
+  if (config.skippedUpdateVersion && String(config.skippedUpdateVersion) === String(updateState.latest)) return false;
+  if (Date.now() < updateSnoozedUntilMs) return false;
+  return true;
+}
+
+function getUpdateStatus() {
+  return {
+    ...updateState,
+    installType: detectInstallType(),
+    skippedVersion: config.skippedUpdateVersion || null,
+    snoozedUntil: updateSnoozedUntilMs > Date.now() ? new Date(updateSnoozedUntilMs).toISOString() : null,
+    shouldPrompt: shouldPromptUpdate(),
+    disableUpdateCheck: Boolean(config.disableUpdateCheck)
+  };
+}
+
+function snoozeUpdatePrompt(hours = 6) {
+  updateSnoozedUntilMs = Date.now() + Math.max(0.1, Number(hours) || 6) * 60 * 60 * 1000;
+  emitLiveEvent("update_state", { update: getUpdateStatus() });
+  return getUpdateStatus();
+}
+
+function skipUpdateVersion(ver) {
+  const target = String(ver || updateState.latest || "").trim();
+  if (target) {
+    updateConfigLive({ skippedUpdateVersion: target });
+  }
+  emitLiveEvent("update_state", { update: getUpdateStatus() });
+  return getUpdateStatus();
+}
+
+function simulateUpdateForTest(ver, notes) {
+  const parts = String(HUB_VERSION).split(".").map((n) => parseInt(n, 10) || 0);
+  const defaultNext = `${parts[0] || 2}.${parts[1] || 0}.${(parts[2] || 0) + 1}`;
+  const latest = String(ver || defaultNext).replace(/^v/i, "").trim();
+  updateSnoozedUntilMs = 0;
+  clientUpdateNotifiedAt.clear();
+  if (config.skippedUpdateVersion === latest) {
+    updateConfigLive({ skippedUpdateVersion: "" });
+  }
+  updateState = {
+    current: HUB_VERSION,
+    latest,
+    updateAvailable: true,
+    releaseUrl: `https://github.com/${GITHUB_REPO}/releases/latest`,
+    releaseNotes: String(notes || "【演示更新弹窗】本条为本地模拟更新：验证用户端自动弹出更新/暂不更新/跳过此版本交互。"),
+    publishedAt: new Date().toISOString(),
+    source: "simulated",
+    installType: detectInstallType(),
+    simulated: true,
+    checkedAt: new Date().toISOString()
+  };
+  const st = getUpdateStatus();
+  emitLiveEvent("update_available", { update: st });
+  try { adminConsoleHandle?.notifyUpdateAvailable?.(st, "test"); } catch {}
+  return st;
+}
+
+async function performSelfUpdate() {
+  const st = getUpdateStatus();
+  if (st.simulated) {
+    updateState = { ...updateState, updateAvailable: false, simulated: false };
+    emitLiveEvent("update_state", { update: getUpdateStatus() });
+    return {
+      ok: true,
+      simulated: true,
+      method: "simulated",
+      output: "模拟更新流程测试通过！真实环境中会根据安装方式自动执行 git pull 或 npm install -g gemini-local-master-hub@latest。",
+      restartNeeded: false,
+      releaseUrl: st.releaseUrl
+    };
+  }
+  const installType = detectInstallType();
+  try {
+    if (installType === "git") {
+      const statusOut = await execFileAsync("git", ["status", "--porcelain"], { cwd: ROOT_DIR, timeout: 15000 });
+      if (String(statusOut.stdout || "").trim()) {
+        return {
+          ok: false,
+          method: "git",
+          error: "本地仓库存在未提交改动，为防覆盖已取消自动 git pull。请手动合并或前往 Release 页面查看。",
+          releaseUrl: st.releaseUrl
+        };
+      }
+      const pullOut = await execFileAsync("git", ["pull", "--ff-only"], { cwd: ROOT_DIR, timeout: 60000 });
+      const npmCmd = IS_WIN ? "npm.cmd" : "npm";
+      let npmLog = "";
+      try {
+        const resolvedNpm = resolveWindowsSpawn(npmCmd, ["install", "--omit=dev"]);
+        const npmOut = await execFileAsync(resolvedNpm.exe, resolvedNpm.args, { cwd: ROOT_DIR, timeout: 120000 });
+        npmLog = String(npmOut.stdout || "").trim();
+      } catch (e) {
+        npmLog = `npm install 提示: ${e?.message || e}`;
+      }
+      return {
+        ok: true,
+        method: "git",
+        output: [String(pullOut.stdout || "").trim(), npmLog].filter(Boolean).join("\n"),
+        restartNeeded: true,
+        releaseUrl: st.releaseUrl
+      };
+    }
+    if (installType === "npm-global") {
+      const npmCmd = IS_WIN ? "npm.cmd" : "npm";
+      const resolvedNpm = resolveWindowsSpawn(npmCmd, ["install", "-g", "gemini-local-master-hub@latest", "--registry=https://registry.npmjs.org"]);
+      const out = await execFileAsync(resolvedNpm.exe, resolvedNpm.args, {
+        cwd: ROOT_DIR,
+        timeout: 120000
+      });
+      return {
+        ok: true,
+        method: "npm-global",
+        output: String(out.stdout || out.stderr || "Updated via npm").trim(),
+        restartNeeded: true,
+        releaseUrl: st.releaseUrl
+      };
+    }
+    return {
+      ok: false,
+      manualRequired: true,
+      method: "standalone",
+      error: "当前目录为独立单机安装（非 git 克隆或 npm 全局包），请点击「前往下载」获取新版，或运行 npm install -g gemini-local-master-hub@latest。",
+      releaseUrl: st.releaseUrl
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      method: installType,
+      error: err?.stderr || err?.message || String(err),
+      releaseUrl: st.releaseUrl
+    };
+  }
+}
+
+async function checkForUpdates({ force = false } = {}) {
+  if (config.disableUpdateCheck && !force) return getUpdateStatus();
+  let foundLatest = null;
+  let releaseUrl = `https://github.com/${GITHUB_REPO}/releases/latest`;
+  let releaseNotes = "";
+  let publishedAt = null;
+  let source = null;
+
+  // Source 1: GitHub Releases API
   try {
     const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: { Accept: "application/vnd.github+json", "User-Agent": `gemini-local-master-hub/${HUB_VERSION}` },
-      signal: AbortSignal.timeout(8000)
+      signal: AbortSignal.timeout(7000)
     });
-    if (!res.ok) return updateState;
-    const j = await res.json();
-    const latest = String(j.tag_name || "").replace(/^v/i, "").trim();
-    if (latest) {
-      const avail = compareSemver(latest, HUB_VERSION) > 0;
-      updateState = {
-        current: HUB_VERSION,
-        latest,
-        updateAvailable: avail,
-        releaseUrl: j.html_url || updateState.releaseUrl,
-        checkedAt: new Date().toISOString()
-      };
-      if (avail) {
-        console.error(`\n[update] New version v${latest} available (current v${HUB_VERSION})! Run 'git pull' or download: ${updateState.releaseUrl}\n`);
+    if (res.ok) {
+      const j = await res.json();
+      const tag = String(j.tag_name || "").replace(/^v/i, "").trim();
+      if (tag) {
+        foundLatest = tag;
+        releaseUrl = j.html_url || releaseUrl;
+        releaseNotes = String(j.body || "").trim().slice(0, 800);
+        publishedAt = j.published_at || null;
+        source = "github";
       }
     }
-  } catch {
-    // Silent on offline or rate-limited environments
+  } catch {}
+
+  // Source 2: npm registry fallback (works reliably even when GitHub API is rate-limited)
+  if (!foundLatest) {
+    try {
+      const res = await fetch("https://registry.npmjs.org/gemini-local-master-hub/latest", {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (res.ok) {
+        const j = await res.json();
+        const ver = String(j.version || "").replace(/^v/i, "").trim();
+        if (ver) {
+          foundLatest = ver;
+          releaseUrl = `https://github.com/${GITHUB_REPO}/releases/tag/v${ver}`;
+          releaseNotes = String(j.description || "").trim().slice(0, 400);
+          source = "npm";
+        }
+      }
+    } catch {}
   }
-  return updateState;
+
+  if (foundLatest) {
+    const avail = compareSemver(foundLatest, HUB_VERSION) > 0;
+    updateState = {
+      current: HUB_VERSION,
+      latest: foundLatest,
+      updateAvailable: avail,
+      releaseUrl,
+      releaseNotes,
+      publishedAt,
+      source,
+      installType: detectInstallType(),
+      simulated: false,
+      checkedAt: new Date().toISOString()
+    };
+    if (avail) {
+      console.error(`\n[update] New version v${foundLatest} available (current v${HUB_VERSION}, via ${source})! ${releaseUrl}\n`);
+      if (shouldPromptUpdate()) {
+        const st = getUpdateStatus();
+        emitLiveEvent("update_available", { update: st });
+        try { adminConsoleHandle?.notifyUpdateAvailable?.(st, "checker"); } catch {}
+      }
+    }
+  } else {
+    updateState = { ...updateState, checkedAt: new Date().toISOString() };
+  }
+  return getUpdateStatus();
 }
 
 function audit(tool, detail, meta = {}) {
@@ -566,6 +770,408 @@ const taskProcesses = new Map();
 const activeTaskCancels = new Map();
 const cocosProjectLocks = new Map();
 const MAX_CACHED_TASKS = 200;
+
+// =========================================================================
+// Live Mission Control Telemetry (In-Flight Calls, Clients, Tasks & Health)
+// =========================================================================
+const inFlightCalls = new Map();
+const recentActivity = [];
+const clientActivity = new Map();
+const liveEventListeners = new Set();
+const MAX_RECENT_ACTIVITY = 60;
+
+function emitLiveEvent(type, payload = {}) {
+  if (!liveEventListeners.size) return;
+  const evt = { type, ts: new Date().toISOString(), ...payload };
+  for (const fn of liveEventListeners) {
+    try { fn(evt); } catch {}
+  }
+}
+
+function summarizeLiveArgs(toolName, toolArgs) {
+  if (!toolArgs || typeof toolArgs !== "object") return "";
+  const pick = (v, max = 90) => {
+    if (v === undefined || v === null) return "";
+    const s = String(v).replace(/\s+/g, " ").trim();
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  };
+  let raw = "";
+  if (toolName === "dispatch_agent") {
+    const act = pick(toolArgs.action || "list", 20);
+    const ag = pick(toolArgs.agent, 24);
+    const pr = pick(toolArgs.prompt, 80);
+    raw = [act, ag ? `→ ${ag}` : "", pr ? `"${pr}"` : ""].filter(Boolean).join(" ");
+  } else if (toolName === "dispatch_antigravity" || toolName === "dispatch_gemini_cli") {
+    raw = pick(toolArgs.prompt, 95);
+  } else if (toolName === "run_shell") {
+    raw = pick(toolArgs.command, 95);
+  } else if (toolName === "run_script") {
+    raw = `${pick(toolArgs.runtime, 12)} ${pick(toolArgs.code, 75)}`.trim();
+  } else if (toolArgs.filePath || toolArgs.dirPath || toolArgs.rootDir || toolArgs.repoDir || toolArgs.workspaceDir) {
+    raw = pick(toolArgs.filePath || toolArgs.dirPath || toolArgs.rootDir || toolArgs.repoDir || toolArgs.workspaceDir, 95);
+  } else if (toolArgs.url) {
+    raw = pick(toolArgs.url, 95);
+  } else if (toolArgs.action) {
+    const target = pick(toolArgs.server || toolArgs.tool || toolArgs.query || toolArgs.id || toolArgs.taskId || "", 60);
+    raw = target ? `${toolArgs.action}: ${target}` : String(toolArgs.action);
+  } else {
+    const keys = Object.keys(toolArgs).slice(0, 4);
+    raw = keys.length ? keys.join(", ") : "";
+  }
+  return raw ? redactSecrets(raw, { enabled: config.secretShield !== false }).text : "";
+}
+
+function inferTaskTarget(prefix, label, exe) {
+  const lbl = String(label || "");
+  if (prefix === "agy" || lbl.startsWith("Antigravity")) return "agy";
+  if (prefix === "gemini" || lbl.startsWith("Gemini CLI")) return "gemini";
+  if (prefix === "agent") {
+    const m = lbl.match(/^(?:Agent\s+)?([a-z0-9_-]+)/i);
+    if (m) return m[1].toLowerCase();
+  }
+  if (prefix === "cocos") return "cocos";
+  if (prefix === "sh") return "shell";
+  if (prefix === "script") return "script";
+  if (prefix) return String(prefix).toLowerCase();
+  return path.basename(String(exe || "process"));
+}
+
+function recordClientPresence(clientId, principal, event, toolName = null) {
+  const id = String(clientId || "legacy").trim() || "legacy";
+  const now = Date.now();
+  const prev = clientActivity.get(id) || {
+    id,
+    principal: principal || id,
+    firstSeenAt: new Date(now).toISOString(),
+    lastSeenAt: new Date(now).toISOString(),
+    lastSeenMs: now,
+    lastEvent: event,
+    lastTool: null,
+    totalCalls: 0,
+    errorCalls: 0
+  };
+  prev.principal = principal || prev.principal;
+  prev.lastSeenAt = new Date(now).toISOString();
+  prev.lastSeenMs = now;
+  prev.lastEvent = event;
+  if (toolName) prev.lastTool = toolName;
+  if (event === "tool_start") prev.totalCalls += 1;
+  if (event === "tool_error") prev.errorCalls += 1;
+  clientActivity.set(id, prev);
+  emitLiveEvent("client_presence", { clientId: id, event, toolName });
+  if (event === "connect" || event === "tool_start") {
+    try { adminConsoleHandle?.notifyClientActivity?.(id, event, toolName); } catch {}
+  }
+}
+
+function listLiveTasks(limit = 30) {
+  const byId = new Map();
+  for (const [id, t] of tasks.entries()) {
+    if (t) byId.set(id, reconcileTaskIfDead(t));
+  }
+  try {
+    if (fs.existsSync(TASKS_DIR)) {
+      const files = fs.readdirSync(TASKS_DIR)
+        .filter((f) => f.endsWith(".json"))
+        .map((f) => {
+          const full = path.join(TASKS_DIR, f);
+          let mtimeMs = 0;
+          try { mtimeMs = fs.statSync(full).mtimeMs; } catch {}
+          return { f, full, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, Math.max(limit * 2, 40));
+      for (const item of files) {
+        const id = item.f.slice(0, -5);
+        if (byId.has(id)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(item.full, "utf8"));
+          if (parsed && parsed.id) byId.set(parsed.id, reconcileTaskIfDead(parsed));
+        } catch {}
+      }
+    }
+  } catch {}
+  const now = Date.now();
+  return [...byId.values()]
+    .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")))
+    .slice(0, limit)
+    .map((t) => {
+      const startMs = t.startedAt ? Date.parse(t.startedAt) : now;
+      const endMs = t.finishedAt ? Date.parse(t.finishedAt) : now;
+      const prefix = String(t.id || "").split("_")[0] || "";
+      return {
+        id: t.id,
+        status: t.status || "unknown",
+        requestedBy: t.requestedBy || "local",
+        requestedTool: t.requestedTool || prefix || "task",
+        target: t.target || inferTaskTarget(prefix, t.label, ""),
+        label: t.label || t.id,
+        cwd: t.cwd || "",
+        pid: t.pid || null,
+        startedAt: t.startedAt || null,
+        finishedAt: t.finishedAt || null,
+        elapsedMs: Math.max(0, (Number.isFinite(endMs) ? endMs : now) - (Number.isFinite(startMs) ? startMs : now)),
+        exitCode: t.exitCode ?? null,
+        stdoutTail: String(t.stdoutTail || "").slice(-600),
+        stderrTail: String(t.stderrTail || "").slice(-400)
+      };
+    });
+}
+
+async function cancelLiveTask(taskId) {
+  if (!isValidTaskId(taskId)) return { ok: false, error: "Invalid taskId" };
+  const t = loadTask(taskId);
+  if (!t) return { ok: false, error: "Task not found" };
+  if (t.status !== "running") {
+    return { ok: false, error: `Task is not running (status: ${t.status})` };
+  }
+  const cancelFn = activeTaskCancels.get(taskId);
+  const child = taskProcesses.get(taskId);
+  try {
+    let killed = false;
+    if (typeof cancelFn === "function") {
+      const res = await cancelFn();
+      killed = Boolean(res?.killed || res?.requested);
+    } else if (child && child.pid && child.exitCode === null && child.signalCode === null) {
+      killed = await killProcessTree(child.pid, child);
+    } else {
+      return { ok: false, error: "This Hub instance does not own the running process; cancellation skipped to avoid PID reuse hazards." };
+    }
+    if (t.status === "running") {
+      t.status = "cancelled";
+      t.finishedAt = new Date().toISOString();
+      saveTask(t);
+    }
+    emitLiveEvent("task_update", { taskId, status: t.status, killed });
+    return { ok: true, id: taskId, pid: child?.pid || t.pid || null, killed };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+function getLiveSnapshot() {
+  const now = Date.now();
+  const inFlight = [...inFlightCalls.values()].map((c) => ({
+    ...c,
+    elapsedMs: Math.max(0, now - c.startedMs)
+  }));
+  const configuredClients = (config.clientPaths && typeof config.clientPaths === "object")
+    ? Object.keys(config.clientPaths)
+    : [];
+  const allClientIds = new Set([...configuredClients, ...clientActivity.keys()]);
+  const clients = [...allClientIds].map((id) => {
+    const act = clientActivity.get(id);
+    const activeCalls = inFlight.filter((c) => c.clientId === id);
+    const entry = config.clientPaths?.[id];
+    const ageMs = act ? Math.max(0, now - act.lastSeenMs) : Infinity;
+    const status = activeCalls.length > 0 ? "busy" : (ageMs < 180000 ? "online" : (act ? "idle" : "standby"));
+    return {
+      id,
+      configured: configuredClients.includes(id),
+      status,
+      activeCallsCount: activeCalls.length,
+      currentTool: activeCalls[0]?.toolName || null,
+      currentSummary: activeCalls[0]?.argsSummary || "",
+      lastSeenAt: act?.lastSeenAt || null,
+      lastEvent: act?.lastEvent || null,
+      lastTool: act?.lastTool || null,
+      totalCalls: act?.totalCalls || 0,
+      errorCalls: act?.errorCalls || 0,
+      readOnlyMode: Boolean(typeof entry === "object" && entry?.readOnlyMode),
+      disableShell: Boolean(typeof entry === "object" && entry?.disableShell),
+      securityProfile: (typeof entry === "object" && entry?.securityProfile) || config.securityProfile || "power",
+      pauseWrites: Boolean((typeof entry === "object" && entry?.pauseWrites) || config.pauseWrites)
+    };
+  }).sort((a, b) => {
+    const rank = { busy: 0, online: 1, idle: 2, standby: 3 };
+    if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status];
+    return String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || ""));
+  });
+
+  const allTasks = listLiveTasks(25);
+  const runningTasks = allTasks.filter((t) => t.status === "running");
+
+  return {
+    ts: new Date(now).toISOString(),
+    uptimeSec: Math.floor(process.uptime()),
+    inFlight,
+    recentActivity: recentActivity.slice(0, 30),
+    clients,
+    activeLocks: resourceLocker.getLocks(),
+    tasks: allTasks,
+    runningTasksCount: runningTasks.length,
+    pauseWrites: Boolean(config.pauseWrites),
+    securityProfile: config.securityProfile || "power"
+  };
+}
+
+function buildHealthMatrix() {
+  const effectiveGroups = normalizeToolGroups(config.enabledToolGroups) || ALL_TOOL_GROUP_NAMES;
+  const secProfile = String(config.securityProfile || "power").toLowerCase();
+  const readOnly = Boolean(config.readOnlyMode || secProfile === "readonly");
+  const noShell = Boolean(config.disableShell || secProfile === "standard" || secProfile === "readonly");
+  const paused = Boolean(config.pauseWrites);
+
+  const cuaStatus = getCuaStatus();
+  const cuaPathOk = Boolean(config.cuaDriverPath && fs.existsSync(config.cuaDriverPath));
+  const devtoolsStatus = getDevtoolsStatus();
+  const pyOk = Boolean(config.pythonPath && fs.existsSync(config.pythonPath));
+  const rgPath = resolveRipgrepPath(config.rgPath || "");
+  const cocosOk = Boolean(config.cocosCreatorPath && fs.existsSync(config.cocosCreatorPath));
+  const agentsList = Object.values(buildAgentRegistry().entries);
+  const enabledAgents = agentsList.filter((a) => a.enabled);
+  const readyAgents = enabledAgents.filter((a) => a.installed);
+  const missingEnabledAgents = enabledAgents.filter((a) => !a.installed);
+  const extServers = mcpHub.listServers();
+  const extEnabled = extServers.filter((s) => s.enabled !== false);
+  const extConnected = extEnabled.filter((s) => s.connected);
+
+  const urlFile = path.join(DATA_DIR, "current-public-url.txt");
+  const tunnelMode = String(config.tunnelMode || "").trim() || (config.publicDomain ? "cloudflare-named" : (fs.existsSync(urlFile) ? "cloudflare-quick" : "local"));
+
+  const subsystems = [
+    {
+      id: "mcp_server",
+      name: "MCP 主服务 / HTTP",
+      status: "ok",
+      detail: `127.0.0.1:${config.port || 28790} · ${resolveEffectiveAuthMode(config)}${config.publicDomain ? ` · ${config.publicDomain}` : ""}`,
+      reason: "正在监听并接受客户端连接"
+    },
+    {
+      id: "tunnel",
+      name: "公网隧道穿透",
+      status: tunnelMode === "none" || tunnelMode === "local" ? "off" : "ok",
+      detail: config.publicDomain ? `https://${config.publicDomain}` : tunnelMode,
+      reason: tunnelMode === "none" || tunnelMode === "local" ? "当前仅本机回环模式（未启用公网穿透）" : "已配置公网入口"
+    },
+    {
+      id: "agents",
+      name: "本机多智能体 (dispatch_agent)",
+      status: missingEnabledAgents.length ? "warn" : (readyAgents.length ? "ok" : "off"),
+      detail: `${readyAgents.length} 就绪 / ${enabledAgents.length} 已开启 / 共 ${agentsList.length}`,
+      reason: missingEnabledAgents.length
+        ? `已开启但未找到可执行文件: ${missingEnabledAgents.map((a) => a.id).join(", ")}`
+        : (readyAgents.length ? `可派活: ${readyAgents.map((a) => a.id).join(", ")}` : "尚未开启任何 CLI 智能体")
+    },
+    {
+      id: "cua",
+      name: "桌面自动化桥 (CUA)",
+      status: cuaStatus.attachedSocket ? "ok" : (cuaPathOk ? "ok" : "warn"),
+      detail: cuaStatus.attachedSocket ? "已附着运行中" : (cuaPathOk ? "驱动就绪 (按需拉起)" : "未检测到 cua-driver"),
+      reason: cuaPathOk ? config.cuaDriverPath : "config.json -> cuaDriverPath 未配置或文件不存在，desktop_* 工具将降级/报错"
+    },
+    {
+      id: "devtools",
+      name: "浏览器 DevTools 桥",
+      status: devtoolsStatus?.connected ? "ok" : "off",
+      detail: devtoolsStatus?.connected ? `已连接 (${devtoolsStatus.browserUrl || "CDP"})` : "按需连接 (待机)",
+      reason: devtoolsStatus?.lastError ? `上次连接异常: ${devtoolsStatus.lastError}` : "首次调用 browser_devtools 时自动探测本机 Chrome/Edge 调试端口"
+    },
+    {
+      id: "python",
+      name: "Python 脚本与视觉运行环境",
+      status: pyOk ? "ok" : "warn",
+      detail: pyOk ? config.pythonPath : "未配置 .venv",
+      reason: pyOk ? "run_script(python) 可正常执行" : "pythonPath 不存在，Python 脚本可能回退系统 python 或失败"
+    },
+    {
+      id: "ripgrep",
+      name: "高速全文检索 (ripgrep)",
+      status: rgPath ? "ok" : "warn",
+      detail: rgPath ? "原生 rg 已就绪" : "纯 Node.js 回退模式",
+      reason: rgPath ? rgPath : "未找到 rg 可执行文件，grep_search 自动降级为纯 Node 实现（仍可用但大仓略慢）"
+    },
+    {
+      id: "vision",
+      name: "视觉识别兜底代理",
+      status: config.visionFallbackUrl ? "ok" : "off",
+      detail: config.visionFallbackUrl || "未配置",
+      reason: config.visionFallbackUrl ? `模型: ${(config.visionFallbackModels || []).join(", ") || "default"}` : "未配置 visionFallbackUrl，vision_inspect 仅依赖默认链路"
+    },
+    {
+      id: "cocos",
+      name: "Cocos Creator 构建引擎",
+      status: cocosOk ? "ok" : "off",
+      detail: cocosOk ? "已检测到编辑器" : "未配置",
+      reason: cocosOk ? config.cocosCreatorPath : "未配置 cocosCreatorPath，仅影响 cocos_build 工具"
+    },
+    {
+      id: "mcp_hub",
+      name: "外部 MCP 聚合 (mcp_hub)",
+      status: extEnabled.length === 0 ? "off" : (extConnected.length === extEnabled.length ? "ok" : "warn"),
+      detail: extEnabled.length ? `${extConnected.length}/${extEnabled.length} 已连接` : "未配置外部 MCP",
+      reason: extEnabled.length && extConnected.length < extEnabled.length
+        ? `未连接: ${extEnabled.filter((s) => !s.connected).map((s) => s.id).join(", ")}`
+        : (extEnabled.length ? "全部外部 MCP 正常" : "可在面板扫描本机 IDE 一键导入外部 MCP")
+    }
+  ];
+
+  const groupMeta = {
+    core: { label: "核心文件与代码检索", desc: "读写改码、目录、搜索、大纲、批量操作" },
+    git: { label: "Git 与项目引导", desc: "git_inspect / git_action / project_bootstrap" },
+    exec: { label: "命令与终端执行", desc: "run_shell / run_script / run_checks / terminal_session" },
+    agents: { label: "多智能体派活", desc: "dispatch_agent / agy / gemini / 任务队列管理" },
+    memory: { label: "跨端共享记忆", desc: "local_memory / Antigravity 会话读取" },
+    desktop: { label: "桌面操控与视觉 OCR", desc: "窗口控制、点击输入、OCR、识图" },
+    browser: { label: "浏览器自动化", desc: "browser_devtools / browser_cua" },
+    cocos: { label: "Cocos 游戏构建", desc: "cocos_build 自动化打包" },
+    mcp_hub: { label: "外部 MCP 聚合", desc: "mcp_hub 桥接其它本地 stdio MCP" }
+  };
+
+  let totalTools = 0;
+  let loadedTools = 0;
+  const groups = ALL_TOOL_GROUP_NAMES.map((g) => {
+    const tools = TOOL_GROUPS[g] || [];
+    totalTools += tools.length;
+    const groupEnabled = effectiveGroups.includes(g);
+    let status = groupEnabled ? "ok" : "off";
+    let reason = groupEnabled ? "已加载" : "已在工具组裁剪中关闭（未向客户端暴露）";
+    if (groupEnabled) {
+      loadedTools += tools.length;
+      if (paused && ["exec", "agents", "desktop", "browser", "cocos", "mcp_hub"].includes(g)) {
+        status = "warn";
+        reason = "已加载，但当前处于「紧急暂停写入 (423)」熔断状态";
+      } else if (g === "exec" && noShell) {
+        status = "warn";
+        reason = `已加载，但当前策略 (${secProfile}${config.disableShell ? "/disableShell" : ""}) 已拦截命令执行`;
+      } else if (g === "desktop" && !cuaPathOk) {
+        status = "warn";
+        reason = "已加载，但未找到 cua-driver（桌面点击类工具不可用）";
+      } else if (g === "cocos" && !cocosOk) {
+        status = "warn";
+        reason = "已加载，但未配置 CocosCreator 路径";
+      } else if (readOnly && ["desktop", "browser", "cocos"].includes(g)) {
+        status = "warn";
+        reason = "已加载，但只读模式会拦截写入/点击操作";
+      }
+    }
+    return {
+      id: g,
+      label: groupMeta[g]?.label || g,
+      desc: groupMeta[g]?.desc || "",
+      enabled: groupEnabled,
+      status,
+      reason,
+      toolCount: tools.length,
+      tools
+    };
+  });
+
+  const okSubsystems = subsystems.filter((s) => s.status === "ok").length;
+  const warnSubsystems = subsystems.filter((s) => s.status === "warn").length;
+  return {
+    summary: {
+      totalTools,
+      loadedTools,
+      unloadedTools: totalTools - loadedTools,
+      okSubsystems,
+      warnSubsystems,
+      totalSubsystems: subsystems.length
+    },
+    subsystems,
+    groups
+  };
+}
 
 function pruneTaskCache() {
   if (tasks.size <= MAX_CACHED_TASKS) return;
@@ -1376,12 +1982,17 @@ function spawnAsyncJob({
   onFinish
 }) {
   const taskId = `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const callStore = mcpCallContext.getStore();
   const task = {
     id: taskId,
     status: "running",
     pid: null,
     cwd,
     label,
+    requestedBy: callStore?.clientId || "local",
+    requestedPrincipal: callStore?.principal || "local",
+    requestedTool: callStore?.toolName || prefix,
+    target: inferTaskTarget(prefix, label, exe),
     startedAt: new Date().toISOString(),
     finishedAt: null,
     exitCode: null,
@@ -1391,6 +2002,7 @@ function spawnAsyncJob({
     stderrTotalChars: 0
   };
   saveTask(task);
+  emitLiveEvent("task_update", { taskId, status: "running", requestedBy: task.requestedBy, target: task.target, label });
 
   const effectiveAllowStdin = typeof allowStdin === "boolean" ? allowStdin : prefix === "sh";
   const resolvedSpawn = shell ? { exe, args, extraEnv: null } : resolveWindowsSpawn(exe, args);
@@ -1423,6 +2035,7 @@ function spawnAsyncJob({
     }
     taskProcesses.delete(taskId);
     activeTaskCancels.delete(taskId);
+    emitLiveEvent("task_update", { taskId, status: task.status, exitCode: task.exitCode });
     if (typeof onFinish === "function") {
       try { onFinish(task); } catch {}
     }
@@ -1600,6 +2213,7 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
       resolve({
         exitCode: timedOut ? 124 : (exitCode ?? (spawnErr ? 1 : 0)),
         timedOut,
+        ...(timedOut ? { cleanupConfirmed: Boolean(cleanupConfirmed) } : {}),
         isError: timedOut || Boolean(spawnErr) || (exitCode !== 0),
         stdout: finalStdout,
         stderr,
@@ -1615,11 +2229,12 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
       stdio: ["ignore", "pipe", "pipe"]
     });
 
+    let cleanupConfirmed = false;
     if (timeoutMs > 0) {
       timer = setTimeout(async () => {
         if (settled) return;
         timedOut = true;
-        await killProcessTree(child.pid, child);
+        cleanupConfirmed = Boolean(await killProcessTree(child.pid, child));
         try { child.stdout?.destroy(); child.stderr?.destroy(); } catch {}
         finish(124);
       }, timeoutMs);
@@ -1669,7 +2284,13 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
       if (stderr.length > maxStderrChars) stderr = stderr.slice(-maxStderrChars);
     });
     child.on("error", (err) => finish(1, err));
-    child.on("close", (code) => finish(code ?? 0));
+    child.on("close", (code, signal) => {
+      if (signal) {
+        finish(128, new Error(`Process terminated by signal ${signal}`));
+      } else {
+        finish(code === null || code === undefined ? 1 : code);
+      }
+    });
   });
 }
 
@@ -1976,11 +2597,11 @@ function startCocosBuildJob({
         settle.totalBytes !== preBuildSnapshot.totalBytes ||
         settle.maxMtimeMs > preBuildSnapshot.maxMtimeMs
       );
-      if (!cocosRes.sawFinished && !outputChanged) {
+      if (!settle.exists || settle.fileCount === 0 || (!cocosRes.sawFinished && !outputChanged)) {
         appendTaskOutput(
           task,
           "stderr",
-          `\n[cocos_build] False-success guard: Cocos exited (code=${cocosRes.rawExitCode}) without logging "Finished in" and no output files were created or updated at ${outputDir}.\n`
+          `\n[cocos_build] Artifact verification failed: code=${cocosRes.rawExitCode}, sawFinished=${cocosRes.sawFinished}, outputExists=${settle.exists}, fileCount=${settle.fileCount} at ${outputDir}.\n`
         );
         task.status = "failed";
         task.exitCode = 1;
@@ -2095,7 +2716,7 @@ if (!IS_STDIO_MODE) {
     try { pruneHubStorage({ auditLog: AUDIT_LOG, auditJsonl: AUDIT_JSONL_PATH, tasksDir: TASKS_DIR, trashDir: TRASH_DIR, spillDir: SPILL_DIR }); } catch {}
   }, 6 * 60 * 60 * 1000).unref();
   checkForUpdates().catch(() => {});
-  setInterval(() => checkForUpdates().catch(() => {}), 24 * 60 * 60 * 1000).unref();
+  setInterval(() => checkForUpdates().catch(() => {}), 2 * 60 * 60 * 1000).unref();
 }
 
 function createMcpServer(requestContext = {}) {
@@ -2106,8 +2727,9 @@ function createMcpServer(requestContext = {}) {
   let effectiveToolGroups = globalGroups;
   let emptyToolGroupsIntersection = false;
   if (requestPolicyOverrides.enabledToolGroups !== undefined) {
+    const baseGroups = globalGroups || ALL_TOOL_GROUP_NAMES;
     const overrideGroups = normalizeToolGroups(requestPolicyOverrides.enabledToolGroups);
-    const inter = overrideGroups.filter((g) => globalGroups.includes(g));
+    const inter = overrideGroups ? overrideGroups.filter((g) => baseGroups.includes(g)) : [];
     effectiveToolGroups = inter;
     emptyToolGroupsIntersection = inter.length === 0;
   }
@@ -2293,6 +2915,20 @@ function createMcpServer(requestContext = {}) {
       const dupCheck = (append || idempotencyKey)
         ? fileReceipts.checkDuplicate({ op, filePath: resolved, payload: content, idempotencyKey })
         : { duplicate: false, key: "", payloadHash: "" };
+      if (dupCheck.conflict) {
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              conflict: true,
+              error: `Idempotency key "${idempotencyKey}" was already used for "${resolved}" with different content (prior receipt: ${dupCheck.priorReceipt?.id}). Use a new idempotencyKey for modified content.`,
+              priorReceipt: dupCheck.priorReceipt
+            }, null, 2)
+          }],
+          isError: true
+        };
+      }
       if (dupCheck.duplicate) {
         return {
           content: [{
@@ -3154,18 +3790,48 @@ function createMcpServer(requestContext = {}) {
           return { content: [{ type: "text", text: lockLease.message }], isError: true };
         }
 
-        const callCtx = { toolName, detail: null };
+        const callId = `c_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+        const argsSummary = summarizeLiveArgs(toolName, toolArgs);
+        const callCtx = { toolName, detail: null, clientId: requestClientId, principal: requestPrincipal, callId };
+        inFlightCalls.set(callId, {
+          callId,
+          clientId: requestClientId,
+          principal: requestPrincipal,
+          toolName,
+          argsSummary,
+          startedAt: new Date(t0).toISOString(),
+          startedMs: t0
+        });
+        recordClientPresence(requestClientId, requestPrincipal, "tool_start", toolName);
+        emitLiveEvent("call_start", { callId, clientId: requestClientId, toolName, argsSummary });
         let rawRes;
         try {
           rawRes = await mcpCallContext.run(callCtx, () => origCall(request, extra));
         } finally {
+          inFlightCalls.delete(callId);
           lockLease.release();
         }
         const shieldOn = config.secretShield !== false;
         const { result, redactedCount } = redactMcpToolResult(rawRes, { enabled: shieldOn });
+        const callDurationMs = Date.now() - t0;
+        const callOk = !result?.isError;
+        if (!callOk) recordClientPresence(requestClientId, requestPrincipal, "tool_error", toolName);
+        recentActivity.unshift({
+          callId,
+          ts: new Date().toISOString(),
+          clientId: requestClientId,
+          principal: requestPrincipal,
+          toolName,
+          argsSummary,
+          ok: callOk,
+          durationMs: callDurationMs,
+          redactedCount
+        });
+        if (recentActivity.length > MAX_RECENT_ACTIVITY) recentActivity.length = MAX_RECENT_ACTIVITY;
+        emitLiveEvent("call_end", { callId, clientId: requestClientId, toolName, ok: callOk, durationMs: callDurationMs });
         auditLogger.log(toolName, callCtx.detail ?? { argKeys: Object.keys(toolArgs).slice(0, 12) }, {
-          ok: !result?.isError,
-          durationMs: Date.now() - t0,
+          ok: callOk,
+          durationMs: callDurationMs,
           redactedCount,
           principal: requestPrincipal
         });
@@ -3206,8 +3872,14 @@ function createMcpServer(requestContext = {}) {
                 }
               }
             }
-            if (!extra?.__hubInternal && !(toolName === "local_memory" && actionLower === "read")) {
-              const syncNote = memorySync.consumeDeltaForClient(requestClientId);
+            const isReadOnlyClient = Boolean(
+              config.readOnlyMode ||
+              requestPolicyOverrides.readOnlyMode ||
+              mergeSecurityProfile(config.securityProfile, requestPolicyOverrides.securityProfile) === "readonly"
+            );
+            if (!extra?.__hubInternal && !isReadOnlyClient && !(toolName === "local_memory" && actionLower === "read")) {
+              const rawSyncNote = memorySync.consumeDeltaForClient(requestClientId);
+              const syncNote = rawSyncNote ? redactSecrets(rawSyncNote, { enabled: shieldOn }).text : "";
               if (syncNote && Array.isArray(result?.content)) {
                 const firstIdx = result.content.findIndex((b) => b?.type === "text" && typeof b.text === "string");
                 if (firstIdx >= 0) {
@@ -3231,6 +3903,40 @@ function createMcpServer(requestContext = {}) {
                   }
                 } else {
                   result.content = [...result.content, { type: "text", text: syncNote }];
+                }
+              }
+            }
+          } catch {}
+        }
+
+        // One-time-per-6h lightweight update notice in MCP tool output + trigger panel update modal
+        if (!extra?.__hubInternal && shouldPromptUpdate()) {
+          try {
+            const lastNotif = clientUpdateNotifiedAt.get(requestClientId) || 0;
+            if (Date.now() - lastNotif > 6 * 60 * 60 * 1000) {
+              clientUpdateNotifiedAt.set(requestClientId, Date.now());
+              const st = getUpdateStatus();
+              try { adminConsoleHandle?.notifyUpdateAvailable?.(st, requestClientId); } catch {}
+              const updNote = `[Gemini Hub 更新提醒] 发现新版本 v${st.latest}（当前 v${st.current}），已在本地控制面板弹出更新窗口（可选择「立即更新」或「暂不更新」）。发布页: ${st.releaseUrl}`;
+              if (Array.isArray(result?.content)) {
+                const firstIdx = result.content.findIndex((b) => b?.type === "text" && typeof b.text === "string");
+                if (firstIdx >= 0) {
+                  const txt = result.content[firstIdx].text;
+                  const trimmed = txt.trim();
+                  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                    try {
+                      const obj = JSON.parse(trimmed);
+                      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+                        result.content = result.content.map((b, idx) => (idx === firstIdx ? { ...b, text: JSON.stringify({ ...obj, _updateNotice: updNote }, null, 2) } : b));
+                      } else {
+                        result.content = [...result.content, { type: "text", text: updNote }];
+                      }
+                    } catch {
+                      result.content = result.content.map((b, idx) => (idx === firstIdx ? { ...b, text: `${txt}\n\n${updNote}` } : b));
+                    }
+                  } else {
+                    result.content = result.content.map((b, idx) => (idx === firstIdx ? { ...b, text: `${txt}\n\n${updNote}` } : b));
+                  }
                 }
               }
             }
@@ -3396,7 +4102,9 @@ function resolveAuthorizedClient(req, pathname) {
 }
 
 function resolveEffectiveAuthMode(cfg = config) {
-  return String(cfg?.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
+  const m = String(cfg?.authMode || "").trim().toLowerCase();
+  if (m === "oauth2" || m === "dual") return m;
+  return "legacy";
 }
 
 const runtimeTracker = createRuntimeTracker({ dataDir: DATA_DIR, getOAuthStatus: () => oauth2.getStatus() });
@@ -3474,8 +4182,8 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // OAuth 2.1 Discovery, DCR, PIN Approval & Token endpoints (ONLY active when authMode === 'oauth2')
-  if (authMode === "oauth2") {
+  // OAuth 2.1 Discovery, DCR, PIN Approval & Token endpoints (active when authMode === 'oauth2' or 'dual')
+  if (authMode === "oauth2" || authMode === "dual") {
     if (url.pathname === "/oauth/register" && req.method === "POST") {
       // Count DCR calls against per-IP window to prevent unbounded registration flooding
       if (recordAuthFailure(clientIp)) {
@@ -3517,7 +4225,7 @@ const httpServer = http.createServer(async (req, res) => {
   let requestClientId = "legacy";
   let requestUserNote = "";
   let requestPolicyOverrides = {};
-  if (authMode === "oauth2") {
+  if (authMode === "oauth2" || (authMode === "dual" && effectivePathname === "/mcp")) {
     if (effectivePathname === "/mcp") {
       const oauthCheck = oauth2.verifyBearerToken(req.headers["authorization"]);
       if (!oauthCheck.ok) {
@@ -3529,6 +4237,9 @@ const httpServer = http.createServer(async (req, res) => {
       requestClientId = String(oauthCheck.client_name || oauthCheck.client_id || "oauth").toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 32);
       requestPrincipal = `oauth:${oauthCheck.client_name || oauthCheck.client_id}`;
       requestUserNote = oauthCheck.userNote || "";
+      if (config.oauthReadOnly) {
+        requestPolicyOverrides = { readOnlyMode: true, disableShell: true };
+      }
     } else {
       runtimeTracker.recordAuthFailure();
       const limited = recordAuthFailure(clientIp);
@@ -3708,6 +4419,7 @@ const httpServer = http.createServer(async (req, res) => {
     }
 
     const connId = runtimeTracker.beginRequest({ principal: requestPrincipal, userNote: requestUserNote, ip: clientIp, body });
+    recordClientPresence(requestClientId, requestPrincipal, body?.method === "initialize" ? "connect" : (body?.method || "connect"));
     const server = createMcpServer({
       principal: requestPrincipal,
       clientId: requestClientId,
@@ -3871,6 +4583,20 @@ if (IS_STDIO_MODE) {
         return { clients, activeLocks: resourceLocker.getLocks() };
       },
       releaseLock: (slot) => resourceLocker.forceRelease(slot),
+      getLiveSnapshot,
+      getHealthMatrix: buildHealthMatrix,
+      getTasksList: (limit) => listLiveTasks(limit),
+      cancelTask: (id) => cancelLiveTask(id),
+      getUpdateStatus,
+      checkUpdateNow: () => checkForUpdates({ force: true }),
+      snoozeUpdate: (hours) => snoozeUpdatePrompt(hours),
+      skipUpdate: (ver) => skipUpdateVersion(ver),
+      simulateUpdate: (ver, notes) => simulateUpdateForTest(ver, notes),
+      runSelfUpdate: () => performSelfUpdate(),
+      subscribeLive: (fn) => {
+        liveEventListeners.add(fn);
+        return () => liveEventListeners.delete(fn);
+      },
       tunnelModeOverride: String(process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE || "").trim().toLowerCase()
         || (process.argv.includes("--local") || process.argv.includes("--no-tunnel") ? "none" : ""),
       maskSecretPath

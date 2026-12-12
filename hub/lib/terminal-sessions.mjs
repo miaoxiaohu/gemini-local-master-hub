@@ -112,15 +112,19 @@ export function createTerminalSessionManager({
     const prevCursor = sess.readCursor;
     const bufStart = Math.max(0, sess.totalChars - sess.buffer.length);
     const offset = Math.max(prevCursor, bufStart);
-    const delta = sess.buffer.slice(Math.max(0, offset - bufStart));
-    sess.readCursor = sess.totalChars;
-    let out = redactText(delta);
-    let truncated = false;
-    if (out.length > maxChars) {
-      out = out.slice(-maxChars);
-      truncated = true;
-    }
-    return { output: out, truncated, droppedBeforeRead: bufStart > prevCursor };
+    const available = sess.buffer.slice(Math.max(0, offset - bufStart));
+    const truncated = available.length > maxChars;
+    const chunk = truncated ? available.slice(0, maxChars) : available;
+    sess.readCursor = offset + chunk.length;
+    const out = redactText(chunk);
+    const remainingChars = Math.max(0, sess.totalChars - sess.readCursor);
+    return {
+      output: out,
+      truncated,
+      hasMoreUnread: remainingChars > 0,
+      remainingChars,
+      droppedBeforeRead: bufStart > prevCursor
+    };
   }
 
   async function startSession({
@@ -312,7 +316,7 @@ export function createTerminalSessionManager({
       checkOutput();
     });
 
-    const { output, truncated } = sliceUnread(sess, maxChars);
+    const { output, truncated, hasMoreUnread, remainingChars } = sliceUnread(sess, maxChars);
     const timedOut = waitOutcome === "timeout";
     const matched = expectRe ? waitOutcome === "matched" : undefined;
     const ok = expectRe ? waitOutcome === "matched" : !timedOut;
@@ -326,6 +330,8 @@ export function createTerminalSessionManager({
       timedOut,
       waitReason: waitOutcome,
       truncated,
+      hasMoreUnread,
+      remainingChars,
       output
     };
   }
@@ -334,13 +340,15 @@ export function createTerminalSessionManager({
     const sess = sessions.get(id);
     if (!sess) throw new Error(`Terminal session not found: "${id}"`);
     touchIdle(sess);
-    const { output, truncated } = sliceUnread(sess, maxChars);
+    const { output, truncated, hasMoreUnread, remainingChars } = sliceUnread(sess, maxChars);
     return {
       ok: true,
       id: sess.id,
       alive: sess.alive,
       exitCode: sess.exitCode,
       truncated,
+      hasMoreUnread,
+      remainingChars,
       output
     };
   }

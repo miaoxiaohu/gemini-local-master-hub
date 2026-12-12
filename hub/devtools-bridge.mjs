@@ -393,9 +393,19 @@ async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, 
       const boundPageId = clientPageBindings.get(who);
       try {
         const selRes = await c.callTool({ name: "select_page", arguments: { pageId: boundPageId } }, undefined, { timeout: 8000 });
-        if (selRes?.isError) clientPageBindings.delete(who);
-      } catch {
+        if (selRes?.isError) {
+          clientPageBindings.delete(who);
+          return {
+            content: [{ type: "text", text: `[browser_devtools] Bound pageId ${boundPageId} for client "${who}" could not be re-selected (tab may have closed). Call list_pages / select_page to choose a valid tab before retrying.` }],
+            isError: true
+          };
+        }
+      } catch (err) {
         clientPageBindings.delete(who);
+        return {
+          content: [{ type: "text", text: `[browser_devtools] Failed to confirm bound pageId ${boundPageId} for client "${who}": ${err?.message || err}. Aborting to avoid acting on another client's tab.` }],
+          isError: true
+        };
       }
     }
     const res = await c.callTool(

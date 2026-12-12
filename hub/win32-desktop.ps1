@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet("list-windows", "capture", "bring-to-front", "click")]
+  [ValidateSet("list-windows", "capture", "bring-to-front", "click", "type-text", "hotkey", "scroll", "clipboard-read", "clipboard-write")]
   [string]$Action,
   [string]$App = "",
   [int]$TargetPid = 0,
@@ -10,9 +10,20 @@ param(
   [int]$MaxDimension = 0,
   [double]$X = 0,
   [double]$Y = 0,
+  [int]$HasPoint = 0,
   [ValidateSet("left", "right", "middle")]
   [string]$Button = "left",
-  [int]$Count = 1
+  [int]$Count = 1,
+  [string]$TextB64 = "",
+  [string]$Keys = "",
+  [ValidateSet("up", "down", "left", "right")]
+  [string]$Direction = "down",
+  [int]$Amount = 3,
+  [ValidateSet("line", "page")]
+  [string]$By = "line",
+  [int]$IncludeText = 1,
+  [string]$ImagePath = "",
+  [string]$FilePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,13 +35,16 @@ Add-Type -AssemblyName System.Windows.Forms
 $cs = @"
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 public static class HubWin32Desktop
 {
@@ -89,6 +103,60 @@ public static class HubWin32Desktop
 
     [DllImport("user32.dll")]
     private static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct INPUTUNION
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HARDWAREINPUT
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    private const uint INPUT_KEYBOARD = 1;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint MOUSEEVENTF_WHEEL = 0x0800;
+    private const uint MOUSEEVENTF_HWHEEL = 0x01000;
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDPIAware();
@@ -451,6 +519,314 @@ public static class HubWin32Desktop
 
         return new int[] { screenX, screenY };
     }
+
+    private static INPUT MakeKeyInput(ushort vk, ushort scan, uint flags)
+    {
+        INPUT inp = new INPUT();
+        inp.type = INPUT_KEYBOARD;
+        inp.u.ki = new KEYBDINPUT
+        {
+            wVk = vk,
+            wScan = scan,
+            dwFlags = flags,
+            time = 0,
+            dwExtraInfo = UIntPtr.Zero
+        };
+        return inp;
+    }
+
+    public static int TypeText(int pid, long windowId, bool hasPoint, double x, double y, string text)
+    {
+        if (hasPoint)
+        {
+            Click(pid, windowId, x, y, "left", 1);
+            Thread.Sleep(40);
+        }
+        else if (pid > 0 || windowId > 0)
+        {
+            BringToFront(pid, windowId);
+            Thread.Sleep(60);
+        }
+
+        string norm = (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+        if (norm.Length == 0) return 0;
+
+        List<INPUT> batch = new List<INPUT>(norm.Length * 2);
+        foreach (char ch in norm)
+        {
+            if (ch == '\n')
+            {
+                batch.Add(MakeKeyInput(0x0D, 0, 0));
+                batch.Add(MakeKeyInput(0x0D, 0, KEYEVENTF_KEYUP));
+            }
+            else if (ch == '\t')
+            {
+                batch.Add(MakeKeyInput(0x09, 0, 0));
+                batch.Add(MakeKeyInput(0x09, 0, KEYEVENTF_KEYUP));
+            }
+            else
+            {
+                batch.Add(MakeKeyInput(0, (ushort)ch, KEYEVENTF_UNICODE));
+                batch.Add(MakeKeyInput(0, (ushort)ch, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+        }
+        int cbSize = Marshal.SizeOf(typeof(INPUT));
+        int offset = 0;
+        const int chunk = 64;
+        while (offset < batch.Count)
+        {
+            int take = Math.Min(chunk, batch.Count - offset);
+            INPUT[] slice = batch.GetRange(offset, take).ToArray();
+            SendInput((uint)slice.Length, slice, cbSize);
+            offset += take;
+            if (offset < batch.Count) Thread.Sleep(10);
+        }
+        return norm.Length;
+    }
+
+    private static ushort MapVirtualKey(string raw, out bool isExtended)
+    {
+        isExtended = false;
+        string k = (raw ?? "").Trim().ToLowerInvariant();
+        if (k.Length == 1)
+        {
+            char c = k[0];
+            if (c >= 'a' && c <= 'z') return (ushort)('A' + (c - 'a'));
+            if (c >= '0' && c <= '9') return (ushort)c;
+            switch (c)
+            {
+                case '-': return 0xBD;
+                case '=': return 0xBB;
+                case '[': return 0xDB;
+                case ']': return 0xDD;
+                case '\\': return 0xDC;
+                case ';': return 0xBA;
+                case '\'': return 0xDE;
+                case ',': return 0xBC;
+                case '.': return 0xBE;
+                case '/': return 0xBF;
+                case (char)96: return 0xC0;
+            }
+        }
+        switch (k)
+        {
+            case "ctrl": case "control": case "lctrl": return 0x11;
+            case "alt": case "menu": case "option": return 0x12;
+            case "shift": case "lshift": return 0x10;
+            case "win": case "meta": case "cmd": case "command": case "super": case "lwin": isExtended = true; return 0x5B;
+            case "return": case "enter": return 0x0D;
+            case "escape": case "esc": return 0x1B;
+            case "tab": return 0x09;
+            case "space": case "spacebar": return 0x20;
+            case "backspace": case "back": return 0x08;
+            case "delete": case "del": isExtended = true; return 0x2E;
+            case "insert": case "ins": isExtended = true; return 0x2D;
+            case "up": case "arrowup": isExtended = true; return 0x26;
+            case "down": case "arrowdown": isExtended = true; return 0x28;
+            case "left": case "arrowleft": isExtended = true; return 0x25;
+            case "right": case "arrowright": isExtended = true; return 0x27;
+            case "home": isExtended = true; return 0x24;
+            case "end": isExtended = true; return 0x23;
+            case "pageup": case "pgup": case "page_up": isExtended = true; return 0x21;
+            case "pagedown": case "pgdn": case "page_down": isExtended = true; return 0x22;
+            case "capslock": case "caps": return 0x14;
+            case "printscreen": case "prtsc": return 0x2C;
+        }
+        if (k.StartsWith("f") && k.Length >= 2)
+        {
+            int fn;
+            if (int.TryParse(k.Substring(1), out fn) && fn >= 1 && fn <= 24)
+            {
+                return (ushort)(0x6F + fn);
+            }
+        }
+        throw new Exception("Unsupported key name for Win32 fallback: " + raw);
+    }
+
+    public static string[] SendHotkey(int pid, long windowId, string keysCsv)
+    {
+        if (pid > 0 || windowId > 0)
+        {
+            BringToFront(pid, windowId);
+            Thread.Sleep(60);
+        }
+        string[] parts = (keysCsv ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) throw new Exception("No keys provided for hotkey action");
+
+        List<ushort> vks = new List<ushort>();
+        List<bool> exts = new List<bool>();
+        List<string> cleaned = new List<string>();
+        foreach (string p in parts)
+        {
+            string t = p.Trim();
+            if (t.Length == 0) continue;
+            bool ext;
+            ushort vk = MapVirtualKey(t, out ext);
+            vks.Add(vk);
+            exts.Add(ext);
+            cleaned.Add(t);
+        }
+
+        int cbSize = Marshal.SizeOf(typeof(INPUT));
+        INPUT[] downs = new INPUT[vks.Count];
+        for (int i = 0; i < vks.Count; i++)
+        {
+            downs[i] = MakeKeyInput(vks[i], 0, exts[i] ? KEYEVENTF_EXTENDEDKEY : 0);
+        }
+        SendInput((uint)downs.Length, downs, cbSize);
+        Thread.Sleep(25);
+
+        INPUT[] ups = new INPUT[vks.Count];
+        for (int i = 0; i < vks.Count; i++)
+        {
+            int rev = vks.Count - 1 - i;
+            ups[i] = MakeKeyInput(vks[rev], 0, KEYEVENTF_KEYUP | (exts[rev] ? KEYEVENTF_EXTENDEDKEY : 0));
+        }
+        SendInput((uint)ups.Length, ups, cbSize);
+        return cleaned.ToArray();
+    }
+
+    public static int[] Scroll(int pid, long windowId, bool hasPoint, double x, double y, string direction, int amount, string by)
+    {
+        EnableDpiAwareness();
+        int screenX = (int)Math.Round(x);
+        int screenY = (int)Math.Round(y);
+        bool moveCursor = hasPoint;
+
+        if (pid > 0 || windowId > 0)
+        {
+            IntPtr hWnd = ResolveHwnd(pid, windowId);
+            if (hWnd == IntPtr.Zero)
+            {
+                throw new Exception("Target window not found for pid=" + pid + ", window_id=" + windowId);
+            }
+            if (IsIconic(hWnd))
+            {
+                ShowWindow(hWnd, SW_RESTORE);
+                Thread.Sleep(120);
+            }
+            SetForegroundWindow(hWnd);
+            Thread.Sleep(40);
+            RECT rect;
+            if (GetWindowRect(hWnd, out rect))
+            {
+                if (hasPoint)
+                {
+                    screenX = rect.Left + (int)Math.Round(x);
+                    screenY = rect.Top + (int)Math.Round(y);
+                }
+                else
+                {
+                    screenX = rect.Left + Math.Max(1, (rect.Right - rect.Left) / 2);
+                    screenY = rect.Top + Math.Max(1, (rect.Bottom - rect.Top) / 2);
+                    moveCursor = true;
+                }
+            }
+        }
+
+        if (moveCursor)
+        {
+            SetCursorPos(screenX, screenY);
+            Thread.Sleep(25);
+        }
+
+        string dir = (direction ?? "down").Trim().ToLowerInvariant();
+        int mult = string.Equals(by, "page", StringComparison.OrdinalIgnoreCase) ? 5 : 1;
+        int steps = Math.Max(1, Math.Min(250, amount * mult));
+        uint flag = (dir == "left" || dir == "right") ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+        int delta = (dir == "up" || dir == "right") ? 120 : -120;
+
+        for (int i = 0; i < steps; i++)
+        {
+            mouse_event(flag, 0, 0, unchecked((uint)delta), UIntPtr.Zero);
+            if (i + 1 < steps) Thread.Sleep(12);
+        }
+
+        return new int[] { screenX, screenY, steps };
+    }
+
+    private static T RunSta<T>(Func<T> fn)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            return fn();
+        }
+        T result = default(T);
+        Exception captured = null;
+        Thread t = new Thread(() =>
+        {
+            try { result = fn(); }
+            catch (Exception ex) { captured = ex; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        if (captured != null) throw captured;
+        return result;
+    }
+
+    public static Dictionary<string, object> ClipboardRead(bool includeText)
+    {
+        return RunSta(() =>
+        {
+            var res = new Dictionary<string, object>();
+            bool hasText = Clipboard.ContainsText();
+            bool hasImage = Clipboard.ContainsImage();
+            bool hasFiles = Clipboard.ContainsFileDropList();
+            res["has_text"] = hasText;
+            res["has_image"] = hasImage;
+            res["has_files"] = hasFiles;
+            if (includeText && hasText)
+            {
+                res["text"] = Clipboard.GetText(TextDataFormat.UnicodeText);
+            }
+            if (hasFiles)
+            {
+                StringCollection sc = Clipboard.GetFileDropList();
+                List<string> files = new List<string>();
+                if (sc != null)
+                {
+                    foreach (string s in sc) files.Add(s);
+                }
+                res["files"] = files;
+            }
+            return res;
+        });
+    }
+
+    public static string ClipboardWrite(string text, string imagePath, string filePath)
+    {
+        return RunSta(() =>
+        {
+            if (!string.IsNullOrEmpty(imagePath))
+            {
+                string full = Path.GetFullPath(imagePath);
+                if (!File.Exists(full)) throw new FileNotFoundException("image_path not found", full);
+                using (Image src = Image.FromFile(full))
+                using (Bitmap copy = new Bitmap(src))
+                {
+                    Clipboard.SetImage(copy);
+                }
+                return "image";
+            }
+            if (!string.IsNullOrEmpty(filePath))
+            {
+                string full = Path.GetFullPath(filePath);
+                if (!File.Exists(full) && !Directory.Exists(full)) throw new FileNotFoundException("file_path not found", full);
+                StringCollection sc = new StringCollection();
+                sc.Add(full);
+                Clipboard.SetFileDropList(sc);
+                return "file";
+            }
+            if (string.IsNullOrEmpty(text))
+            {
+                Clipboard.Clear();
+                return "cleared";
+            }
+            Clipboard.SetText(text, TextDataFormat.UnicodeText);
+            return "text";
+        });
+    }
 }
 "@
 
@@ -525,6 +901,69 @@ switch ($Action) {
       screenY = $pos[1]
       button = $Button
       count = $Count
+    }
+    $payload | ConvertTo-Json -Depth 4 -Compress
+  }
+  "type-text" {
+    $decodedText = ""
+    if ($TextB64) {
+      $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TextB64))
+    }
+    $charsTyped = [HubWin32Desktop]::TypeText($TargetPid, $WindowId, ($HasPoint -ne 0), $X, $Y, $decodedText)
+    $payload = [ordered]@{
+      ok = $true
+      backend = "win32-native-fallback"
+      charsTyped = $charsTyped
+    }
+    $payload | ConvertTo-Json -Depth 4 -Compress
+  }
+  "hotkey" {
+    $sentKeys = [HubWin32Desktop]::SendHotkey($TargetPid, $WindowId, $Keys)
+    $payload = [ordered]@{
+      ok = $true
+      backend = "win32-native-fallback"
+      keys = $sentKeys
+    }
+    $payload | ConvertTo-Json -Depth 4 -Compress
+  }
+  "scroll" {
+    $res = [HubWin32Desktop]::Scroll($TargetPid, $WindowId, ($HasPoint -ne 0), $X, $Y, $Direction, $Amount, $By)
+    $payload = [ordered]@{
+      ok = $true
+      backend = "win32-native-fallback"
+      direction = $Direction
+      amount = $Amount
+      by = $By
+      steps = $res[2]
+      screenX = $res[0]
+      screenY = $res[1]
+    }
+    $payload | ConvertTo-Json -Depth 4 -Compress
+  }
+  "clipboard-read" {
+    $clip = [HubWin32Desktop]::ClipboardRead($IncludeText -ne 0)
+    $payload = [ordered]@{
+      ok = $true
+      backend = "win32-native-fallback"
+      has_text = $clip["has_text"]
+      has_image = $clip["has_image"]
+      has_files = $clip["has_files"]
+    }
+    if ($clip.ContainsKey("text")) { $payload["text"] = $clip["text"] }
+    if ($clip.ContainsKey("files")) { $payload["files"] = $clip["files"] }
+    $payload | ConvertTo-Json -Depth 5 -Compress
+  }
+  "clipboard-write" {
+    $decodedText = ""
+    if ($TextB64) {
+      $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TextB64))
+    }
+    $kind = [HubWin32Desktop]::ClipboardWrite($decodedText, $ImagePath, $FilePath)
+    $payload = [ordered]@{
+      ok = $true
+      backend = "win32-native-fallback"
+      written = $kind
+      textLength = $decodedText.Length
     }
     $payload | ConvertTo-Json -Depth 4 -Compress
   }

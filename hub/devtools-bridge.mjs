@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -190,6 +191,59 @@ async function probeChromeDebugUrl(browserUrl, timeoutMs = 500) {
   return null;
 }
 
+function getChromeActivePortPath(channel = "stable") {
+  const ch = normalizeChromeChannel(channel) || "stable";
+  if (process.platform === "win32") {
+    const base = LOCAL_APPDATA || (HOME_DIR ? path.join(HOME_DIR, "AppData", "Local") : "");
+    const folder = ch === "canary" ? "Chrome SxS" : (ch === "beta" ? "Chrome Beta" : (ch === "dev" ? "Chrome Dev" : "Chrome"));
+    return base ? path.join(base, "Google", folder, "User Data", "DevToolsActivePort") : "";
+  }
+  if (process.platform === "darwin") {
+    const folder = ch === "canary" ? "Chrome Canary" : (ch === "beta" ? "Chrome Beta" : (ch === "dev" ? "Chrome Dev" : "Chrome"));
+    return HOME_DIR ? path.join(HOME_DIR, "Library", "Application Support", "Google", folder, "DevToolsActivePort") : "";
+  }
+  const folder = ch === "beta" ? "google-chrome-beta" : (ch === "dev" || ch === "canary" ? "google-chrome-unstable" : "google-chrome");
+  return HOME_DIR ? path.join(HOME_DIR, ".config", folder, "DevToolsActivePort") : "";
+}
+
+function testLoopbackPort(port, timeoutMs = 250) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return resolve(false);
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
+  });
+}
+
+async function probeAutoConnectReady(channel = "stable") {
+  const portFile = getChromeActivePortPath(channel);
+  if (!portFile || !fs.existsSync(portFile)) {
+    return { ready: false, reason: "DevToolsActivePort not found", portFile };
+  }
+  try {
+    const lines = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
+    const port = Number.parseInt(lines[0] || "", 10);
+    if (!Number.isInteger(port) || port <= 0) {
+      return { ready: false, reason: "Invalid port in DevToolsActivePort", portFile };
+    }
+    const listening = await testLoopbackPort(port, 300);
+    return listening
+      ? { ready: true, port, portFile }
+      : { ready: false, reason: `Port ${port} in DevToolsActivePort is not listening (Chrome may be closed)`, portFile };
+  } catch (err) {
+    return { ready: false, reason: err?.message || "Cannot read DevToolsActivePort", portFile };
+  }
+}
+
 async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
   const args = [configuredScript, "--no-usage-statistics"];
   if (!configuredPageIdRouting) {
@@ -221,9 +275,13 @@ async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
   }
 
   if (!forceIsolated && configuredAutoConnect) {
-    args.push("--autoConnect");
-    if (configuredChannel) args.push("--channel", configuredChannel);
-    return { args, attachMode: "autoConnect", attachedUrl: null };
+    const autoProbe = await probeAutoConnectReady(configuredChannel);
+    if (autoProbe.ready || !configuredFallbackToLaunch) {
+      args.push("--autoConnect");
+      if (configuredChannel) args.push("--channel", configuredChannel);
+      return { args, attachMode: "autoConnect", attachedUrl: autoProbe.ready ? `http://127.0.0.1:${autoProbe.port}` : null };
+    }
+    console.error(`[devtools-bridge] Daily Chrome autoConnect not ready (${autoProbe.reason}); falling back to dedicated Chrome profile.`);
   }
 
   const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath);

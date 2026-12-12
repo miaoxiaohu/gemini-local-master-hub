@@ -66,13 +66,22 @@ export function formatLocalTimestamp(date = new Date()) {
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
+export function stripPowershellClixml(text) {
+  const raw = String(text || "");
+  if (!raw || !/CLIXML|<Objs\b/i.test(raw)) return raw;
+  return raw
+    .replace(/(?:^|\r?\n)#<\s*CLIXML\s*(?:\r?\n)?/gi, "\n")
+    .replace(/<Objs\b[^>]*>[\s\S]*?<\/Objs>\s*/gi, "")
+    .replace(/^\r?\n+/, "");
+}
+
 export function buildPowershellInvocation(command, { tmpDir, prefix = "hub_ps" } = {}) {
   const utf8Prefix = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n$ProgressPreference = 'SilentlyContinue'\r\n";
   const wrapped = utf8Prefix + String(command || "");
   const encoded = Buffer.from(wrapped, "utf16le").toString("base64");
   if (encoded.length <= 28000) {
     return {
-      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", encoded],
       tmpFile: null,
       mode: "encoded",
       cleanup: () => {}
@@ -85,7 +94,7 @@ export function buildPowershellInvocation(command, { tmpDir, prefix = "hub_ps" }
   const bomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(wrapped, "utf8")]);
   fs.writeFileSync(tmpFile, bomBuf);
   return {
-    args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmpFile],
+    args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", tmpFile],
     tmpFile,
     mode: "file",
     cleanup: () => {

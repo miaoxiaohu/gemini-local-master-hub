@@ -7,6 +7,7 @@ import test from "node:test";
 import { loadCustomConsoleHtml } from "../hub/custom-ui/custom-console-hook.mjs";
 import { createRuntimeTracker } from "../hub/custom-ui/runtime-tracker.mjs";
 import { startAdminConsole } from "../hub/admin-console.mjs";
+import { buildPowershellInvocation, stripPowershellClixml } from "../hub/lib/exec-utils.mjs";
 
 const REPO_DIR = path.resolve(import.meta.dirname, "..");
 const ADMIN_CONSOLE_PATH = path.join(REPO_DIR, "hub", "admin-console.mjs");
@@ -253,5 +254,28 @@ test("win32-desktop fallback parity: actions and parameter flags match win32-des
     assert.equal(parsed.ok, true);
     assert.equal(parsed.backend, "win32-native-fallback");
     assert.ok(Array.isArray(parsed.windows));
+
+    const clipRaw = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "clipboard-read", "-IncludeText", "0"],
+      { encoding: "utf8", timeout: 15000 }
+    );
+    const clip = JSON.parse(clipRaw.trim());
+    assert.equal(clip.ok, true);
+    assert.equal(clip.backend, "win32-native-fallback");
+    assert.equal(typeof clip.has_text, "boolean");
+    assert.equal(typeof clip.has_image, "boolean");
+    assert.equal(typeof clip.has_files, "boolean");
   }
+});
+
+test("exec-utils: PowerShell invocation uses Text output and strips CLIXML noise", () => {
+  const inv = buildPowershellInvocation("Write-Host 'hello'");
+  assert.ok(inv.args.includes("-OutputFormat"));
+  assert.ok(inv.args.includes("Text"));
+  inv.cleanup();
+
+  const clixmlSample = '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="information"><ToString>hi</ToString></Obj></Objs>\r\nreal error line';
+  assert.equal(stripPowershellClixml(clixmlSample), "real error line");
+  assert.equal(stripPowershellClixml("plain stderr"), "plain stderr");
 });

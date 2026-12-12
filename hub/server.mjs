@@ -69,7 +69,7 @@ import { registerSystemTools } from "./tools/system-tools.mjs";
 import { registerAgentTaskTools } from "./tools/agent-task-tools.mjs";
 import { registerPipelineTools } from "./tools/pipeline-tools.mjs";
 import { registerTerminalTools } from "./tools/terminal-tools.mjs";
-import { execPowershellAsync, atomicWriteFilePreserveMode, readAndVerifyEditBackup } from "./lib/exec-utils.mjs";
+import { execPowershellAsync, atomicWriteFilePreserveMode, readAndVerifyEditBackup, stripPowershellClixml } from "./lib/exec-utils.mjs";
 import { createTerminalSessionManager } from "./lib/terminal-sessions.mjs";
 import {
   suggestClosestTools,
@@ -375,9 +375,11 @@ configureDevtoolsBridge({
   wsEndpoint: config.chromeDevtoolsWsEndpoint || "",
   autoConnect: Boolean(config.chromeDevtoolsAutoConnect),
   channel: config.chromeDevtoolsChannel || "",
+  executablePath: config.chromeDevtoolsExecutablePath || "",
   fallbackToLaunch: config.chromeDevtoolsFallbackToLaunch !== false,
   userDataDir: config.chromeDevtoolsUserDataDir || "",
-  isolated: Boolean(config.chromeDevtoolsIsolated)
+  isolated: Boolean(config.chromeDevtoolsIsolated),
+  pageIdRouting: Boolean(config.chromeDevtoolsPageIdRouting)
 });
 function getDefaultWorkspace() {
   return config.defaultWorkspaceDir || (config.allowedRoots?.[0]) || USER_HOME || process.cwd();
@@ -1055,17 +1057,23 @@ function buildHealthMatrix() {
     },
     {
       id: "cua",
-      name: "桌面自动化桥 (CUA)",
-      status: cuaStatus.attachedSocket ? "ok" : (cuaPathOk ? "ok" : "warn"),
-      detail: cuaStatus.attachedSocket ? "已附着运行中" : (cuaPathOk ? "驱动就绪 (按需拉起)" : "未检测到 cua-driver"),
-      reason: cuaPathOk ? config.cuaDriverPath : "config.json -> cuaDriverPath 未配置或文件不存在，desktop_* 工具将降级/报错"
+      name: "桌面自动化桥 (CUA / Win32)",
+      status: cuaStatus.attachedSocket ? "ok" : (cuaPathOk ? "ok" : (canUseWin32DesktopFallback() ? "ok" : "warn")),
+      detail: cuaStatus.attachedSocket ? "CUA 已附着运行中" : (cuaPathOk ? "CUA 驱动就绪 (按需拉起)" : (canUseWin32DesktopFallback() ? "Win32 原生回退已就绪" : "未检测到 cua-driver")),
+      reason: cuaPathOk ? config.cuaDriverPath : (canUseWin32DesktopFallback() ? "已启用 win32-desktop.ps1 原生回退（窗口/截图/点击/键鼠/剪贴板/OCR 可用；如需 UIA 控件树可安装 cua-driver）" : "config.json -> cuaDriverPath 未配置或文件不存在，desktop_* 工具将降级/报错")
     },
     {
       id: "devtools",
       name: "浏览器 DevTools 桥",
-      status: devtoolsStatus?.connected ? "ok" : "off",
-      detail: devtoolsStatus?.connected ? `已连接 (${devtoolsStatus.browserUrl || "CDP"})` : "按需连接 (待机)",
-      reason: devtoolsStatus?.lastError ? `上次连接异常: ${devtoolsStatus.lastError}` : "首次调用 browser_devtools 时自动探测本机 Chrome/Edge 调试端口"
+      status: devtoolsStatus?.connected ? "ok" : (devtoolsStatus?.chromeExists ? "ok" : "off"),
+      detail: devtoolsStatus?.connected
+        ? `已连接 (${devtoolsStatus.attachMode || "CDP"}${devtoolsStatus.attachedUrl ? ` · ${devtoolsStatus.attachedUrl}` : ""})`
+        : (devtoolsStatus?.configuredAutoConnect ? "按需连接 (优先日常 Chrome)" : "按需连接 (待机)"),
+      reason: devtoolsStatus?.lastError
+        ? `上次连接异常: ${devtoolsStatus.lastError}`
+        : (devtoolsStatus?.configuredAutoConnect
+          ? "已开启 autoConnect：日常 Chrome 开启远程调试时直接接入，未开时自动回退独立窗口"
+          : "首次调用 browser_devtools 时自动探测本机 Chrome/Edge 调试端口")
     },
     {
       id: "python",
@@ -1135,8 +1143,12 @@ function buildHealthMatrix() {
         status = "warn";
         reason = `已加载，但当前策略 (${secProfile}${config.disableShell ? "/disableShell" : ""}) 已拦截命令执行`;
       } else if (g === "desktop" && !cuaPathOk) {
-        status = "warn";
-        reason = "已加载，但未找到 cua-driver（桌面点击类工具不可用）";
+        if (canUseWin32DesktopFallback()) {
+          reason = "已加载（Win32 原生回退就绪：窗口/截图/点击/键鼠/剪贴板/OCR）";
+        } else {
+          status = "warn";
+          reason = "已加载，但未找到 cua-driver（桌面点击类工具不可用）";
+        }
       } else if (g === "cocos" && !cocosOk) {
         status = "warn";
         reason = "已加载，但未配置 CocosCreator 路径";
@@ -2210,13 +2222,14 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
         }
         finalStdout = `${stdoutHead}\n... [${Math.max(0, omitted)} chars omitted from middle (total ${stdoutTotal})${spillNote}] ...\n${stdout}`;
       }
+      const finalStderr = IS_WIN ? stripPowershellClixml(stderr) : stderr;
       resolve({
         exitCode: timedOut ? 124 : (exitCode ?? (spawnErr ? 1 : 0)),
         timedOut,
         ...(timedOut ? { cleanupConfirmed: Boolean(cleanupConfirmed) } : {}),
         isError: timedOut || Boolean(spawnErr) || (exitCode !== 0),
         stdout: finalStdout,
-        stderr,
+        stderr: finalStderr,
         ...(spillPath ? { spillPath, spillComplete: !spillTruncated && !spillWriteError } : {})
       });
     };

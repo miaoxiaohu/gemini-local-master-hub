@@ -14,6 +14,7 @@ hub/start-hub-tray.vbs
 hub/hub-daemon.lock
 hub/checkpoints/
 hub/client-sync-state.json
+hub/.studio-auto-open.json
 *.secret
 *.env
 .env*

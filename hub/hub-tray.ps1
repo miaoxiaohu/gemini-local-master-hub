@@ -1,4 +1,5 @@
 ﻿#requires -Version 5.1
+# Fallback PowerShell tray script; primary Windows tray binary is GeminiHubTray.exe (built from GeminiHubTray.cs).
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -7,6 +8,19 @@ $ProjectRoot = Split-Path -Parent $HubDir
 $TaskName = "GeminiLocalMasterHub"
 $McpPort = 28790
 $AdminPort = 28791
+$cfgFile = Join-Path $HubDir "config.json"
+if (Test-Path -LiteralPath $cfgFile) {
+    try {
+        $cfgObj = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($cfgObj.port -and [int]$cfgObj.port -ge 1 -and [int]$cfgObj.port -le 65535) {
+            $McpPort = [int]$cfgObj.port
+            $AdminPort = if ($McpPort -lt 65535) { $McpPort + 1 } else { $McpPort }
+        }
+        if ($cfgObj.adminPort -and [int]$cfgObj.adminPort -ge 1 -and [int]$cfgObj.adminPort -le 65535) {
+            $AdminPort = [int]$cfgObj.adminPort
+        }
+    } catch {}
+}
 $LogFile = Join-Path $HubDir "hub-daemon.log"
 $AdminUrl = "http://127.0.0.1:$AdminPort"
 $HealthUrl = "http://127.0.0.1:$McpPort/health"
@@ -48,41 +62,42 @@ function New-StatusBadgeIcon {
         [string]$PngPath,
         [System.Drawing.Color]$BadgeColor
     )
-    $bmp = New-Object System.Drawing.Bitmap(32, 32, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $bmp = New-Object System.Drawing.Bitmap(64, 64, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
     $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.Clear([System.Drawing.Color]::Transparent)
 
     $drewBase = $false
-    if ($IcoPath -and (Test-Path -LiteralPath $IcoPath)) {
-        try {
-            $baseIcon = New-Object System.Drawing.Icon($IcoPath, 32, 32)
-            $g.DrawIcon($baseIcon, (New-Object System.Drawing.Rectangle(0, 0, 32, 32)))
-            $baseIcon.Dispose()
-            $drewBase = $true
-        } catch {
-            $drewBase = $false
-        }
-    }
-    if (-not $drewBase -and $PngPath -and (Test-Path -LiteralPath $PngPath)) {
+    if ($PngPath -and (Test-Path -LiteralPath $PngPath)) {
         try {
             $baseImg = [System.Drawing.Image]::FromFile($PngPath)
-            $g.DrawImage($baseImg, 0, 0, 32, 32)
+            $g.DrawImage($baseImg, 0, 0, 64, 64)
             $baseImg.Dispose()
             $drewBase = $true
         } catch {
             $drewBase = $false
         }
     }
+    if (-not $drewBase -and $IcoPath -and (Test-Path -LiteralPath $IcoPath)) {
+        try {
+            $baseIcon = New-Object System.Drawing.Icon($IcoPath, 64, 64)
+            $g.DrawIcon($baseIcon, (New-Object System.Drawing.Rectangle(0, 0, 64, 64)))
+            $baseIcon.Dispose()
+            $drewBase = $true
+        } catch {
+            $drewBase = $false
+        }
+    }
     if (-not $drewBase) {
-        $g.DrawIcon([System.Drawing.SystemIcons]::Application, (New-Object System.Drawing.Rectangle(0, 0, 32, 32)))
+        $g.DrawIcon([System.Drawing.SystemIcons]::Application, (New-Object System.Drawing.Rectangle(0, 0, 64, 64)))
     }
 
     $borderBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(245, 255, 255, 255))
     $dotBrush = New-Object System.Drawing.SolidBrush($BadgeColor)
-    $g.FillEllipse($borderBrush, 18, 18, 13, 13)
-    $g.FillEllipse($dotBrush, 20, 20, 9, 9)
+    $g.FillEllipse($borderBrush, 41, 41, 21, 21)
+    $g.FillEllipse($dotBrush, 44, 44, 15, 15)
     $borderBrush.Dispose()
     $dotBrush.Dispose()
     $g.Dispose()
@@ -99,6 +114,7 @@ function New-StatusBadgeIcon {
 function Test-LocalPort {
     param([int]$Port, [int]$TimeoutMs = 150)
     $client = $null
+    $ar = $null
     try {
         $client = New-Object System.Net.Sockets.TcpClient
         $ar = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
@@ -109,6 +125,9 @@ function Test-LocalPort {
     } catch {
         return $false
     } finally {
+        if ($ar -and $ar.AsyncWaitHandle) {
+            try { $ar.AsyncWaitHandle.Close() } catch {}
+        }
         if ($client) {
             try { $client.Close() } catch {}
         }
@@ -176,7 +195,7 @@ $itemStart = $menu.Items.Add("启动服务")
 $itemStop = $menu.Items.Add("停止服务")
 $itemRestart = $menu.Items.Add("重启服务")
 [void]$menu.Items.Add("-")
-$itemOpenAdmin = $menu.Items.Add("打开管理面板 (:28791)")
+$itemOpenAdmin = $menu.Items.Add("打开管理面板 (:$AdminPort)")
 $itemDetails = $menu.Items.Add("查看详细状态")
 $itemLog = $menu.Items.Add("查看运行日志")
 [void]$menu.Items.Add("-")
@@ -271,12 +290,20 @@ function Stop-HubService {
         try {
             $nodeProcs = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
                 $_.CommandLine -and (
+                    $_.CommandLine -like "*$HubDir*run-all.mjs*" -or
+                    $_.CommandLine -like "*$HubDir*server.mjs*" -or
                     $_.CommandLine -like "*gemini-local-master-hub*run-all.mjs*" -or
                     $_.CommandLine -like "*gemini-local-master-hub*server.mjs*"
                 )
             }
             foreach ($np in $nodeProcs) {
                 [void]$pidsToKill.Add([int]$np.ProcessId)
+            }
+            $cmdProcs = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue | Where-Object {
+                $_.CommandLine -and ($_.CommandLine -like "*start-hub-daemon.cmd*")
+            }
+            foreach ($cp in $cmdProcs) {
+                [void]$pidsToKill.Add([int]$cp.ProcessId)
             }
             $wscriptProcs = Get-CimInstance Win32_Process -Filter "Name='wscript.exe'" -ErrorAction SilentlyContinue | Where-Object {
                 $_.CommandLine -and ($_.CommandLine -like "*start-hub-daemon.vbs*")
@@ -297,8 +324,18 @@ function Stop-HubService {
             }
             Wait-Pump -Milliseconds 180
         }
-        Update-TrayState
-        $notifyIcon.ShowBalloonTip(2500, "Gemini Local Master Hub", "服务已停止", [System.Windows.Forms.ToolTipIcon]::Info)
+        $stillRunning = (Test-LocalPort -Port $McpPort -TimeoutMs 100) -or (Test-LocalPort -Port $AdminPort -TimeoutMs 100)
+        if (-not $stillRunning) {
+            try {
+                $lockFile = Join-Path $HubDir "hub-daemon.lock"
+                if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
+            } catch {}
+            Update-TrayState
+            $notifyIcon.ShowBalloonTip(2500, "Gemini Local Master Hub", "服务已停止", [System.Windows.Forms.ToolTipIcon]::Info)
+        } else {
+            Update-TrayState
+            $notifyIcon.ShowBalloonTip(3500, "Gemini Local Master Hub", "部分进程可能仍在监听端口，请检查日志或任务管理器", [System.Windows.Forms.ToolTipIcon]::Warning)
+        }
     } catch {
         [System.Windows.Forms.MessageBox]::Show("停止失败: $($_.Exception.Message)", "Gemini Local Master Hub", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     } finally {

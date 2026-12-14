@@ -134,7 +134,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
     try {
       if (!fs.existsSync(auditFile)) return;
       const stat = fs.statSync(auditFile);
-      const maxBytes = 4 * 1024 * 1024;
+      const maxBytes = 8 * 1024 * 1024;
       const startPos = Math.max(0, stat.size - maxBytes);
       const len = stat.size - startPos;
       if (len <= 0) return;
@@ -158,6 +158,7 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
         try { rec = JSON.parse(line); } catch { continue; }
         const tsMs = Date.parse(rec.ts || "");
         if (!Number.isFinite(tsMs) || tsMs < minCutoff || tsMs > nowMs + 60_000) continue;
+        if (!rec.tool) continue;
         // Skip system/lifecycle audit entries without an authenticated caller principal
         const rawPrincipal = String(rec.principal || rec.clientId || "").trim();
         if (!rawPrincipal) continue;
@@ -309,9 +310,11 @@ export function createRuntimeTracker({ dataDir = "", getOAuthStatus = null } = {
     } else if (!userNote && hydratedBareLabels.has(userLabel)) {
       hydratedBareLabels.delete(userLabel);
     }
-    incrementSeries(realtimeBuckets, userLabel, nowMs, RT_BUCKET_MS, RT_POINTS, nowMs);
-    incrementSeries(hourlyBuckets, userLabel, nowMs, HR_BUCKET_MS, HR_POINTS, nowMs);
-    incrementTodaySeries(userLabel, nowMs, nowMs);
+    if (rpcMethod === "tools/call") {
+      incrementSeries(realtimeBuckets, userLabel, nowMs, RT_BUCKET_MS, RT_POINTS, nowMs);
+      incrementSeries(hourlyBuckets, userLabel, nowMs, HR_BUCKET_MS, HR_POINTS, nowMs);
+      incrementTodaySeries(userLabel, nowMs, nowMs);
+    }
     activeConnections.set(connId, {
       id: connId,
       principal,

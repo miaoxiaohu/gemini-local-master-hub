@@ -16,6 +16,7 @@ param(
   [int]$Count = 1,
   [string]$TextB64 = "",
   [string]$Keys = "",
+  [string]$KeysB64 = "",
   [ValidateSet("up", "down", "left", "right")]
   [string]$Direction = "down",
   [int]$Amount = 3,
@@ -346,6 +347,8 @@ public static class HubWin32Desktop
         EnableDpiAwareness();
         Bitmap raw = null;
         Bitmap finalBmp = null;
+        int originX = 0;
+        int originY = 0;
         try
         {
             if (pid > 0 || windowId > 0)
@@ -365,6 +368,8 @@ public static class HubWin32Desktop
                 {
                     throw new Exception("GetWindowRect failed for window_id=" + hWnd.ToInt64());
                 }
+                originX = rect.Left;
+                originY = rect.Top;
                 int w = Math.Max(1, rect.Right - rect.Left);
                 int h = Math.Max(1, rect.Bottom - rect.Top);
                 raw = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -399,14 +404,17 @@ public static class HubWin32Desktop
             }
             else
             {
-                int w = Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
-                int h = Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+                Rectangle vs = SystemInformation.VirtualScreen;
+                int w = vs.Width > 0 ? vs.Width : Math.Max(1, GetSystemMetrics(SM_CXSCREEN));
+                int h = vs.Height > 0 ? vs.Height : Math.Max(1, GetSystemMetrics(SM_CYSCREEN));
+                originX = vs.Width > 0 ? vs.Left : 0;
+                originY = vs.Height > 0 ? vs.Top : 0;
                 raw = new Bitmap(w, h, PixelFormat.Format32bppArgb);
                 try
                 {
                     using (Graphics g = Graphics.FromImage(raw))
                     {
-                        g.CopyFromScreen(0, 0, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                        g.CopyFromScreen(originX, originY, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
                     }
                 }
                 catch (System.ComponentModel.Win32Exception ex)
@@ -439,7 +447,7 @@ public static class HubWin32Desktop
                 raw.Save(outPath, ImageFormat.Png);
             }
 
-            return new int[] { outW, outH, origW, origH };
+            return new int[] { outW, outH, origW, origH, originX, originY };
         }
         finally
         {
@@ -576,6 +584,15 @@ public static class HubWin32Desktop
         while (offset < batch.Count)
         {
             int take = Math.Min(chunk, batch.Count - offset);
+            if (offset + take < batch.Count && take >= 2)
+            {
+                INPUT lastDown = batch[offset + take - 2];
+                if ((lastDown.u.ki.dwFlags & KEYEVENTF_UNICODE) != 0 && char.IsHighSurrogate((char)lastDown.u.ki.wScan))
+                {
+                    if (take > 2) take -= 2;
+                    else if (offset + take + 2 <= batch.Count) take += 2;
+                }
+            }
             INPUT[] slice = batch.GetRange(offset, take).ToArray();
             SendInput((uint)slice.Length, slice, cbSize);
             offset += take;
@@ -643,22 +660,21 @@ public static class HubWin32Desktop
         throw new Exception("Unsupported key name for Win32 fallback: " + raw);
     }
 
-    public static string[] SendHotkey(int pid, long windowId, string keysCsv)
+    public static string[] SendHotkeyArray(int pid, long windowId, string[] parts)
     {
         if (pid > 0 || windowId > 0)
         {
             BringToFront(pid, windowId);
             Thread.Sleep(60);
         }
-        string[] parts = (keysCsv ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) throw new Exception("No keys provided for hotkey action");
+        if (parts == null || parts.Length == 0) throw new Exception("No keys provided for hotkey action");
 
         List<ushort> vks = new List<ushort>();
         List<bool> exts = new List<bool>();
         List<string> cleaned = new List<string>();
         foreach (string p in parts)
         {
-            string t = p.Trim();
+            string t = (p ?? "").Trim();
             if (t.Length == 0) continue;
             bool ext;
             ushort vk = MapVirtualKey(t, out ext);
@@ -666,6 +682,7 @@ public static class HubWin32Desktop
             exts.Add(ext);
             cleaned.Add(t);
         }
+        if (vks.Count == 0) throw new Exception("No keys provided for hotkey action");
 
         int cbSize = Marshal.SizeOf(typeof(INPUT));
         INPUT[] downs = new INPUT[vks.Count];
@@ -684,6 +701,12 @@ public static class HubWin32Desktop
         }
         SendInput((uint)ups.Length, ups, cbSize);
         return cleaned.ToArray();
+    }
+
+    public static string[] SendHotkey(int pid, long windowId, string keysCsv)
+    {
+        string[] parts = (keysCsv ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+        return SendHotkeyArray(pid, windowId, parts);
     }
 
     public static int[] Scroll(int pid, long windowId, bool hasPoint, double x, double y, string direction, int amount, string by)
@@ -830,7 +853,47 @@ public static class HubWin32Desktop
 }
 "@
 
-Add-Type -TypeDefinition $cs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cs))
+  $csHash = ([System.BitConverter]::ToString($hashBytes) -replace "-", "").Substring(0, 16).ToLowerInvariant()
+} finally {
+  $sha.Dispose()
+}
+$dllPath = Join-Path ([System.IO.Path]::GetTempPath()) ("gmh_win32_desktop_" + $csHash + ".dll")
+$loaded = $false
+if (Test-Path -LiteralPath $dllPath) {
+  try {
+    Add-Type -Path $dllPath
+    $loaded = $true
+  } catch {
+    $loaded = $false
+  }
+}
+if (-not $loaded) {
+  $tmpDll = $dllPath + "." + $PID + ".tmp.dll"
+  try {
+    Add-Type -TypeDefinition $cs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms") -OutputAssembly $tmpDll -OutputType Library
+    try {
+      if (-not (Test-Path -LiteralPath $dllPath)) {
+        Move-Item -LiteralPath $tmpDll -Destination $dllPath -ErrorAction Stop
+      } else {
+        Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+      Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $dllPath) {
+      Add-Type -Path $dllPath
+      $loaded = $true
+    }
+  } catch {
+    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+  }
+}
+if (-not $loaded) {
+  Add-Type -TypeDefinition $cs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+}
 
 switch ($Action) {
   "list-windows" {
@@ -879,6 +942,8 @@ switch ($Action) {
       height = $dims[1]
       originalWidth = $dims[2]
       originalHeight = $dims[3]
+      originX = $dims[4]
+      originY = $dims[5]
     }
     $payload | ConvertTo-Json -Depth 4 -Compress
   }
@@ -918,7 +983,15 @@ switch ($Action) {
     $payload | ConvertTo-Json -Depth 4 -Compress
   }
   "hotkey" {
-    $sentKeys = [HubWin32Desktop]::SendHotkey($TargetPid, $WindowId, $Keys)
+    if ($KeysB64) {
+      $keysJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($KeysB64))
+      $parsedKeys = @($keysJson | ConvertFrom-Json)
+      [string[]]$keyArr = @()
+      foreach ($k in $parsedKeys) { $keyArr += [string]$k }
+      $sentKeys = [HubWin32Desktop]::SendHotkeyArray($TargetPid, $WindowId, $keyArr)
+    } else {
+      $sentKeys = [HubWin32Desktop]::SendHotkey($TargetPid, $WindowId, $Keys)
+    }
     $payload = [ordered]@{
       ok = $true
       backend = "win32-native-fallback"

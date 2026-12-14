@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -80,14 +81,22 @@ export function registerDesktopTools(server, ctx) {
     async ({ max_image_dimension }) => {
       audit("desktop_get_desktop_state", { max_image_dimension });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
+        const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
         try {
-          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${Date.now()}.png`);
           const psArgs = ["-Action", "capture", "-OutPath", outFile];
           if (max_image_dimension > 0) psArgs.push("-MaxDimension", String(max_image_dimension));
           const info = await runWin32DesktopFallback(psArgs, 20000);
-          return { content: [{ type: "text", text: JSON.stringify({ ...info, imagePath: outFile, backend: "win32-fallback" }, null, 2) }] };
+          const b64 = fs.readFileSync(outFile).toString("base64");
+          return {
+            content: [
+              { type: "image", data: b64, mimeType: "image/png" },
+              { type: "text", text: JSON.stringify(info, null, 2) }
+            ]
+          };
         } catch (err) {
           return { content: [{ type: "text", text: `[desktop_get_desktop_state win32 fallback error] ${err?.message || err}` }], isError: true };
+        } finally {
+          try { fs.rmSync(outFile, { force: true }); } catch {}
         }
       }
       return await callCuaTool("get_desktop_state", { max_image_dimension });
@@ -207,7 +216,8 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_hotkey", { keys, ...rest });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback() && !rest.element_token) {
         try {
-          const psArgs = ["-Action", "hotkey", "-Keys", keys.map((k) => String(k).trim()).filter(Boolean).join(",")];
+          const cleanKeys = keys.map((k) => String(k).trim()).filter(Boolean);
+          const psArgs = ["-Action", "hotkey", "-KeysB64", Buffer.from(JSON.stringify(cleanKeys), "utf8").toString("base64")];
           if (rest.scope !== "desktop") {
             if (rest.pid) psArgs.push("-TargetPid", String(rest.pid));
             if (rest.window_id) psArgs.push("-WindowId", String(rest.window_id));

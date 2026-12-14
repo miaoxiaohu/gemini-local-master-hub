@@ -2213,7 +2213,8 @@ export function startAdminConsole({
           writeJson(res, 200, { ok: true, current: "", parent: "", dirs: drives });
           return;
         }
-        const resolved = path.resolve(reqDir || "/");
+        const normalizedDir = (process.platform === "win32" && /^[a-zA-Z]:$/.test(reqDir)) ? `${reqDir}\\` : reqDir;
+        const resolved = path.resolve(normalizedDir || "/");
         try {
           const entries = fs.readdirSync(resolved, { withFileTypes: true })
             .filter((e) => e.isDirectory())
@@ -2224,7 +2225,8 @@ export function startAdminConsole({
           const parent = process.platform === "win32" && isRoot ? "" : (isRoot ? "" : path.dirname(resolved));
           writeJson(res, 200, { ok: true, current: resolved, parent, dirs: entries });
         } catch (err) {
-          writeJson(res, 400, { ok: false, error: err?.message || "Cannot read directory" });
+          console.error("[admin-console] /api/fs-dirs failed:", err?.code || "ERR");
+          writeJson(res, 400, { ok: false, error: "Cannot read directory (not found or permission denied)" });
         }
         return;
       }

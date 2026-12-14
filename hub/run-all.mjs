@@ -514,18 +514,58 @@ function killTree(child) {
 
 let daemonLockOwned = false;
 
-function isPidAlive(pid) {
+function isDaemonProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  let aliveOrDenied = false;
+  let denied = false;
   try {
     process.kill(pid, 0);
-    return true;
+    aliveOrDenied = true;
   } catch (err) {
-    return err?.code === "EPERM";
+    if (err?.code === "EPERM") {
+      aliveOrDenied = true;
+      denied = true;
+    } else {
+      return false;
+    }
   }
+  if (!aliveOrDenied) return false;
+  if (IS_WIN) {
+    try {
+      const r = spawnSync("tasklist.exe", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 3000
+      });
+      if (r.status === 0 && r.stdout) {
+        const out = r.stdout.trim();
+        if (!out || /^INFO:/i.test(out)) return false;
+        return /^"node\.exe"/i.test(out);
+      }
+    } catch {}
+    return !denied;
+  }
+  try {
+    const procCmd = `/proc/${pid}/cmdline`;
+    if (fs.existsSync(procCmd)) {
+      const cmdline = fs.readFileSync(procCmd, "utf8");
+      return /node/i.test(cmdline);
+    }
+    const r = spawnSync("ps", ["-p", String(pid), "-o", "comm="], {
+      encoding: "utf8",
+      timeout: 2000
+    });
+    if (r.status === 0) {
+      const comm = String(r.stdout || "").trim();
+      if (!comm) return false;
+      return /node/i.test(comm);
+    }
+  } catch {}
+  return !denied;
 }
 
 function acquireDaemonLock() {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const payload = JSON.stringify({
         pid: process.pid,
@@ -537,20 +577,24 @@ function acquireDaemonLock() {
       daemonLockOwned = true;
       return true;
     } catch (err) {
-      if (err?.code !== "EEXIST") return true;
+      if (err?.code !== "EEXIST") {
+        console.error(`[hub-daemon] Failed to acquire daemon lock (${err?.code || "ERR"}): ${err?.message || err}`);
+        return false;
+      }
       let existingPid = 0;
       try {
         const raw = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
         existingPid = Number(raw?.pid || 0);
       } catch {}
-      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+      if (existingPid && existingPid !== process.pid && isDaemonProcessAlive(existingPid)) {
         console.log(`[hub-daemon] Another daemon instance is already running (pid=${existingPid}). Exiting cleanly.`);
         return false;
       }
       try { fs.rmSync(LOCK_FILE, { force: true }); } catch {}
     }
   }
-  return true;
+  console.error("[hub-daemon] Unable to acquire daemon lock after retries; another startup is in progress. Exiting.");
+  return false;
 }
 
 function releaseDaemonLock() {
@@ -570,7 +614,8 @@ function releaseDaemonLock() {
 
 async function isHubAlreadyHealthy() {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
+    const healthHost = (cfg.host && cfg.host !== "0.0.0.0" && cfg.host !== "::") ? cfg.host : "127.0.0.1";
+    const res = await fetch(`http://${healthHost}:${port}/health`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return false;
     const data = await res.json();
     return Boolean(data?.ok && data?.service === "gemini-local-master-hub");

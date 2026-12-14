@@ -13,21 +13,35 @@ const DEFAULT_USER_DATA_DIR = path.join(HOME_DIR || os.tmpdir(), ".cache", "gemi
 
 function getDevtoolsScriptCandidates() {
   const list = [];
+  const pushPkgCandidates = (baseNodeModulesDir) => {
+    if (!baseNodeModulesDir) return;
+    list.push(
+      path.join(baseNodeModulesDir, "chrome-devtools-mcp", "build", "src", "index.js"),
+      path.join(baseNodeModulesDir, "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
+    );
+  };
   if (HOME_DIR) {
     list.push(
       path.join(HOME_DIR, ".gemini", "config", "mcp-chrome-devtools", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js"),
       path.join(HOME_DIR, ".gemini", "config", "mcp-chrome-devtools", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js")
     );
   }
-  list.push(
-    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
-    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
-  );
+  pushPkgCandidates(path.join(HUB_DIR, "node_modules"));
   if (APPDATA_DIR) {
-    list.push(
-      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
-      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
-    );
+    pushPkgCandidates(path.join(APPDATA_DIR, "npm", "node_modules"));
+  }
+  const npmPrefix = String(process.env.npm_config_prefix || "").trim();
+  if (npmPrefix) {
+    pushPkgCandidates(path.join(npmPrefix, "lib", "node_modules"));
+    pushPkgCandidates(path.join(npmPrefix, "node_modules"));
+  }
+  if (process.platform !== "win32") {
+    pushPkgCandidates("/usr/local/lib/node_modules");
+    pushPkgCandidates("/opt/homebrew/lib/node_modules");
+    if (HOME_DIR) {
+      pushPkgCandidates(path.join(HOME_DIR, ".npm-global", "lib", "node_modules"));
+      pushPkgCandidates(path.join(HOME_DIR, ".local", "lib", "node_modules"));
+    }
   }
   return list;
 }
@@ -37,18 +51,29 @@ function findDefaultDevtoolsScript() {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0] || "";
 }
 
-export function findLocalChromeExecutable(preferredPath = "") {
+export function findLocalChromeExecutable(preferredPath = "", channel = "stable") {
   const preferred = String(preferredPath || "").trim();
   if (preferred && fs.existsSync(preferred)) return preferred;
-  const candidates = process.platform === "win32"
-    ? [
-        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-        LOCAL_APPDATA ? path.join(LOCAL_APPDATA, "Google", "Chrome", "Application", "chrome.exe") : ""
-      ]
-    : process.platform === "darwin"
-      ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
-      : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  const ch = normalizeChromeChannel(channel) || "stable";
+  let candidates = [];
+  if (process.platform === "win32") {
+    const folder = ch === "canary" ? "Chrome SxS" : (ch === "beta" ? "Chrome Beta" : (ch === "dev" ? "Chrome Dev" : "Chrome"));
+    candidates = [
+      `C:\\Program Files\\Google\\${folder}\\Application\\chrome.exe`,
+      `C:\\Program Files (x86)\\Google\\${folder}\\Application\\chrome.exe`,
+      LOCAL_APPDATA ? path.join(LOCAL_APPDATA, "Google", folder, "Application", "chrome.exe") : ""
+    ];
+  } else if (process.platform === "darwin") {
+    const appName = ch === "canary" ? "Google Chrome Canary.app" : (ch === "beta" ? "Google Chrome Beta.app" : (ch === "dev" ? "Google Chrome Dev.app" : "Google Chrome.app"));
+    const binName = appName.replace(/\.app$/, "");
+    candidates = [`/Applications/${appName}/Contents/MacOS/${binName}`];
+  } else {
+    candidates = ch === "beta"
+      ? ["/usr/bin/google-chrome-beta", "/usr/bin/chromium"]
+      : (ch === "dev" || ch === "canary")
+        ? ["/usr/bin/google-chrome-unstable", "/usr/bin/chromium"]
+        : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  }
   return candidates.filter(Boolean).find((p) => fs.existsSync(p)) || "";
 }
 
@@ -116,9 +141,9 @@ export function configureDevtoolsBridge(scriptPathOrOpts, nodeExe) {
     if (typeof o.autoConnect === "boolean") configuredAutoConnect = o.autoConnect;
     if (typeof o.channel === "string") configuredChannel = normalizeChromeChannel(o.channel) || "stable";
     if (typeof o.executablePath === "string") {
-      configuredExecutablePath = findLocalChromeExecutable(o.executablePath);
+      configuredExecutablePath = findLocalChromeExecutable(o.executablePath, configuredChannel);
     } else if (!configuredExecutablePath) {
-      configuredExecutablePath = findLocalChromeExecutable();
+      configuredExecutablePath = findLocalChromeExecutable("", configuredChannel);
     }
     if (typeof o.fallbackToLaunch === "boolean") configuredFallbackToLaunch = o.fallbackToLaunch;
     if (typeof o.userDataDir === "string") {
@@ -140,7 +165,7 @@ export function getDevtoolsStatus() {
   const effectiveScript = (configuredScript && fs.existsSync(configuredScript))
     ? configuredScript
     : findDefaultDevtoolsScript();
-  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath);
+  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath, configuredChannel);
   return {
     scriptPath: effectiveScript,
     scriptExists: Boolean(effectiveScript) && fs.existsSync(effectiveScript),
@@ -284,7 +309,7 @@ async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
     console.error(`[devtools-bridge] Daily Chrome autoConnect not ready (${autoProbe.reason}); falling back to dedicated Chrome profile.`);
   }
 
-  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath);
+  const effectiveChrome = findLocalChromeExecutable(configuredExecutablePath, configuredChannel);
   if (effectiveChrome && (!configuredChannel || configuredChannel === "stable")) {
     args.push("--executablePath", effectiveChrome);
   } else if (configuredChannel) {

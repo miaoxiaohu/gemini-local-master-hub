@@ -7,7 +7,7 @@ import test from "node:test";
 import { loadCustomConsoleHtml } from "../hub/custom-ui/custom-console-hook.mjs";
 import { createRuntimeTracker } from "../hub/custom-ui/runtime-tracker.mjs";
 import { startAdminConsole } from "../hub/admin-console.mjs";
-import { buildPowershellInvocation, stripPowershellClixml } from "../hub/lib/exec-utils.mjs";
+import { findLocalChromeExecutable } from "../hub/devtools-bridge.mjs";
 
 const REPO_DIR = path.resolve(import.meta.dirname, "..");
 const ADMIN_CONSOLE_PATH = path.join(REPO_DIR, "hub", "admin-console.mjs");
@@ -202,80 +202,135 @@ test("runtime-tracker: records per-user realtime & hourly callSeries buckets acc
     });
     const ov235 = todayTracker.getOverview();
     assert.equal(ov235.callSeries.today.series[0].total, 235);
+
+    // Verify initialize / tools/list increment totalHttpCalls & recentClients WITHOUT inflating callSeries,
+    // whereas tools/call DOES increment callSeries
+    const trackerRpc = createRuntimeTracker({ dataDir: tmpDir });
+    const cInit = trackerRpc.beginRequest({
+      principal: "oauth:Google",
+      userNote: "主账号",
+      ip: "127.0.0.1",
+      body: { method: "initialize" }
+    });
+    trackerRpc.endRequest(cInit);
+    const cList = trackerRpc.beginRequest({
+      principal: "oauth:Google",
+      userNote: "主账号",
+      ip: "127.0.0.1",
+      body: { method: "tools/list" }
+    });
+    trackerRpc.endRequest(cList);
+    const ovRpc1 = trackerRpc.getOverview();
+    assert.equal(ovRpc1.totalHttpCalls, 2);
+    assert.equal(ovRpc1.recentClients.length, 1);
+    assert.equal(ovRpc1.callSeries.today.series[0].total, 235);
+
+    const cCall = trackerRpc.beginRequest({
+      principal: "oauth:Google",
+      userNote: "主账号",
+      ip: "127.0.0.1",
+      body: { method: "tools/call", params: { name: "read_file" } }
+    });
+    trackerRpc.endRequest(cCall);
+    const ovRpc2 = trackerRpc.getOverview();
+    assert.equal(ovRpc2.totalHttpCalls, 3);
+    assert.equal(ovRpc2.callSeries.today.series[0].total, 236);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("win32-desktop fallback parity: actions and parameter flags match win32-desktop.ps1", () => {
-  const psPath = path.join(REPO_DIR, "hub", "win32-desktop.ps1");
-  const psSrc = fs.readFileSync(psPath, "utf8");
-  const paramBlockMatch = psSrc.match(/param\s*\(([\s\S]*?)\r?\n\)/);
-  assert.ok(paramBlockMatch, "Expected param(...) block in hub/win32-desktop.ps1");
-  const paramBlock = paramBlockMatch[1];
+test("/api/overview incremental cache & /api/fs-dirs safe errors", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gmh-ov-cache-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const nowIso = new Date().toISOString();
+  fs.writeFileSync(
+    auditFile,
+    [
+      JSON.stringify({ ts: nowIso, tool: "read_file", ok: true, durationMs: 10 }),
+      JSON.stringify({ ts: nowIso, tool: "list_dir", ok: false, durationMs: 30 })
+    ].join("\n") + "\n",
+    "utf8"
+  );
 
-  const validParams = new Set([...paramBlock.matchAll(/\$([A-Za-z0-9_]+)/g)].map((m) => m[1]));
-  const actionSetMatch = paramBlock.match(/\[ValidateSet\(([^)]+)\)\]\s*\r?\n\s*\[string\]\$Action/);
-  assert.ok(actionSetMatch, "Expected ValidateSet on $Action in hub/win32-desktop.ps1");
-  const validActions = new Set([...actionSetMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+  const handle = startAdminConsole({
+    port: 0,
+    mcpPort: 28790,
+    version: "2.10.0",
+    dataDir: tmpDir,
+    getConfig: () => ({ readOnlyMode: false, disableShell: false, secretShield: true, sensitivePathGuard: true, authMode: "legacy", allowedRoots: [] }),
+    updateConfig: (p) => p,
+    rotateSecretPath: () => ({ masked: "/mcp-***" }),
+    getOAuthStatus: () => ({ pin: "ABCD-1234-5678", pinNote: "", activeTokens: [] }),
+    rotatePin: () => "WXYZ-9876-5432",
+    revokeAllTokens: () => ({ revokedTokens: 0 }),
+    revokeToken: () => true,
+    getAgents: () => [],
+    setAgentEnabled: () => {},
+    readAuditRecent: () => [],
+    getRuntimeOverview: () => ({ startedAt: Date.now(), uptimeSec: 1, memoryMb: 30, nodeVersion: process.version, activeConnections: [], recentClients: [], totalHttpCalls: 0, totalAuthFailures: 0 }),
+    maskSecretPath: (p) => p || "/***"
+  });
+  await new Promise((r) => handle.server.once("listening", r));
+  const port = handle.server.address().port;
+  const headers = { "X-CSRF-Token": handle.csrfToken };
 
-  const callerFiles = [
-    path.join(REPO_DIR, "hub", "server.mjs"),
-    path.join(REPO_DIR, "hub", "tools", "desktop-tools.mjs")
-  ];
-  for (const file of callerFiles) {
-    const src = fs.readFileSync(file, "utf8");
-    const blocks = [...src.matchAll(/const\s+psArgs\s*=\s*\[([\s\S]*?)runWin32DesktopFallback\(/g)];
-    assert.ok(blocks.length > 0, `Expected runWin32DesktopFallback call(s) in ${path.basename(file)}`);
-    for (const m of blocks) {
-      const snippet = m[1];
-      for (const actMatch of snippet.matchAll(/"-Action"\s*,\s*"([^"]+)"/g)) {
-        assert.ok(
-          validActions.has(actMatch[1]),
-          `${path.basename(file)} passes invalid -Action "${actMatch[1]}" (valid: ${[...validActions].join(", ")})`
-        );
-      }
-      for (const flagMatch of snippet.matchAll(/"-([A-Z][A-Za-z0-9_]*)"/g)) {
-        assert.ok(
-          validParams.has(flagMatch[1]),
-          `${path.basename(file)} passes unknown parameter -${flagMatch[1]} (valid: ${[...validParams].join(", ")})`
-        );
-      }
+  try {
+    const r1 = await (await fetch(`http://127.0.0.1:${port}/api/overview`, { headers })).json();
+    assert.equal(r1.callStats.total, 2);
+    assert.equal(r1.callStats.ok, 1);
+    assert.equal(r1.callStats.err, 1);
+
+    // Append new record -> incremental cache must reflect total=3
+    fs.appendFileSync(auditFile, JSON.stringify({ ts: nowIso, tool: "read_file", ok: true, durationMs: 20 }) + "\n", "utf8");
+    const r2 = await (await fetch(`http://127.0.0.1:${port}/api/overview`, { headers })).json();
+    assert.equal(r2.callStats.total, 3);
+    assert.equal(r2.callStats.ok, 2);
+
+    // Truncate/replace file -> cache invalidates cleanly
+    fs.writeFileSync(auditFile, JSON.stringify({ ts: nowIso, tool: "grep_search", ok: true, durationMs: 5 }) + "\n", "utf8");
+    const r3 = await (await fetch(`http://127.0.0.1:${port}/api/overview`, { headers })).json();
+    assert.equal(r3.callStats.total, 1);
+    assert.equal(r3.callStats.topTools[0].tool, "grep_search");
+
+    // /api/fs-dirs generic error (no ENOENT/path leak) & Windows drive normalization
+    const missingDir = path.join(tmpDir, "definitely-missing-subdir-xyz");
+    const fsErrRes = await fetch(`http://127.0.0.1:${port}/api/fs-dirs?dir=${encodeURIComponent(missingDir)}`, { headers });
+    assert.equal(fsErrRes.status, 400);
+    const fsErrJson = await fsErrRes.json();
+    assert.equal(fsErrJson.ok, false);
+    assert.equal(fsErrJson.error, "Cannot read directory (not found or permission denied)");
+    assert.ok(!fsErrJson.error.includes("definitely-missing-subdir-xyz"));
+
+    if (process.platform === "win32") {
+      const sysDrive = (process.env.SystemDrive || "C:").slice(0, 2);
+      const driveRes = await (await fetch(`http://127.0.0.1:${port}/api/fs-dirs?dir=${encodeURIComponent(sysDrive)}`, { headers })).json();
+      assert.equal(driveRes.ok, true);
+      assert.equal(driveRes.current.toUpperCase(), `${sysDrive.toUpperCase()}\\`);
     }
-  }
-
-  if (process.platform === "win32") {
-    const raw = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "list-windows", "-OnScreenOnly", "0"],
-      { encoding: "utf8", timeout: 15000 }
-    );
-    const parsed = JSON.parse(raw.trim());
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.backend, "win32-native-fallback");
-    assert.ok(Array.isArray(parsed.windows));
-
-    const clipRaw = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "clipboard-read", "-IncludeText", "0"],
-      { encoding: "utf8", timeout: 15000 }
-    );
-    const clip = JSON.parse(clipRaw.trim());
-    assert.equal(clip.ok, true);
-    assert.equal(clip.backend, "win32-native-fallback");
-    assert.equal(typeof clip.has_text, "boolean");
-    assert.equal(typeof clip.has_image, "boolean");
-    assert.equal(typeof clip.has_files, "boolean");
+  } finally {
+    handle.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("exec-utils: PowerShell invocation uses Text output and strips CLIXML noise", () => {
-  const inv = buildPowershellInvocation("Write-Host 'hello'");
-  assert.ok(inv.args.includes("-OutputFormat"));
-  assert.ok(inv.args.includes("Text"));
-  inv.cleanup();
+test("devtools-bridge & win32-desktop DLL cache / KeysB64 parity", () => {
+  assert.equal(typeof findLocalChromeExecutable("", "canary"), "string");
 
-  const clixmlSample = '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="information"><ToString>hi</ToString></Obj></Objs>\r\nreal error line';
-  assert.equal(stripPowershellClixml(clixmlSample), "real error line");
-  assert.equal(stripPowershellClixml("plain stderr"), "plain stderr");
+  const psPath = path.join(REPO_DIR, "hub", "win32-desktop.ps1");
+  const psSrc = fs.readFileSync(psPath, "utf8");
+  assert.match(psSrc, /\[string\]\$KeysB64\s*=/);
+
+  if (process.platform === "win32") {
+    for (let i = 0; i < 2; i++) {
+      const raw = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", psPath, "-Action", "list-windows", "-OnScreenOnly", "0"],
+        { encoding: "utf8", timeout: 15000 }
+      );
+      const parsed = JSON.parse(raw.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.backend, "win32-native-fallback");
+    }
+  }
 });

@@ -35,8 +35,13 @@ jobs:
           node --check hub/security-core.mjs
           node --check hub/oauth2.mjs
           node --check hub/admin-console.mjs
+          node --check hub/cua-bridge.mjs
+          node --check hub/devtools-bridge.mjs
           node --check hub/mcp-hub.mjs
           node --check hub/doctor.mjs
+          node --check hub/custom-ui/custom-console-hook.mjs
+          node --check hub/custom-ui/runtime-tracker.mjs
+          node --check hub/custom-ui/oauth-pages.mjs
           node --check hub/lib/exec-utils.mjs
           node --check hub/lib/vision.mjs
           node --check hub/lib/storage-memory.mjs

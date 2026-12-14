@@ -151,13 +151,31 @@ function canUseWin32DesktopFallback() {
 }
 
 async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
-  const { stdout } = await execPowershellAsync(
-    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WIN32_DESKTOP_SCRIPT, ...psArgs],
-    { timeout: timeoutMs }
-  );
+  let stdout = "";
+  try {
+    const res = await execPowershellAsync(
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File", WIN32_DESKTOP_SCRIPT, ...psArgs],
+      { timeout: timeoutMs }
+    );
+    stdout = res.stdout;
+  } catch (err) {
+    const cleanStderr = stripPowershellClixml(err?.stderr || "").trim();
+    const cleanMsg = stripPowershellClixml(err?.message || String(err)).trim();
+    throw new Error(cleanStderr || cleanMsg || "win32-desktop.ps1 execution failed");
+  }
   const trimmed = String(stdout || "").trim();
   if (!trimmed) throw new Error("win32-desktop.ps1 returned empty output");
-  return JSON.parse(trimmed);
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].startsWith("{") && lines[i].endsWith("}")) {
+        return JSON.parse(lines[i]);
+      }
+    }
+    throw new Error(`win32-desktop.ps1 returned non-JSON output: ${trimmed.slice(0, 200)}`);
+  }
 }
 
 function isWindowsAppsStoreStub(filePath) {
@@ -395,10 +413,17 @@ const GEMINI_CLI_BIN = config.geminiCliPath || (IS_WIN ? "gemini.cmd" : "gemini"
 let updateSnoozedUntilMs = 0;
 const clientUpdateNotifiedAt = new Map();
 
-function detectInstallType() {
+const REPO_ROOT = path.resolve(ROOT_DIR, "..");
+function getGitRepoDir() {
   try {
-    if (fs.existsSync(path.join(ROOT_DIR, ".git"))) return "git";
+    if (fs.existsSync(path.join(ROOT_DIR, ".git"))) return ROOT_DIR;
+    if (fs.existsSync(path.join(REPO_ROOT, ".git"))) return REPO_ROOT;
   } catch {}
+  return null;
+}
+
+function detectInstallType() {
+  if (getGitRepoDir()) return "git";
   const norm = ROOT_DIR.replace(/\\/g, "/").toLowerCase();
   if (norm.includes("/node_modules/gemini-local-master-hub")) return "npm-global";
   return "standalone";
@@ -503,7 +528,31 @@ async function performSelfUpdate() {
   const installType = detectInstallType();
   try {
     if (installType === "git") {
-      const statusOut = await execFileAsync("git", ["status", "--porcelain"], { cwd: ROOT_DIR, timeout: 15000 });
+      const gitDir = getGitRepoDir() || REPO_ROOT;
+      let branch = "";
+      let originUrl = "";
+      let upstreamUrl = "";
+      try {
+        branch = String((await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: gitDir, timeout: 10000 })).stdout || "").trim();
+      } catch {}
+      try {
+        originUrl = String((await execFileAsync("git", ["remote", "get-url", "origin"], { cwd: gitDir, timeout: 10000 })).stdout || "").trim();
+      } catch {}
+      try {
+        upstreamUrl = String((await execFileAsync("git", ["remote", "get-url", "upstream"], { cwd: gitDir, timeout: 10000 })).stdout || "").trim();
+      } catch {}
+      const isCustomBranch = Boolean(branch && branch !== "main" && branch !== "master");
+      const isForkWithUpstream = Boolean(upstreamUrl && originUrl && upstreamUrl !== originUrl);
+      if (isCustomBranch || isForkWithUpstream) {
+        return {
+          ok: false,
+          manualRequired: true,
+          method: "git-fork",
+          error: `检测到当前为自定义/Fork 分支 (${branch || "custom"})，自动 git pull 不会合并官方上游代码。请按 docs/CUSTOM_UI_UPGRADE.md 执行 git fetch upstream --tags && git merge upstream/main 手动合并。`,
+          releaseUrl: st.releaseUrl
+        };
+      }
+      const statusOut = await execFileAsync("git", ["status", "--porcelain"], { cwd: gitDir, timeout: 15000 });
       if (String(statusOut.stdout || "").trim()) {
         return {
           ok: false,
@@ -512,11 +561,13 @@ async function performSelfUpdate() {
           releaseUrl: st.releaseUrl
         };
       }
-      const pullOut = await execFileAsync("git", ["pull", "--ff-only"], { cwd: ROOT_DIR, timeout: 60000 });
+      const pullOut = await execFileAsync("git", ["pull", "--ff-only"], { cwd: gitDir, timeout: 60000 });
       const npmCmd = IS_WIN ? "npm.cmd" : "npm";
       let npmLog = "";
       try {
-        const resolvedNpm = resolveWindowsSpawn(npmCmd, ["install", "--omit=dev"]);
+        const hasTestsDir = fs.existsSync(path.join(gitDir, "tests"));
+        const npmArgs = hasTestsDir ? ["install"] : ["install", "--omit=dev"];
+        const resolvedNpm = resolveWindowsSpawn(npmCmd, npmArgs);
         const npmOut = await execFileAsync(resolvedNpm.exe, resolvedNpm.args, { cwd: ROOT_DIR, timeout: 120000 });
         npmLog = String(npmOut.stdout || "").trim();
       } catch (e) {
@@ -1064,15 +1115,27 @@ function buildHealthMatrix() {
     {
       id: "devtools",
       name: "浏览器 DevTools 桥",
-      status: devtoolsStatus?.connected ? "ok" : (devtoolsStatus?.chromeExists ? "ok" : "off"),
+      status: devtoolsStatus?.connected
+        ? "ok"
+        : (!devtoolsStatus?.scriptExists
+          ? "warn"
+          : (devtoolsStatus?.chromeExists ? "ok" : "warn")),
       detail: devtoolsStatus?.connected
         ? `已连接 (${devtoolsStatus.attachMode || "CDP"}${devtoolsStatus.attachedUrl ? ` · ${devtoolsStatus.attachedUrl}` : ""})`
-        : (devtoolsStatus?.configuredAutoConnect ? "按需连接 (优先日常 Chrome)" : "按需连接 (待机)"),
+        : (!devtoolsStatus?.scriptExists
+          ? "未安装 chrome-devtools-mcp"
+          : (!devtoolsStatus?.chromeExists
+            ? "未检测到本地 Chrome"
+            : (devtoolsStatus?.configuredAutoConnect ? "按需连接 (优先日常 Chrome)" : "按需连接 (待机)"))),
       reason: devtoolsStatus?.lastError
         ? `上次连接异常: ${devtoolsStatus.lastError}`
-        : (devtoolsStatus?.configuredAutoConnect
-          ? "已开启 autoConnect：日常 Chrome 开启远程调试时直接接入，未开时自动回退独立窗口"
-          : "首次调用 browser_devtools 时自动探测本机 Chrome/Edge 调试端口")
+        : (!devtoolsStatus?.scriptExists
+          ? '未找到 chrome-devtools-mcp 脚本：请执行 "npm install -g chrome-devtools-mcp" 或在 config.json 配置 chromeDevtoolsScript'
+          : (!devtoolsStatus?.chromeExists
+            ? "未检测到本机 Chrome 可执行文件：请在 config.json 配置 chromeDevtoolsExecutablePath 或开启 9222 调试端口"
+            : (devtoolsStatus?.configuredAutoConnect
+              ? "已开启 autoConnect：日常 Chrome 开启远程调试时直接接入，未开时自动回退独立窗口"
+              : "首次调用 browser_devtools 时自动探测本机 Chrome/Edge 调试端口")))
     },
     {
       id: "python",

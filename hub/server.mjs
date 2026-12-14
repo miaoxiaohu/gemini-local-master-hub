@@ -133,8 +133,8 @@ function execFileAsync(exe, args, opts = {}) {
   });
 }
 
-const WIN32_DESKTOP_SCRIPT = path.join(ROOT_DIR, "win32-desktop.ps1");
 const EADDRINUSE_EXIT_CODE = 42;
+const WIN32_DESKTOP_SCRIPT = path.join(ROOT_DIR, "win32-desktop.ps1");
 
 function getIconBuffer(kind) {
   const filename = kind === "ico" ? "favicon.ico" : "app-icon.png";
@@ -178,7 +178,6 @@ function resolvePythonExecutable(liveCfg = config) {
   } catch {}
   return "python";
 }
-
 async function captureToTempPng({ pid, window_id }) {
   const file = path.join(TMP_CAPTURES_DIR, `cap_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
   if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
@@ -4506,11 +4505,12 @@ if (IS_STDIO_MODE) {
   const listenHost = config.host || "127.0.0.1";
   const listenPort = config.port || 28790;
   httpServer.on("error", (err) => {
+    try { audit("http_server_error", { code: err?.code, message: err?.message }); } catch {}
     if (err?.code === "EADDRINUSE") {
       console.error(`[gemini-local-master-hub] Port ${listenHost}:${listenPort} is already in use. Exiting with code ${EADDRINUSE_EXIT_CODE}.`);
       process.exit(EADDRINUSE_EXIT_CODE);
     }
-    console.error("[gemini-local-master-hub] HTTP server error:", err?.stack || err);
+    console.error(`[gemini-local-master-hub] HTTP server error (${err?.code || "UNKNOWN"}): ${err?.message || err}`);
     process.exit(1);
   });
   httpServer.listen(listenPort, listenHost, () => {

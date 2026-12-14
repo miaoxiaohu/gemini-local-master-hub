@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   evaluateToolPolicy,
@@ -52,6 +52,9 @@ import {
 import { createTerminalSessionManager } from "../hub/lib/terminal-sessions.mjs";
 import { registerPipelineTools } from "../hub/tools/pipeline-tools.mjs";
 import { systemInspectSafe } from "../hub/lib/system-inspect.mjs";
+import { buildPowershellInvocation, stripPowershellClixml } from "../hub/lib/exec-utils.mjs";
+
+import { configureDevtoolsBridge, getDevtoolsStatus, findLocalChromeExecutable } from "../hub/devtools-bridge.mjs";
 
 test("evaluateToolPolicy enforces pauseWrites (423) and standard/readonly profiles", () => {
   const paused = evaluateToolPolicy("edit_file", {}, { pauseWrites: true });
@@ -2053,5 +2056,146 @@ test("v2.0.9 hardening: non-UTF8 edit guard, sensitive sidecars, deep & YAML red
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("run-all daemon: skips duplicate startup when healthy hub is already listening & adds log timestamps", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gmh-daemon-lock-"));
+  const mockServer = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, service: "gemini-local-master-hub" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+    const mockPort = mockServer.address().port;
+    fs.writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ port: mockPort, adminPort: mockPort + 1, tunnelMode: "none" }),
+      "utf8"
+    );
+    const runAllPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hub", "run-all.mjs");
+    const res = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [runAllPath], {
+        env: { ...process.env, GEMINI_HUB_DATA_DIR: dir, NODE_ENV: "test" },
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 10000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+    assert.equal(res.code, 0, `Expected duplicate daemon to exit 0, got ${res.code} (stderr: ${res.stderr})`);
+    assert.match(res.stdout, /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[hub-daemon\] Healthy gemini-local-master-hub is already listening/);
+  } finally {
+    mockServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Windows PowerShell CLIXML cleanup & winrt-ocr.ps1 AllowEmptyString regression", () => {
+  const inv = buildPowershellInvocation("Write-Host 'hello'");
+  assert.ok(inv.args.includes("-OutputFormat"));
+  assert.ok(inv.args.includes("Text"));
+  inv.cleanup();
+
+  const clixmlSample = '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="information"><ToString>hi</ToString></Obj></Objs>\r\nreal stderr line';
+  assert.equal(stripPowershellClixml(clixmlSample), "real stderr line");
+  assert.equal(stripPowershellClixml("plain stderr"), "plain stderr");
+
+  const ocrScript = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "hub", "winrt-ocr.ps1"), "utf8");
+  assert.match(ocrScript, /\[AllowEmptyString\(\)\]\[string\]\$Query/);
+});
+
+test("devtools-bridge: channel normalization, executablePath & autoConnect status", () => {
+  const prev = getDevtoolsStatus();
+  try {
+    configureDevtoolsBridge({
+      channel: "Google Chrome",
+      autoConnect: true,
+      executablePath: ""
+    });
+    const st = getDevtoolsStatus();
+    assert.equal(st.configuredChannel, "stable");
+    assert.equal(st.configuredAutoConnect, true);
+    assert.equal(typeof st.chromeExists, "boolean");
+    assert.equal(typeof findLocalChromeExecutable(""), "string");
+  } finally {
+    configureDevtoolsBridge({
+      channel: prev.configuredChannel || "stable",
+      autoConnect: Boolean(prev.configuredAutoConnect)
+    });
+  }
+});
+
+test("win32-desktop fallback parity: actions and parameter flags match win32-desktop.ps1", () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const psPath = path.join(repoDir, "hub", "win32-desktop.ps1");
+  const psSrc = fs.readFileSync(psPath, "utf8");
+  const paramBlockMatch = psSrc.match(/param\s*\(([\s\S]*?)\r?\n\)/);
+  assert.ok(paramBlockMatch, "Expected param(...) block in hub/win32-desktop.ps1");
+  const paramBlock = paramBlockMatch[1];
+
+  const validParams = new Set([...paramBlock.matchAll(/\$([A-Za-z0-9_]+)/g)].map((m) => m[1]));
+  const actionSetMatch = paramBlock.match(/\[ValidateSet\(([^)]+)\)\]\s*\r?\n\s*\[string\]\$Action/);
+  assert.ok(actionSetMatch, "Expected ValidateSet on $Action in hub/win32-desktop.ps1");
+  const validActions = new Set([...actionSetMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+
+  const callerFiles = [
+    path.join(repoDir, "hub", "server.mjs"),
+    path.join(repoDir, "hub", "tools", "desktop-tools.mjs")
+  ];
+  for (const file of callerFiles) {
+    const src = fs.readFileSync(file, "utf8");
+    const blocks = [...src.matchAll(/const\s+psArgs\s*=\s*\[([\s\S]*?)runWin32DesktopFallback\(/g)];
+    assert.ok(blocks.length > 0, `Expected runWin32DesktopFallback call(s) in ${path.basename(file)}`);
+    for (const m of blocks) {
+      const snippet = m[1];
+      for (const actMatch of snippet.matchAll(/"-Action"\s*,\s*"([^"]+)"/g)) {
+        assert.ok(
+          validActions.has(actMatch[1]),
+          `${path.basename(file)} passes invalid -Action "${actMatch[1]}" (valid: ${[...validActions].join(", ")})`
+        );
+      }
+      for (const flagMatch of snippet.matchAll(/"-([A-Z][A-Za-z0-9_]*)"/g)) {
+        assert.ok(
+          validParams.has(flagMatch[1]),
+          `${path.basename(file)} passes unknown parameter -${flagMatch[1]} (valid: ${[...validParams].join(", ")})`
+        );
+      }
+    }
+  }
+
+  if (process.platform === "win32") {
+    const raw = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "list-windows", "-OnScreenOnly", "0"],
+      { encoding: "utf8", timeout: 15000 }
+    );
+    const parsed = JSON.parse(raw.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.backend, "win32-native-fallback");
+    assert.ok(Array.isArray(parsed.windows));
+
+    const clipRaw = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", psPath, "-Action", "clipboard-read", "-IncludeText", "0"],
+      { encoding: "utf8", timeout: 15000 }
+    );
+    const clip = JSON.parse(clipRaw.trim());
+    assert.equal(clip.ok, true);
+    assert.equal(clip.backend, "win32-native-fallback");
+    assert.equal(typeof clip.has_text, "boolean");
+    assert.equal(typeof clip.has_image, "boolean");
+    assert.equal(typeof clip.has_files, "boolean");
   }
 });

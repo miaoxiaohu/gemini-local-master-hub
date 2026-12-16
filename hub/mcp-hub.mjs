@@ -356,7 +356,7 @@ export function createMcpHubManager({
     });
   }
 
-  function reconnect(server) {
+  async function reconnect(server) {
     if (server) {
       closeRuntime(server);
       const rt = runtimes.get(server);
@@ -364,10 +364,18 @@ export function createMcpHubManager({
         rt.crashes = [];
         rt.circuitUntil = 0;
       }
-      return ensureConnected(server).then((r) => ({ id: server, connected: true, toolCount: r.tools.length }));
+      const r = await ensureConnected(server);
+      return { id: server, connected: true, toolCount: r.tools.length };
     }
-    for (const id of runtimes.keys()) closeRuntime(id);
-    return Promise.resolve({ reconnected: true });
+    for (const [id, rt] of runtimes.entries()) {
+      closeRuntime(id);
+      if (rt) {
+        rt.crashes = [];
+        rt.circuitUntil = 0;
+      }
+    }
+    const direct = await warmDirectServers();
+    return { reconnected: true, direct };
   }
 
   function sanitizeToolSegment(s) {

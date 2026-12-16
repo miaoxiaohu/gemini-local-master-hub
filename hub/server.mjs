@@ -699,9 +699,11 @@ function audit(tool, detail, meta = {}) {
 
 function resolvePathSafe(targetPath) {
   syncConfigFromDiskIfChanged();
+  const callStore = mcpCallContext.getStore();
+  const hasClientRoots = Array.isArray(callStore?.allowedRoots) && callStore.allowedRoots.length > 0;
   return resolvePathWithSecurity(targetPath, {
-    allowAllPaths: Boolean(config.allowAllPaths),
-    allowedRoots: Array.isArray(config.allowedRoots) ? config.allowedRoots : [],
+    allowAllPaths: hasClientRoots ? false : Boolean(config.allowAllPaths),
+    allowedRoots: hasClientRoots ? callStore.allowedRoots : (Array.isArray(config.allowedRoots) ? config.allowedRoots : []),
     sensitivePathGuard: config.sensitivePathGuard !== false,
     userHome: USER_HOME,
     dataDir: DATA_DIR,
@@ -2808,6 +2810,15 @@ function createMcpServer(requestContext = {}) {
     effectiveToolGroups = inter;
     emptyToolGroupsIntersection = inter.length === 0;
   }
+  const hasExplicitEnabledTools = Array.isArray(requestPolicyOverrides.enabledTools);
+  const explicitEnabledToolsSet = hasExplicitEnabledTools
+    ? new Set(requestPolicyOverrides.enabledTools.map((t) => String(t || "").trim()).filter(Boolean))
+    : null;
+  const isToolAllowedForRequest = (name) => {
+    if (emptyToolGroupsIntersection || !isToolEnabledForGroups(name, effectiveToolGroups)) return false;
+    if (explicitEnabledToolsSet && !explicitEnabledToolsSet.has(name)) return false;
+    return true;
+  };
   const server = new McpServer({
     name: "gemini-local-master-hub",
     version: HUB_VERSION
@@ -2815,7 +2826,7 @@ function createMcpServer(requestContext = {}) {
   const _origRegisterTool = server.tool.bind(server);
   const registeredToolNames = [];
   server.tool = (name, ...rest) => {
-    if (emptyToolGroupsIntersection || !isToolEnabledForGroups(name, effectiveToolGroups)) return;
+    if (!isToolAllowedForRequest(name)) return;
     registeredToolNames.push(name);
     return _origRegisterTool(name, ...rest);
   };
@@ -3815,9 +3826,12 @@ function createMcpServer(requestContext = {}) {
         }
         return res;
       });
+    } else if (handlers instanceof Map) {
+      try { server.server?.registerCapabilities?.({ tools: {} }); } catch {}
+      handlers.set("tools/list", async () => ({ tools: [] }));
     }
     const origCall = handlers?.get("tools/call");
-    if (typeof origCall === "function") {
+    if (handlers instanceof Map) {
       handlers.set("tools/call", async (request, extra) => {
         syncConfigFromDiskIfChanged();
         const toolName = String(request?.params?.name || "");
@@ -3827,6 +3841,12 @@ function createMcpServer(requestContext = {}) {
         const t0 = Date.now();
 
         if (!registeredToolNames.includes(toolName)) {
+          const isKnownHubTool = Object.values(TOOL_GROUPS).some((arr) => arr.includes(toolName));
+          if (isKnownHubTool && !isToolAllowedForRequest(toolName)) {
+            const msg = `[Permission denied] Tool "${toolName}" is not enabled for client "${requestClientId}". Enable it in the Permission Center to allow access.`;
+            auditLogger.log(toolName, { blocked: msg, clientId: requestClientId }, { ok: false, durationMs: Date.now() - t0, blockedBy: "client_permission", principal: requestPrincipal });
+            return { content: [{ type: "text", text: msg }], isError: true };
+          }
           const suggestions = suggestClosestTools(toolName, registeredToolNames, 3);
           const hint = suggestions.length ? ` Did you mean: ${suggestions.join(", ")}?` : "";
           const msg = `Unknown tool "${toolName}".${hint}`;
@@ -3842,6 +3862,12 @@ function createMcpServer(requestContext = {}) {
         if (!IS_WIN && CUA_TOOLS.has(toolName) && (!config.cuaDriverPath || !fs.existsSync(config.cuaDriverPath))) {
           const msg = `[Platform capability] "${toolName}" requires cua-driver (configured in config.json -> cuaDriverPath). On ${process.platform}, use browser_devtools for browser automation or configure a compatible cua-driver binary.`;
           auditLogger.log(toolName, { missingCuaDriver: process.platform }, { ok: false, durationMs: Date.now() - t0, blockedBy: "platform", principal: requestPrincipal });
+          return { content: [{ type: "text", text: msg }], isError: true };
+        }
+
+        if (!isToolAllowedForRequest(toolName)) {
+          const msg = `[Permission denied] Tool "${toolName}" is not enabled for client "${requestClientId}". Enable it in the Permission Center to allow access.`;
+          auditLogger.log(toolName, { blocked: msg, clientId: requestClientId }, { ok: false, durationMs: Date.now() - t0, blockedBy: "client_permission", principal: requestPrincipal });
           return { content: [{ type: "text", text: msg }], isError: true };
         }
 
@@ -3867,7 +3893,16 @@ function createMcpServer(requestContext = {}) {
 
         const callId = `c_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
         const argsSummary = summarizeLiveArgs(toolName, toolArgs);
-        const callCtx = { toolName, detail: null, clientId: requestClientId, principal: requestPrincipal, callId };
+        const callCtx = {
+          toolName,
+          detail: null,
+          clientId: requestClientId,
+          principal: requestPrincipal,
+          callId,
+          allowedRoots: Array.isArray(requestPolicyOverrides.allowedRoots) && requestPolicyOverrides.allowedRoots.length
+            ? requestPolicyOverrides.allowedRoots
+            : null
+        };
         inFlightCalls.set(callId, {
           callId,
           clientId: requestClientId,
@@ -3881,7 +3916,11 @@ function createMcpServer(requestContext = {}) {
         emitLiveEvent("call_start", { callId, clientId: requestClientId, toolName, argsSummary });
         let rawRes;
         try {
-          rawRes = await mcpCallContext.run(callCtx, () => origCall(request, extra));
+          if (typeof origCall !== "function") {
+            rawRes = { content: [{ type: "text", text: `[Permission denied] No tools are enabled for client "${requestClientId}".` }], isError: true };
+          } else {
+            rawRes = await mcpCallContext.run(callCtx, () => origCall(request, extra));
+          }
         } finally {
           inFlightCalls.delete(callId);
           lockLease.release();
@@ -4142,17 +4181,24 @@ function resolveAuthorizedClient(req, pathname) {
           ? entry.requireBearerHeader
           : Boolean(config.requireBearerHeader);
         if (!needBearer || timingSafeEqualStr(authHeader, `Bearer ${expectedBearer}`)) {
+          const isObj = typeof entry === "object" && entry !== null;
+          const expMs = isObj && entry.expiresAt ? Date.parse(entry.expiresAt) : NaN;
+          const isExpired = Number.isFinite(expMs) && expMs <= Date.now();
           matched = {
             authorized: true,
             clientId,
             principal: `client:${clientId}`,
-            policyOverrides: (typeof entry === "object" && entry)
+            policyOverrides: isObj
               ? {
-                  readOnlyMode: Boolean(entry.readOnlyMode),
-                  disableShell: Boolean(entry.disableShell),
-                  ...(entry.securityProfile ? { securityProfile: String(entry.securityProfile) } : {}),
+                  readOnlyMode: Boolean(entry.readOnlyMode || isExpired),
+                  disableShell: Boolean(entry.disableShell || isExpired),
+                  ...(isExpired
+                    ? { securityProfile: "readonly" }
+                    : (entry.securityProfile ? { securityProfile: String(entry.securityProfile) } : {})),
                   ...(entry.pauseWrites !== undefined ? { pauseWrites: Boolean(entry.pauseWrites) } : {}),
-                  ...(Array.isArray(entry.enabledToolGroups) ? { enabledToolGroups: entry.enabledToolGroups } : {})
+                  ...(Array.isArray(entry.enabledToolGroups) ? { enabledToolGroups: entry.enabledToolGroups } : {}),
+                  ...(Array.isArray(entry.enabledTools) ? { enabledTools: entry.enabledTools } : {}),
+                  ...(Array.isArray(entry.allowedRoots) && entry.allowedRoots.length ? { allowedRoots: entry.allowedRoots } : {})
                 }
               : {}
           };
@@ -4659,6 +4705,102 @@ if (IS_STDIO_MODE) {
         return { clients, activeLocks: resourceLocker.getLocks() };
       },
       releaseLock: (slot) => resourceLocker.forceRelease(slot),
+      getClientPermissions: () => {
+        syncConfigFromDiskIfChanged();
+        const raw = (config.clientPaths && typeof config.clientPaths === "object") ? config.clientPaths : {};
+        const now = Date.now();
+        const clients = Object.entries(raw).map(([id, entry]) => {
+          const isObj = typeof entry === "object" && entry !== null;
+          const expMs = isObj && entry.expiresAt ? Date.parse(entry.expiresAt) : NaN;
+          const expired = Number.isFinite(expMs) && expMs <= now;
+          const inferredProfile = (isObj && entry.securityProfile)
+            || (isObj && entry.readOnlyMode ? "readonly" : (isObj && entry.disableShell ? "standard" : "power"));
+          return {
+            id,
+            securityProfile: inferredProfile,
+            pauseWrites: Boolean(isObj && entry.pauseWrites),
+            readOnlyMode: Boolean(isObj && entry.readOnlyMode),
+            disableShell: Boolean(isObj && entry.disableShell),
+            enabledToolGroups: (isObj && Array.isArray(entry.enabledToolGroups)) ? entry.enabledToolGroups : null,
+            enabledTools: (isObj && Array.isArray(entry.enabledTools)) ? entry.enabledTools : null,
+            allowedRoots: (isObj && Array.isArray(entry.allowedRoots)) ? entry.allowedRoots : [],
+            expiresAt: (isObj && entry.expiresAt) || null,
+            expired,
+            policyEpoch: (isObj && Number(entry.policyEpoch)) || 1
+          };
+        });
+        return {
+          clients,
+          toolGroups: TOOL_GROUPS,
+          allToolsCount: Object.values(TOOL_GROUPS).reduce((a, b) => a + b.length, 0),
+          globalDefaults: {
+            securityProfile: config.securityProfile || "power",
+            allowAllPaths: Boolean(config.allowAllPaths),
+            allowedRoots: Array.isArray(config.allowedRoots) ? config.allowedRoots : [],
+            pauseWrites: Boolean(config.pauseWrites)
+          }
+        };
+      },
+      saveClientPermission: (clientId, patch = {}) => {
+        syncConfigFromDiskIfChanged();
+        const id = String(clientId || "").trim();
+        const raw = (config.clientPaths && typeof config.clientPaths === "object") ? { ...config.clientPaths } : {};
+        if (!id || !Object.prototype.hasOwnProperty.call(raw, id)) {
+          return { ok: false, error: `Unknown client "${id}"` };
+        }
+        const cur = raw[id];
+        const baseObj = typeof cur === "string" ? { path: cur } : { ...(cur || {}) };
+        if (patch.securityProfile !== undefined) {
+          const sp = String(patch.securityProfile || "power").trim().toLowerCase();
+          if (!["power", "standard", "readonly"].includes(sp)) {
+            return { ok: false, error: `Invalid securityProfile "${sp}"` };
+          }
+          baseObj.securityProfile = sp;
+          baseObj.readOnlyMode = sp === "readonly";
+          baseObj.disableShell = sp === "readonly" || sp === "standard";
+        }
+        if (patch.pauseWrites !== undefined) baseObj.pauseWrites = Boolean(patch.pauseWrites);
+        if (patch.readOnlyMode !== undefined) baseObj.readOnlyMode = Boolean(patch.readOnlyMode);
+        if (patch.disableShell !== undefined) baseObj.disableShell = Boolean(patch.disableShell);
+        if (patch.enabledToolGroups !== undefined) {
+          if (patch.enabledToolGroups === null) delete baseObj.enabledToolGroups;
+          else if (Array.isArray(patch.enabledToolGroups)) {
+            const valid = [...new Set(patch.enabledToolGroups.map((g) => String(g || "").trim().toLowerCase()).filter((g) => ALL_TOOL_GROUP_NAMES.includes(g)))];
+            if (valid.length >= ALL_TOOL_GROUP_NAMES.length) delete baseObj.enabledToolGroups;
+            else baseObj.enabledToolGroups = valid;
+          }
+        }
+        if (patch.enabledTools !== undefined) {
+          if (patch.enabledTools === null) delete baseObj.enabledTools;
+          else if (Array.isArray(patch.enabledTools)) {
+            const allValid = new Set(Object.values(TOOL_GROUPS).flat());
+            const clean = [...new Set(patch.enabledTools.map((t) => String(t || "").trim()).filter((t) => allValid.has(t)))];
+            if (clean.length >= allValid.size) delete baseObj.enabledTools;
+            else baseObj.enabledTools = clean;
+          }
+        }
+        if (patch.allowedRoots !== undefined) {
+          if (!Array.isArray(patch.allowedRoots) || patch.allowedRoots.length === 0) {
+            delete baseObj.allowedRoots;
+          } else {
+            baseObj.allowedRoots = [...new Set(patch.allowedRoots.map((p) => String(p || "").trim()).filter(Boolean))];
+          }
+        }
+        if (patch.expiresAt !== undefined) {
+          if (!patch.expiresAt) delete baseObj.expiresAt;
+          else {
+            const ms = Date.parse(String(patch.expiresAt));
+            if (!Number.isFinite(ms)) return { ok: false, error: "Invalid expiresAt timestamp" };
+            baseObj.expiresAt = new Date(ms).toISOString();
+          }
+        }
+        baseObj.policyEpoch = (Number(baseObj.policyEpoch) || 1) + 1;
+        raw[id] = baseObj;
+        updateConfigLive({ clientPaths: raw });
+        auditLogger.log("client_permission_updated", { clientId: id, securityProfile: baseObj.securityProfile || "power", pauseWrites: Boolean(baseObj.pauseWrites), policyEpoch: baseObj.policyEpoch });
+        emitLiveEvent("client_permission_updated", { clientId: id, policyEpoch: baseObj.policyEpoch });
+        return { ok: true, clientId: id, policyEpoch: baseObj.policyEpoch };
+      },
       getLiveSnapshot,
       getHealthMatrix: buildHealthMatrix,
       getTasksList: (limit) => listLiveTasks(limit),

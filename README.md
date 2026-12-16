@@ -40,15 +40,28 @@
 
 ---
 
-> 🔥 **作者力荐 · 永久免费资源导航**：[**SoftSky · 全球 AI & 云全免费资源雷达**](https://wool.softsky.site/?sort=new) —— 实时聚合全球 **6,172+** 条有效免费 AI 大模型 API、免绑卡额度、免费生图生视频、永久免费 VPS/GPU 与域名资源，每 10 分钟自动更新与去重质检！
+> [!TIP]
+> ### 🔥 站长力荐 · 全球免费 AI & 云资源雷达：[**https://wool.softsky.site/?sort=new**](https://wool.softsky.site/?sort=new)
+> 实时聚合全球 **6,300+** 条有效免费 AI 大模型 API、免绑卡额度、免费生图生视频、永久免费 VPS/GPU、纯净住宅 IP 与域名资源，每 10 分钟自动巡检去重！
 >
+> 🎁 **本仓库粉丝专属福利 · 免费赠送 10 张「1 小时 VIP 体验卡」（每张可解锁 10 条会员严选，先到先得）**
+> 打开 [**wool.softsky.site**](https://wool.softsky.site/?sort=new) → 登录后点击「兑换码」输入以下任意一张即可激活（每账号限兑 1 次）：
+>
+> | # | 兑换码 | # | 兑换码 |
+> | :-: | :--- | :-: | :--- |
+> | 1 | `TRY1H-524ECD-7D57D5` | 6 | `TRY1H-C6A012-013364` |
+> | 2 | `TRY1H-38938F-0786AF` | 7 | `TRY1H-F0129F-DA0E8F` |
+> | 3 | `TRY1H-1172B2-41376B` | 8 | `TRY1H-7CE193-D2BEDC` |
+> | 4 | `TRY1H-DCF3EB-EF8670` | 9 | `TRY1H-FB0E1E-664877` |
+> | 5 | `TRY1H-C0100C-F105E2` | 10 | `TRY1H-7F6C9E-2184F0` |
+
 > **装上 Gemini Local Master Hub，网页版 / 桌面端 / 手机端 Gemini 直接长出「手和眼」：**
 > 你在对话里发一句话，它就能直接帮你查电脑、改代码（改错自动还原）、开不掉线的中文终端、操控浏览器和桌面软件，还能把重活直接派给你电脑里的 Claude Code / Codex / Antigravity / Gemini CLI 后台去干。
 > 而且不只 Gemini，只要你手里还有 **Meta Muse、Today、Manus Cue、Claude、ChatGPT、Open WebUI** 等支持远程插件或接口的云端 AI，也能一人分一条专属入口一起连进来，互相不打架。
 
 平时用网页版或桌面版 **Gemini**，它只能隔着屏幕给你贴代码、出主意——碰不到你硬盘里的项目、跑不了终端和脚本、看不到网页报错、点不了桌面软件，也没法指挥你电脑里装的其他 AI 工具。
 
-**Gemini Local Master Hub（v2.10.0）** 原生支持 **Windows / macOS / Linux**，装在自己电脑上就能把 **53 个本地工具（9 大功能组）** 安全接进 Gemini，同时提供免费永久公网直连和**全新桌面级 Mission Control 可视控制面板**：
+**Gemini Local Master Hub（v2.10.1）** 原生支持 **Windows / macOS / Linux**，装在自己电脑上就能把 **53 个本地工具（9 大功能组）** 安全接进 Gemini，同时提供免费永久公网直连和**全新桌面级 Mission Control 可视控制面板**：
 
 - **像本机编程助手一样写代码、改完不怕翻车**：批量读文件、查代码结构、搜全项目、一次改多个文件；改完自动跑检查，一旦报错**自动恢复原状**，还支持在控制台点一下按钮整批回滚。
 - **一句顶十句，省时间也省对话额度**：支持**多步连跑**（一次指令连做「搜文件 → 读代码 → 改代码 → 跑测试」），减少公网来回等待；自带**不会断线的中文交互终端**（PowerShell / Bash / Python / Node），变量和上下文跨轮保留，彻底告别中文乱码。
@@ -76,7 +89,7 @@
 
 | 权威平台 / 榜单 | 收录与评级状态 | 实测亮点 |
 | :--- | :--- | :--- |
-| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **官方总注册表已认证（`active`）** | 官方命名空间 `io.github.441777523/gemini-local-master-hub` 已通过 GitHub OIDC 自动同步至 **`v2.10.0`**，供全球 MCP 客户端与目录索引 |
+| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **官方总注册表已认证（`active`）** | 官方命名空间 `io.github.441777523/gemini-local-master-hub` 已通过 GitHub OIDC 自动同步至 **`v2.10.1`**，供全球 MCP 客户端与目录索引 |
 | **[mcprush](https://mcprush.com/to/gemini-local-master-hub-mcp?ref=badge)** | **Security `A`**（最高安全等级） | 本地高权限系统操控类 MCP 仍通过安全审计获评 **`A`**，且支持本地免登录直用（`high access, no sign-in`） |
 | **[Glama](https://glama.ai/mcp/servers/441777523/gemini-local-master-hub)** | **作者认证（Claimed）· License `A` · TDQS `B` (`3.2/5.0`)** | 容器自动探测已通过：开源合规 **`A`**、功能完备度 **`4/5`**、命名规范性 **`4/5`**、质量 **`B`**、维护 **`B`** |
 | **[OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/441777523/gemini-local-master-hub)** | **实时动态安全评分（已接入 CodeQL SAST & Dependabot）** | `Vulnerabilities`、`SAST`、`Security-Policy`、`Token-Permissions`、`Dependency-Update-Tool`、`Binary-Artifacts`、`Dangerous-Workflow`、`License` 均获 **`10/10`** |
@@ -121,11 +134,12 @@
 
 ---
 
-## 更新日志（已同步至 v2.10.0，完整记录见 [CHANGELOG.md](./CHANGELOG.md)）
+## 更新日志（已同步至 v2.10.1，完整记录见 [CHANGELOG.md](./CHANGELOG.md)）
 
 | 版本 | 新增 / 修复核心项 | 解决什么痛点 & 有什么作用 |
 | :--- | :--- | :--- |
-| **v2.10.0**（最新） | **全新 Mission Control 桌面控制面板 + 自动弹出 + 更新提醒 + 15 项深度缺陷根治**：<br>1. **Linear/Raycast 风格桌面控制中心（`:28791`）**：新增左侧固定导航与 4 大视图——**实时执行雷达**（SSE 实时推送此刻正在调用的工具）、**谁在控制**（Gemini/Muse/Cue/Dot/Today 多端通道卡片与资源锁）、**派活给谁**（`发起方 → 执行方` 异步任务调度流与一键终止）、**功能健康体检矩阵**（10 大子系统 + 9 组 53 工具加载状态与未加载原因）；<br>2. **首次接入自动弹出独立小窗 + 双源克制更新提示**：任意云端客户端首次接入自动弹出 1 个无地址栏独立小窗（跨重启防抖绝不叠窗）；新增 GitHub Releases + npm registry 双源更新检测、顶部一次性轻量提示条与手动「检查更新 / 立即更新 / 跳过此版本」（支持 Windows `npm.cmd` 无 `EINVAL` 自更新）；<br>3. **15 项核心安全与可靠性修复**：修复默认全开时单客户端工具组裁剪崩溃（A1）、信号强杀进程误判退出码 0 导致不回滚（A10）、`run_pipeline` 遇失败任务或 `handoffRequired` 未中断（A4）、`write_file` 同 `idempotencyKey` 不同内容冲突拦截（A5）、`cocos_build` 无产物误报成功（A11）、专用派活入口同步启用守卫（A15）、DevTools 绑定标签页重选失败中止（A16）、跨端交接与实时遥测脱敏（A2/G3）、`securityProfile` 严格 400 fail-closed（G5）、重启后旧面板自动重载 CSRF（G6）与 SSE 去重防抖（G7）。 | 彻底解决“不知道有哪些功能生效、谁在控电脑、派活给谁、新版本不知道更新”的盲盒痛点，并一次性补齐多端隔离、流水线中断、信号回滚与幂等冲突等 15 项高危边界。 |
+| **v2.10.1**（最新） | **按客户端细粒度权限中心 + `dual` 认证模式保留 + `mcp_hub` 全量重连熔断清零**：<br>1. **按客户端权限中心（`server.mjs` / `admin-console.mjs`）**：新增 `GET/POST /api/clients/permissions`，支持为不同云端客户端独立配置 `allowedRoots` 与 `enabledTools`；<br>2. **修复 `authMode: "dual"` 误覆盖**：控制台 `/api/state` 与 `/api/policy` 正确识别并保留 `"dual"` 模式，保存策略不再回写为 `"legacy"`；<br>3. **修复 `mcp_hub` 全量重连**：不指定 `server` 全量重连时同步清零 `crashes` / `circuitUntil` 熔断器并主动重连 `direct` 服务。 | 多客户端共享本机时权限隔离更细，双模认证保存不回退，外部 MCP 全量重连一次恢复。 |
+| **v2.10.0** | **全新 Mission Control 桌面控制面板 + 自动弹出 + 更新提醒 + 15 项深度缺陷根治**：<br>1. **Linear/Raycast 风格桌面控制中心（`:28791`）**：新增左侧固定导航与 4 大视图——**实时执行雷达**（SSE 实时推送此刻正在调用的工具）、**谁在控制**（Gemini/Muse/Cue/Dot/Today 多端通道卡片与资源锁）、**派活给谁**（`发起方 → 执行方` 异步任务调度流与一键终止）、**功能健康体检矩阵**（10 大子系统 + 9 组 53 工具加载状态与未加载原因）；<br>2. **首次接入自动弹出独立小窗 + 双源克制更新提示**：任意云端客户端首次接入自动弹出 1 个无地址栏独立小窗（跨重启防抖绝不叠窗）；新增 GitHub Releases + npm registry 双源更新检测、顶部一次性轻量提示条与手动「检查更新 / 立即更新 / 跳过此版本」（支持 Windows `npm.cmd` 无 `EINVAL` 自更新）；<br>3. **15 项核心安全与可靠性修复**：修复默认全开时单客户端工具组裁剪崩溃（A1）、信号强杀进程误判退出码 0 导致不回滚（A10）、`run_pipeline` 遇失败任务或 `handoffRequired` 未中断（A4）、`write_file` 同 `idempotencyKey` 不同内容冲突拦截（A5）、`cocos_build` 无产物误报成功（A11）、专用派活入口同步启用守卫（A15）、DevTools 绑定标签页重选失败中止（A16）、跨端交接与实时遥测脱敏（A2/G3）、`securityProfile` 严格 400 fail-closed（G5）、重启后旧面板自动重载 CSRF（G6）与 SSE 去重防抖（G7）。 | 彻底解决“不知道有哪些功能生效、谁在控电脑、派活给谁、新版本不知道更新”的盲盒痛点，并一次性补齐多端隔离、流水线中断、信号回滚与幂等冲突等 15 项高危边界。 |
 | **v2.0.9** | **多 Agent 联合深审收口（31/31 自动化 CI 全绿）**：<br>1. **防破坏非 UTF-8 文件**：`edit_file` / `batch_edit` 改码前强制校验编码，拒绝将 GBK / UTF-16 文件静默写坏为乱码；<br>2. **安全边界与脱敏补盲**：`blockedPaths` 单文件黑名单扩展至同前缀旁车（`.tmp-*`/`.bak`/`~`）；`redactDeep` 超过最大深度不再放行密钥，新增 YAML 无引号敏感字段脱敏；`securityProfile` 拼错自动 fail-closed 退回只读；<br>3. **执行与终端可靠性**：同步命令超时回执显式标注 `cleanupConfirmed`（进程树清理确认）；`updateConfigLive` 改用唯一临时文件防并发竞态；`cancel_task` 每轮重读状态；`terminal_session` 超长输出改为顺序分页不丢头部；支持 `authMode: "dual"` 双模兼容。 | 彻底消除 Windows 中文 GBK 改坏、敏感临时副本漏拦、超深嵌套密钥漏脱敏与超长终端丢头问题。 |
 | **v2.0.1–v2.0.8** | **8 轮连续安全硬化、稳定性防崩、回滚完整性与实测精修（30/30 自动化 CI 全绿）**：<br>1. **单调策略收紧 + OAuth2 吊销闭环 + 路径/SSRF 防护**：子客户端 `policyOverrides` 只可收紧不可放宽全局 `securityProfile` / `enabledToolGroups`；补齐 `desktop_window_control` 路径白名单、`desktop_run_steps`/`mcp_hub(search)`/`browser_devtools(reconnect/select_page)` 策略拦截与 loopback-only `browserUrl`；OAuth2 吊销同步清退宽限期 Token 与 403/429 防点击劫持；<br>2. **进程防崩与并发治理**：修复 `terminal_session` `stdin` `EPIPE` 与 Windows 定时器抖动、POSIX 脱离启动与端口过滤、`new URL` 异常防挂死、`mcp_hub` 连接超时与配置同步、`devtools-bridge` 多端串行队列、`audit.jsonl` 自动轮转与 Windows `-EncodedCommand` 桌面提醒；<br>3. **备份防篡改 + 两阶段原子回滚 + 实测精修**：`.bak.json` SHA-256 强校验、`batch_edit` 两阶段预检与 `verify` 失败语义、`read_file`/`batch_read` 严格行号与 `N+1` 精准截断；修复 `toolchains` `#< CLIXML`、`list_skills` 来源消歧、`project_bootstrap` 记忆检索与一级子目录 `subPackageJsons`、跨平台 `vision.mjs` 尺寸/MIME 解析及 OpenAPI `securitySchemes`。 | 经过多轮云端 Linux 与本机 Windows 交叉极限压测，把改码回滚、安全边界、并发稳定性、流水线编排与跨平台发版打磨到生产级零死角。 |
 | **v2.0.0** | **全云端 AI 通用版（53 工具 / 9 大分组）+ OpenAPI 3.1 + 声明式管道 + 持久 UTF-8 终端 + P95 看板 + Windows 安全硬化**：<br>1. **全云端多端隔离（`clientPaths`）+ 内建 OpenAPI 3.1 出口 + CORS 白名单**：同时服务 **Gemini / Meta Muse / Today / Manus Cue / Claude / ChatGPT / Open WebUI / Dify**；新增 `GET /openapi.json?groups=...&maxOps=30` 与 `POST /rest/<tool>`，叠加桌面/浏览器防抢锁、DevTools 按端标签页隔离与跨端共享记忆同步；<br>2. **新增 4 大高频工具**：`run_pipeline`（无 `vm`/`eval` 安全多步编排）、`terminal_session`（纯 Node 持久交互终端，PowerShell 5.1 全流 UTF-8 零乱码/零 CLIXML）、`system_inspect`（7 项零 Shell 硬件/工具链/端口体检）、`browser_ask_user`（2FA/登录人工接力提醒）；<br>3. **9 大工具分组（`enabledToolGroups`）+ 网关可观测**：单工具 P95 延迟/错误率看板（`/api/metrics`）、工具拼写纠错、防呆热重载、Admin 1 键 `ast-grep`/`serena`/`context7` 预设、`cua-driver` 共享管道复用、单文本块合并防 UIA 树覆盖与 23 文件模块化拆分；<br>4. **安全与稳定性大扫除**：封堵 Windows `\\?\`/`\\.\`、NTFS `::$DATA` 与 8.3 短路径绕过，补齐 DevTools 全路径/写策略守卫，修复 `batch_edit(rollbackOnFail)`、端口去重、行数口径统一与 23/23 自动化回归测试。 | 从单一 Gemini 插件正式跃升为**全云端 AI 通用本地中枢**，一套本地内核同时赋能你手机和电脑上的所有云端 AI 产品，公网往返更少、上下文更省、安全与稳定性拉满。 |

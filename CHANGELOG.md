@@ -4,6 +4,15 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
 
 ---
 
+## [2.10.1] - 2026-12-16
+
+### Per-Client Permission Center, `authMode: "dual"` Preservation & Full `mcp_hub` Circuit Reset
+- **Per-Client Permission Center (`hub/server.mjs`, `hub/admin-console.mjs`)**: Added fine-grained per-client `allowedRoots` and `enabledTools` isolation with `GET/POST /api/clients/permissions` management endpoints in the local Mission Control console.
+- **Preserve `authMode: "dual"` in Mission Control (`hub/admin-console.mjs`)**: Fixed `/api/state` and `/api/policy` so `authMode: "dual"` is accurately reported and preserved instead of being overwritten as `"legacy"` when saving policy changes.
+- **Full `mcp_hub` Reconnect Circuit Reset (`hub/mcp-hub.mjs`)**: Full `reconnect` (without a specific `server` name) now resets tripped `crashes` / `circuitUntil` circuit-breaker states and actively reconnects `direct`-mode servers.
+
+---
+
 ## [2.10.0] - 2026-12-13
 
 ### Mission Control Desktop Console, Auto-Popup, Dual-Source Update Checker & 15 Hardening Fixes

@@ -1787,6 +1787,8 @@ export function startAdminConsole({
   toolGroupsCatalog = {},
   getClientsState = () => ({ clients: [], activeLocks: {} }),
   releaseLock = () => ({ released: 0 }),
+  getClientPermissions = () => ({ clients: [], toolGroups: {}, allToolsCount: 0, globalDefaults: {} }),
+  saveClientPermission = () => ({ ok: false, error: "Not configured" }),
   getLiveSnapshot = () => ({ ts: new Date().toISOString(), uptimeSec: 0, inFlight: [], recentActivity: [], clients: [], activeLocks: {}, tasks: [], runningTasksCount: 0 }),
   getHealthMatrix = () => ({ summary: {}, subsystems: [], groups: [] }),
   getTasksList = () => [],
@@ -2085,7 +2087,9 @@ export function startAdminConsole({
             pauseWrites: Boolean(cfg.pauseWrites),
             secretShield: cfg.secretShield !== false,
             sensitivePathGuard: cfg.sensitivePathGuard !== false,
-            authMode: String(cfg.authMode || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy",
+            authMode: ["legacy", "oauth2", "dual"].includes(String(cfg.authMode || "").trim().toLowerCase())
+              ? String(cfg.authMode).trim().toLowerCase()
+              : "legacy",
             allowAllPaths: Boolean(cfg.allowAllPaths),
             allowedRoots: Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [],
             enabledToolGroups: Array.isArray(cfg.enabledToolGroups) ? cfg.enabledToolGroups : [],
@@ -2129,7 +2133,8 @@ export function startAdminConsole({
         for (const k of allowedKeys) {
           if (Object.prototype.hasOwnProperty.call(body, k)) {
             if (k === "authMode") {
-              patch[k] = String(body[k] || "").trim().toLowerCase() === "oauth2" ? "oauth2" : "legacy";
+              const am = String(body[k] || "").trim().toLowerCase();
+              patch[k] = ["legacy", "oauth2", "dual"].includes(am) ? am : "legacy";
             } else if (k === "securityProfile") {
               const sp = String(body[k] ?? "").trim().toLowerCase();
               if (!["power", "standard", "readonly"].includes(sp)) {
@@ -2303,6 +2308,23 @@ export function startAdminConsole({
         const body = await readJsonBody(req);
         const out = releaseLock(body?.slot ? String(body.slot) : "");
         writeJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      if (url.pathname === "/api/clients/permissions" && req.method === "GET") {
+        writeJson(res, 200, getClientPermissions());
+        return;
+      }
+
+      if (url.pathname === "/api/clients/permissions" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const clientId = String(body?.clientId || "").trim();
+        if (!clientId) {
+          writeJson(res, 400, { ok: false, error: "Missing clientId" });
+          return;
+        }
+        const out = saveClientPermission(clientId, body?.patch || body);
+        writeJson(res, out?.ok ? 200 : 400, out);
         return;
       }
 

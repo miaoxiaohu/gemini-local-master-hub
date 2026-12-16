@@ -40,13 +40,26 @@
 
 ---
 
-> 🔥 **Featured Companion Site**: [**SoftSky · Global Free AI & Cloud Resource Radar**](https://wool.softsky.site/?sort=new) — live-curated directory of **6,172+** verified free LLM APIs, no-card credits, free image/video generators, forever-free VPS/GPUs & domains, auto-updated and deduplicated every 10 minutes!
+> [!TIP]
+> ### 🔥 Featured Companion Site · Global Free AI & Cloud Resource Radar: [**https://wool.softsky.site/?sort=new**](https://wool.softsky.site/?sort=new)
+> Live-curated directory of **6,300+** verified free LLM APIs, no-card credits, free image/video generators, forever-free VPS/GPUs, residential IPs & domains — auto-updated and deduplicated every 10 minutes!
 >
-> **Give Gemini Web, Desktop, and Mobile real hands and eyes on your local computer (`v2.10.0`, 53 tools across 9 groups) — with a brand-new Mission Control desktop console (auto-opens on first client connect), live execution radar, per-module health matrix, edit auto-rollback, persistent UTF-8 terminals, multi-step pipelines, Chrome & desktop control, and local CLI agent dispatch.**
+> 🎁 **Repo Bonus · 10 Free 1-Hour VIP Trial Codes (10 VIP unlocks each, first come first served)**
+> Visit [**wool.softsky.site**](https://wool.softsky.site/?sort=new) → Sign in → Redeem any code below (1 per account):
+>
+> | # | Code | # | Code |
+> | :-: | :--- | :-: | :--- |
+> | 1 | `TRY1H-524ECD-7D57D5` | 6 | `TRY1H-C6A012-013364` |
+> | 2 | `TRY1H-38938F-0786AF` | 7 | `TRY1H-F0129F-DA0E8F` |
+> | 3 | `TRY1H-1172B2-41376B` | 8 | `TRY1H-7CE193-D2BEDC` |
+> | 4 | `TRY1H-DCF3EB-EF8670` | 9 | `TRY1H-FB0E1E-664877` |
+> | 5 | `TRY1H-C0100C-F105E2` | 10 | `TRY1H-7F6C9E-2184F0` |
+
+> **Give Gemini Web, Desktop, and Mobile real hands and eyes on your local computer (`v2.10.1`, 53 tools across 9 groups) — with a brand-new Mission Control desktop console (auto-opens on first client connect), live execution radar, per-module health matrix, edit auto-rollback, persistent UTF-8 terminals, multi-step pipelines, Chrome & desktop control, and local CLI agent dispatch.**
 
 Out of the box, Gemini Web and Desktop stay trapped in the cloud — they cannot touch files on your disk, keep a terminal alive, run multi-step local tasks, inspect browser console errors, click desktop software, or coordinate the local coding agents already installed on your PC.
 
-**Gemini Local Master Hub (`v2.10.0`)** runs natively on **Windows, macOS, and Linux** and connects **Gemini** (plus any other cloud AI you use) to **53 local tools across 9 toggleable groups** over **Streamable HTTP MCP**, a built-in **OpenAPI 3.1 REST facade** (`/openapi.json`), or local **`--stdio`** — with free permanent HTTPS via **Tailscale Funnel**, **Cloudflare Tunnel**, or **`ngrok`**, and a redesigned **Mission Control Desktop Console (`http://127.0.0.1:28791`)** that stays strictly on localhost:
+**Gemini Local Master Hub (`v2.10.1`)** runs natively on **Windows, macOS, and Linux** and connects **Gemini** (plus any other cloud AI you use) to **53 local tools across 9 toggleable groups** over **Streamable HTTP MCP**, a built-in **OpenAPI 3.1 REST facade** (`/openapi.json`), or local **`--stdio`** — with free permanent HTTPS via **Tailscale Funnel**, **Cloudflare Tunnel**, or **`ngrok`**, and a redesigned **Mission Control Desktop Console (`http://127.0.0.1:28791`)** that stays strictly on localhost:
 
 - **Code Like a Local IDE — With an Automatic Safety Net**: Batch-read files, scan code outlines, search across your whole repo, and edit multiple files atomically; when post-edit checks fail, **`rollbackOnFail`** automatically restores everything, and every edit saves a **Checkpoint** you can roll back in one click.
 - **One Turn Instead of Ten — Faster & Cheaper**: Chain 1–15 local tool steps in a single remote round-trip via **`run_pipeline`** (zero `vm`/`eval`, recursion-guarded) and keep stateful **UTF-8 interactive terminals/REPLs** (`PowerShell`, `Bash`, `Python`, `Node`) alive across turns without native `node-pty` compilation or garbled CJK output.
@@ -61,7 +74,7 @@ Out of the box, Gemini Web and Desktop stay trapped in the cloud — they cannot
 
 | Platform / Directory | Status & Rating | Highlights |
 | :--- | :--- | :--- |
-| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **Officially Listed (`active`)** | Verified namespace `io.github.441777523/gemini-local-master-hub` auto-synced via GitHub OIDC to **`v2.10.0`** |
+| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **Officially Listed (`active`)** | Verified namespace `io.github.441777523/gemini-local-master-hub` auto-synced via GitHub OIDC to **`v2.10.1`** |
 | **[mcprush](https://mcprush.com/to/gemini-local-master-hub-mcp?ref=badge)** | **Security `A`** | Top security grade **`A`** (`high access, no sign-in`) despite full local system automation scope |
 | **[Glama](https://glama.ai/mcp/servers/441777523/gemini-local-master-hub)** | **Claimed · License `A` · TDQS `B` (`3.2/5.0`)** | Container-inspected listing: License **`A`**, Completeness **`4/5`**, Naming **`4/5`**, Quality **`B`**, Maintenance **`B`** |
 | **[OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/441777523/gemini-local-master-hub)** | **Live Automated Supply-Chain Audit (CodeQL + Dependabot)** | **`10/10`** across `Vulnerabilities`, `SAST`, `Security-Policy`, `Token-Permissions`, `Dependency-Update-Tool`, `Binary-Artifacts`, `Dangerous-Workflow`, and `License` |
@@ -86,7 +99,12 @@ One local hub simultaneously serves all your cloud AI products — each with its
 
 ---
 
-## What's New in `v2.10.0` (Latest · Full Notes: [CHANGELOG.md](./CHANGELOG.md))
+## What's New in `v2.10.1` (Latest · Full Notes: [CHANGELOG.md](./CHANGELOG.md))
+- **Per-Client Permission Center** — Added fine-grained per-client `allowedRoots` and `enabledTools` isolation with `GET/POST /api/clients/permissions` management endpoints.
+- **Preserve `authMode: "dual"` in Mission Control** — Fixed `/api/state` and `/api/policy` so `"dual"` mode is preserved instead of being overwritten as `"legacy"` on save.
+- **Full `mcp_hub` Reconnect Circuit Reset** — Full `reconnect` now clears tripped `crashes` / `circuitUntil` states and actively reconnects `direct` servers.
+
+## What's New in `v2.10.0`
 - **Redesigned Mission Control Desktop Console (`http://127.0.0.1:28791`)** — Linear/Raycast-inspired sidebar UI with 4 views: **Mission Control** (SSE live in-flight radar, per-client control cards, `caller → target` dispatch task pipeline with 1-click cancel), **Health & Tools** (10-subsystem diagnostics + 9-group 53-tool load matrix), **Security & Access** (auto-popup settings, endpoints, OAuth PIN, security switches, checkpoints), and **Audit & Metrics** (P95 table + client-attributed redacted logs).
 - **Smart Auto-Open Frameless Window & Non-Intrusive Update Checker** — Automatically opens a single frameless Edge/Chrome App window on first client connect (once per session with 90s cross-restart debounce; never stacks windows), plus 2-hour dual-source update checks (GitHub Releases + npm registry fallback) with a dismissible top banner and user-triggered Check / Apply / Skip update dialog (Windows `npm.cmd` safe via `resolveWindowsSpawn`).
 - **15 Security & Reliability Fixes** — Fixed `createMcpServer` tool-group intersection crash when global groups default to all (`A1`); strict signal-termination failure detection so killed verification processes trigger `batch_edit` rollback (`A10`); `run_pipeline` halts on failed/missing tasks and `handoffRequired` (`A4`); `write_file` `idempotencyKey` content-hash conflict guard (`A5`); `cocos_build` artifact existence check (`A11`); unified agent-enabled guard across `dispatch_antigravity`/`dispatch_gemini_cli` (`A15`); `browser_devtools` abort on failed bound-tab re-selection (`A16`); Secret Shield redaction on live telemetry & shared-memory handoffs (`A2`/`G3`); fail-closed HTTP 400 on invalid `securityProfile` (`G5`); automatic CSRF reload on Hub restart (`G6`); and debounced deduplicated SSE (`G7`).

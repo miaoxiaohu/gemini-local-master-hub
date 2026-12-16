@@ -930,7 +930,7 @@
         <img src="/icon.png?v=official" alt="Gemini Local Master Hub">
       </div>
       <div style="min-width:0;">
-        <div class="brand-title">Gemini Hub</div>
+        <div class="brand-title" id="brandTitle">Gemini Hub</div>
         <div class="brand-meta">
           <span class="ver-chip mono" id="verBadge">v-</span>
           <span id="osBadge" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">-</span>
@@ -1043,7 +1043,7 @@
       <!-- ==================== OVERVIEW (APPLE BENTO GRID) ==================== -->
       <div class="ov-header" data-group="overview">
         <div>
-          <h1 class="ov-title">Gemini Local Master Hub</h1>
+          <h1 class="ov-title" id="ovMainTitle">Gemini Local Master Hub</h1>
           <div class="ov-subtitle">
             <span class="dot"></span>
             <span id="heroBadge">-</span>
@@ -1284,6 +1284,16 @@
             <div class="url-line"><span class="mono" id="oauthUrl">-</span><button onclick="copyText(document.getElementById('oauthUrl').textContent)">Copy</button></div>
           </div>
           <div class="row-desc" id="inactiveEndpointNote" style="margin-top:4px;font-size:11.5px;"></div>
+          <div class="row stack" style="margin-top:8px;">
+            <div>
+              <div class="row-label" data-i18n="serverNameLabel">MCP 服务名称 (serverName)</div>
+              <div class="row-desc" data-i18n="serverNameDesc">自定义 MCP Server 标识名、OAuth 授权页及控制台显示名称（留空恢复默认）</div>
+            </div>
+            <div style="display:flex;gap:6px;width:100%;">
+              <input type="text" id="serverNameInput" maxlength="64" style="flex:1;" placeholder="Gemini Local Master Hub">
+              <button type="button" class="primary" id="saveServerNameBtn" data-i18n="saveServerName">保存名称</button>
+            </div>
+          </div>
           <div class="row stack" style="margin-top:8px;">
             <div>
               <div class="row-label" data-i18n="tunnelModeLabel">穿透模式 (重启守护进程生效)</div>
@@ -2071,7 +2081,15 @@ function renderStateUi(s) {
   document.getElementById("swSecretShield").checked = Boolean(s.policy.secretShield);
   document.getElementById("swSensitiveGuard").checked = Boolean(s.policy.sensitivePathGuard);
   const authSel = document.getElementById("authModeSel");
-  if (document.activeElement !== authSel) authSel.value = isOAuth ? "oauth2" : "legacy";
+  if (document.activeElement !== authSel) authSel.value = ["legacy", "oauth2", "dual"].includes(s.policy.authMode) ? s.policy.authMode : (isOAuth ? "oauth2" : "legacy");
+  const customName = String(s.policy.serverName || "").trim();
+  const snInput = document.getElementById("serverNameInput");
+  if (snInput && document.activeElement !== snInput) snInput.value = customName;
+  const ovTitleEl = document.getElementById("ovMainTitle");
+  if (ovTitleEl) ovTitleEl.textContent = customName || "Gemini Local Master Hub";
+  const brandTitleEl = document.getElementById("brandTitle");
+  if (brandTitleEl) brandTitleEl.textContent = customName || "Gemini Hub";
+  document.title = (customName || "Gemini Local Master Hub") + " · Mission Control";
   document.getElementById("swAllowAll").checked = Boolean(s.policy.allowAllPaths);
   const aoEl = document.getElementById("autoOpenSel");
   if (aoEl && document.activeElement !== aoEl) aoEl.value = s.policy.autoOpenStudio || "on-client";
@@ -2854,6 +2872,17 @@ document.getElementById("tunnelModeSel").onchange = (e) => savePolicy({ tunnelMo
 document.getElementById("autoOpenSel").onchange = (e) => savePolicy({ autoOpenStudio: e.target.value });
 document.getElementById("winModeSel").onchange = (e) => savePolicy({ studioWindowMode: e.target.value });
 document.getElementById("swAllowAll").onchange = (e) => savePolicy({ allowAllPaths: e.target.checked });
+async function commitServerName() {
+  const inp = document.getElementById("serverNameInput");
+  if (!inp) return;
+  const val = inp.value.trim();
+  await savePolicy({ serverName: val });
+  toast(val ? ((LANG === "zh" ? "MCP 名称已更新为: " : "MCP name updated: ") + val) : (LANG === "zh" ? "已恢复默认 MCP 名称" : "Reset to default MCP name"));
+}
+const saveServerNameBtn = document.getElementById("saveServerNameBtn");
+if (saveServerNameBtn) saveServerNameBtn.onclick = commitServerName;
+const serverNameInputEl = document.getElementById("serverNameInput");
+if (serverNameInputEl) serverNameInputEl.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); commitServerName(); } };
 
 async function triggerPopout() {
   const r = await apiPost("/api/studio/popout", { mode: "app" });

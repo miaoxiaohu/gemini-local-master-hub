@@ -2099,7 +2099,8 @@ export function startAdminConsole({
               : "on-client",
             studioWindowMode: ["app", "browser"].includes(String(cfg.studioWindowMode || "").toLowerCase())
               ? String(cfg.studioWindowMode).toLowerCase()
-              : "app"
+              : "app",
+            serverName: String(cfg.serverName || "").trim()
           },
           toolGroupsCatalog,
           clientsState: getClientsState(),
@@ -2127,7 +2128,7 @@ export function startAdminConsole({
           "readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard",
           "authMode", "allowAllPaths", "allowedRoots", "tunnelMode", "securityProfile",
           "pauseWrites", "externalMcpServers", "enabledToolGroups", "visionProxyUrl",
-          "allowedOrigins", "autoOpenStudio", "studioWindowMode"
+          "allowedOrigins", "autoOpenStudio", "studioWindowMode", "serverName"
         ];
         const patch = {};
         for (const k of allowedKeys) {
@@ -2150,6 +2151,8 @@ export function startAdminConsole({
             } else if (k === "studioWindowMode") {
               const w = String(body[k] || "app").trim().toLowerCase();
               patch[k] = ["app", "browser"].includes(w) ? w : "app";
+            } else if (k === "serverName") {
+              patch[k] = String(body[k] ?? "").trim().slice(0, 64);
             } else {
               patch[k] = body[k];
             }

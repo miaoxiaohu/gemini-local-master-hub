@@ -112,7 +112,7 @@ function writeJson(res, status, obj, extraHeaders = {}) {
   res.end(JSON.stringify(obj));
 }
 
-function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, csrfToken, formAction, errorMsg = "", lockedUntil = 0, userNote = "", hiddenFields = {} }) {
+function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, csrfToken, formAction, errorMsg = "", lockedUntil = 0, userNote = "", hiddenFields = {}, hubName = "Gemini Local Master Hub" }) {
   const hiddenInputs = Object.entries(hiddenFields)
     .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
     .join("\n");
@@ -126,7 +126,7 @@ function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/png" href="/icon.png">
-<title>Authorize Connection — Gemini Local Master Hub</title>
+<title>Authorize Connection — ${escapeHtml(hubName)}</title>
 <style>
   :root { color-scheme: light; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; background: linear-gradient(135deg, #f4f5f7 0%, #eaedf7 100%); color: #32325d; display: grid; place-items: center; min-height: 100vh; padding: 20px; }
@@ -156,7 +156,7 @@ function renderApprovalHtml({ clientName, clientId, redirectHost, scope, state, 
   <div class="card">
     <div class="badge">OAuth 2.1 · Local Owner Gate</div>
     <h1>Approve MCP Connection</h1>
-    <p class="sub">An external AI client is requesting access to your local <strong>Gemini Local Master Hub</strong>. Enter the one-time approval PIN displayed in your local terminal or Admin Console.</p>
+    <p class="sub">An external AI client is requesting access to your local <strong>${escapeHtml(hubName)}</strong>. Enter the one-time approval PIN displayed in your local terminal or Admin Console.</p>
     ${lockBanner}
     <div class="meta">
       <div><span class="k">Client</span><span class="v">${escapeHtml(clientName || clientId)}</span></div>
@@ -416,6 +416,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     pruneEphemeral();
     const pathname = url.pathname;
     const origin = resolvePublicOrigin(req);
+    const hubDisplayName = String(getConfig()?.serverName || "").trim() || "Gemini Local Master Hub";
 
     // 1. RFC 9728 Protected Resource Metadata (only reached when authMode === 'oauth2')
     if ((pathname === "/.well-known/oauth-protected-resource" || pathname === "/.well-known/oauth-protected-resource/mcp") && req.method === "GET") {
@@ -424,7 +425,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         authorization_servers: [origin],
         bearer_methods_supported: ["header"],
         scopes_supported: ["mcp:tools"],
-        resource_name: "Gemini Local Master Hub",
+        resource_name: hubDisplayName,
         logo_uri: `${origin}/icon.png`
       });
       return true;
@@ -545,6 +546,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
       const html = renderApprovalHtml({
         clientName: client?.client_name || clientId,
         clientId,
+        hubName: hubDisplayName,
         redirectHost: vUri.url.hostname,
         scope,
         state: stateParam,
@@ -645,6 +647,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
+          hubName: hubDisplayName,
           redirectHost: vUri.url.hostname,
           scope,
           state: stateParam,
@@ -676,6 +679,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
         res.end(renderApprovalHtml({
           clientName: client?.client_name || clientId,
           clientId,
+          hubName: hubDisplayName,
           redirectHost: vUri.url.hostname,
           scope,
           state: stateParam,

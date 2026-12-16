@@ -2819,8 +2819,9 @@ function createMcpServer(requestContext = {}) {
     if (explicitEnabledToolsSet && !explicitEnabledToolsSet.has(name)) return false;
     return true;
   };
+  const customServerName = String(config.serverName || "").trim();
   const server = new McpServer({
-    name: "gemini-local-master-hub",
+    name: customServerName || "gemini-local-master-hub",
     version: HUB_VERSION
   });
   const _origRegisterTool = server.tool.bind(server);
@@ -4276,6 +4277,7 @@ const httpServer = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       service: "gemini-local-master-hub",
+      serverName: String(config.serverName || "").trim() || "Gemini Local Master Hub",
       version: HUB_VERSION,
       platform: process.platform,
       authMode,
@@ -4429,6 +4431,7 @@ const httpServer = http.createServer(async (req, res) => {
         tools: listRes?.tools || [],
         serverUrl: `${proto}://${safeHost}${effectivePathname}/rest`,
         version: HUB_VERSION,
+        title: `${String(config.serverName || "").trim() || "Gemini Local Master Hub"} (OpenAPI Bridge)`,
         maxOps,
         authMode
       });

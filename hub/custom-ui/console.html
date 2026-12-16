@@ -784,6 +784,32 @@
   .tg-cnt { font-size: 11px; opacity: .7; font-weight: 500; }
   .upd-log { display: none; background: var(--fill-1); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; font-size: 11.5px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin-top: 10px; color: var(--text); }
 
+  /* Live Radar, Tool Groups Health Matrix & Per-Client Permission Editor */
+  .radar-idle { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 11px; background: var(--fill-1); border: 1px dashed var(--border-strong); font-size: 12px; color: var(--muted); }
+  .radar-call { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 11px; background: var(--accent-soft); border: 1px solid rgba(0, 113, 227, 0.28); margin-bottom: 8px; }
+  .radar-call:last-child { margin-bottom: 0; }
+  .tg-matrix-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .tg-matrix-chip { font-size: 10.5px; padding: 1px 6px; border-radius: 6px; background: var(--fill-2); color: var(--text-2); border: 1px solid var(--border); }
+  .cp-card { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; background: var(--fill-1); }
+  .cp-card:last-child { margin-bottom: 0; }
+  .cp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .cp-detail { display: none; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border-strong); }
+  .cp-detail.open { display: block; }
+  .cp-section { margin-bottom: 10px; }
+  .cp-section:last-child { margin-bottom: 0; }
+  .cp-sec-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+  .cp-roots-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+  .cp-root-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 3px 8px; border-radius: 8px; background: var(--surface-solid); border: 1px solid var(--border); color: var(--text); }
+  .cp-root-chip button { border: none; background: transparent; color: var(--muted); padding: 0 2px; font-size: 13px; line-height: 1; cursor: pointer; }
+  .cp-root-chip button:hover { color: var(--danger-text); }
+  .cp-groups-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cp-tools-box { margin-top: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-solid); padding: 8px 10px; }
+  .cp-tools-box summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-2); user-select: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cp-tools-grid { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .cp-tool-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 3px 7px; border-radius: 7px; background: var(--fill-1); border: 1px solid var(--border); color: var(--text-2); cursor: pointer; user-select: none; }
+  .cp-tool-chip input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .cp-tool-group-lbl { font-size: 11px; font-weight: 700; color: var(--muted); margin: 8px 0 4px; text-transform: uppercase; letter-spacing: 0.03em; }
+
   /* ==================== Modals & Spotlight Ctrl+K ==================== */
   .modal-mask {
     display: none;
@@ -1195,14 +1221,30 @@
       <div class="bento-grid" data-group="overview">
         <div class="card span-7">
           <div class="card-head">
-            <div class="card-title" data-i18n="ovRecentCallsTitle">最新实时调用流（最新 10 条）</div>
+            <div class="seg-group" id="ovActivityTabGroup">
+              <button type="button" class="seg-btn active" data-act-tab="recent" data-i18n="ovTabRecentCalls">最新调用流</button>
+              <button type="button" class="seg-btn" data-act-tab="radar">
+                <span data-i18n="ovTabRadar">实时执行雷达</span>
+                <span class="tag off" id="ovRadarBadge" style="margin-left:4px;padding:0 6px;font-size:10px;">0</span>
+              </button>
+            </div>
             <button type="button" class="sec-link" data-jump="audit" data-i18n="goAudit">完整日志 →</button>
           </div>
-          <div class="audit-scroll" style="max-height:282px;flex:1;">
+          <div id="ovPaneRecentCalls" class="audit-scroll" style="max-height:282px;flex:1;">
             <table class="audit-table">
               <thead><tr><th>Time</th><th>Tool</th><th>Status</th><th>Duration</th><th>Detail</th></tr></thead>
               <tbody id="ovRecentCallsBody"></tbody>
             </table>
+          </div>
+          <div id="ovPaneRadar" style="display:none;flex-direction:column;gap:8px;flex:1;">
+            <div id="ovRadarInflight"></div>
+            <div class="sub-head" style="margin:2px 0 0;" data-i18n="ovRadarRecent">按调用方实时动态（SSE 推送）</div>
+            <div class="audit-scroll" style="max-height:190px;flex:1;">
+              <table class="audit-table">
+                <thead><tr><th>Time</th><th>Client</th><th>Tool</th><th>Status</th><th>Duration</th><th>Args</th></tr></thead>
+                <tbody id="ovRadarActivityBody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
 
@@ -1248,6 +1290,10 @@
           <div class="card-head">
             <div class="seg-group" id="ovInfraTabGroup">
               <button type="button" class="seg-btn active" data-infra-tab="health" data-i18n="ovHealthTitle">子系统健康矩阵</button>
+              <button type="button" class="seg-btn" data-infra-tab="groups">
+                <span data-i18n="ovGroupsTitle">工具组矩阵</span>
+                <span class="tag note" id="ovGroupsBadge" style="margin-left:4px;padding:0 6px;font-size:10px;">-</span>
+              </button>
               <button type="button" class="seg-btn" data-infra-tab="system" data-i18n="ovSysTitle">系统与安全状态</button>
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
@@ -1257,6 +1303,9 @@
           </div>
           <div id="ovPaneHealth">
             <div class="health-grid" id="ovHealthGrid"></div>
+          </div>
+          <div id="ovPaneGroups" style="display:none;">
+            <div class="health-grid" id="ovToolGroupsGrid"></div>
           </div>
           <div id="ovPaneSystem" style="display:none;">
             <table class="kv-table"><tbody id="ovSysBody"></tbody></table>
@@ -1345,7 +1394,7 @@
         <!-- Access Card 4: Per-Client Permissions (v2.10.1+) -->
         <div class="card wide" data-group="access">
           <h2><span data-i18n="clientPermsTitle">分端独立权限配置 (clientPaths)</span><button type="button" id="refreshClientPermsBtn" class="sm">Refresh</button></h2>
-          <div id="clientPermsList" style="max-height:240px;overflow:auto;"></div>
+          <div id="clientPermsList" style="max-height:600px;overflow:auto;"></div>
         </div>
 
         <!-- Security Card 1: Live Policy -->
@@ -1452,7 +1501,13 @@
 
         <!-- Agents Card 2: External MCP Hub -->
         <div class="card wide" data-group="agents">
-          <h2><span data-i18n="mcpHubTitle">外部 stdio MCP 聚合（mcp_hub）</span><button type="button" class="primary sm" id="scanMcpBtn" data-i18n="scanMcp">扫描本机 IDE</button></h2>
+          <h2>
+            <span data-i18n="mcpHubTitle">外部 stdio MCP 聚合（mcp_hub）</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <button type="button" class="sm" id="reconnectAllMcpBtn" data-i18n="reconnectAllMcp">全量重连 / 复位熔断</button>
+              <button type="button" class="primary sm" id="scanMcpBtn" data-i18n="scanMcp">扫描本机 IDE</button>
+            </div>
+          </h2>
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
             <button type="button" class="sm" data-action="mcp-preset" data-val="ast-grep">+ ast-grep</button>
             <button type="button" class="sm" data-action="mcp-preset" data-val="serena">+ serena</button>
@@ -1628,8 +1683,18 @@ const I18N = {
     ovRecentClients: "最近活跃客户端 / 已授权设备",
     ovTopToolsTitle: "今日热门工具 (Top 6)",
     ovRecentCallsTitle: "最新实时调用流（最新 10 条）",
+    ovTabRecentCalls: "最新调用流",
+    ovTabRadar: "实时执行雷达",
+    ovRadarRecent: "按调用方实时动态（SSE 推送）",
+    ovGroupsTitle: "工具组矩阵",
     goAudit: "完整日志 →",
     endpointsTitle: "MCP 接入端点与穿透",
+    serverNameLabel: "MCP 服务名称 (serverName)",
+    serverNameDesc: "自定义 MCP Server 标识名、OAuth 授权页及控制台显示名称（留空恢复默认）",
+    saveServerName: "保存名称",
+    clientPermsTitle: "分端独立权限配置 (clientPaths)",
+    optDual: "双模式兼容 (SecretPath + OAuth 2.1)",
+    reconnectAllMcp: "全量重连 / 复位熔断",
     secretUrlHint: "快速直连链接（SecretPath · 推荐 Gemini 网页/桌面端一步直连）：",
     copyFullUrl: "复制完整链接",
     rotateSecret: "一键换锁",
@@ -1731,8 +1796,18 @@ const I18N = {
     ovRecentClients: "Recent Active Clients / Authorized Devices",
     ovTopToolsTitle: "Today's Top Tools (Top 6)",
     ovRecentCallsTitle: "Latest Live Calls (Last 10)",
+    ovTabRecentCalls: "Recent Calls",
+    ovTabRadar: "Live Radar",
+    ovRadarRecent: "Per-Client Live Activity (SSE)",
+    ovGroupsTitle: "Tool Groups",
     goAudit: "Full Log →",
     endpointsTitle: "MCP Endpoints & Tunnel",
+    serverNameLabel: "MCP Server Name (serverName)",
+    serverNameDesc: "Customize MCP server display name, OAuth consent page & console title (blank = default)",
+    saveServerName: "Save Name",
+    clientPermsTitle: "Per-Client Permissions (clientPaths)",
+    optDual: "Dual Mode (SecretPath + OAuth 2.1)",
+    reconnectAllMcp: "Reconnect All / Reset Circuits",
     secretUrlHint: "Quick Direct URL (SecretPath · Best for Gemini Web/Desktop 1-step setup):",
     copyFullUrl: "Copy Full URL",
     rotateSecret: "Rotate SecretPath",
@@ -2189,6 +2264,46 @@ async function refreshUpdate(force = false) {
   } catch {}
 }
 
+function fmtDurMs(ms) {
+  const n = Math.max(0, Math.round(Number(ms) || 0));
+  if (n < 1000) return n + "ms";
+  if (n < 60000) return (n / 1000).toFixed(1) + "s";
+  const m = Math.floor(n / 60000);
+  const s = Math.floor((n % 60000) / 1000);
+  return m + "m " + s + "s";
+}
+
+function renderHealthToolGroups(groups, summary) {
+  const badge = document.getElementById("ovGroupsBadge");
+  if (badge && summary) {
+    badge.textContent = (summary.loadedTools || 0) + "/" + (summary.totalTools || 0);
+  }
+  const grid = document.getElementById("ovToolGroupsGrid");
+  if (!grid) return;
+  const list = Array.isArray(groups) ? groups : [];
+  if (!list.length) {
+    grid.innerHTML = renderEmptyState(LANG === "zh" ? "暂无工具组矩阵数据" : "No tool groups data");
+    return;
+  }
+  grid.innerHTML = list.map((g) => {
+    const dotCls = g.status === "ok" ? "ok" : (g.status === "warn" ? "warn" : "");
+    const tagCls = g.status === "ok" ? "ok" : (g.status === "warn" ? "warn" : "off");
+    const stTxt = g.status === "ok"
+      ? (LANG === "zh" ? "已加载" : "Loaded")
+      : (g.status === "warn" ? (LANG === "zh" ? "策略受限" : "Restricted") : (LANG === "zh" ? "未加载" : "Unloaded"));
+    const chips = (g.tools || []).map((t) => '<span class="tg-matrix-chip mono">' + esc(t) + '</span>').join("");
+    return '<div class="health-item" title="' + esc(g.reason || "") + '">' +
+      '<div class="health-top">' +
+        '<span class="health-name"><span class="h-dot ' + dotCls + '"></span>' + esc(g.label || g.id) + ' <span class="mono" style="font-size:11px;color:var(--muted);">(' + (g.toolCount || 0) + ')</span></span>' +
+        '<label class="switch"><input type="checkbox" data-action="toggle-tool-group" data-tg-scope="matrix" data-val="' + encodeURIComponent(g.id) + '" ' + (g.enabled ? "checked" : "") + '><span class="slider"></span></label>' +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;"><span class="tag ' + tagCls + '">' + stTxt + '</span><span class="mono" style="font-size:11px;color:var(--muted);">' + esc(g.id) + '</span></div>' +
+      '<div class="row-desc" style="font-size:11.5px;margin-top:0;">' + esc(g.reason || "-") + '</div>' +
+      (chips ? '<div class="tg-matrix-chips">' + chips + '</div>' : '') +
+    '</div>';
+  }).join("");
+}
+
 async function refreshHealth() {
   try {
     const h = await apiGet("/api/health-matrix");
@@ -2215,6 +2330,7 @@ async function refreshHealth() {
     if (sum && h?.summary) {
       sum.textContent = (h.summary.loadedTools || 0) + "/" + (h.summary.totalTools || 0) + " tools · " + okCount + " OK";
     }
+    renderHealthToolGroups(h?.groups || [], h?.summary || null);
     if (!grid) return;
     grid.innerHTML = list.map((sub) => {
       const dotCls = sub.status === "ok" ? "ok" : (sub.status === "warn" ? "warn" : "");
@@ -2227,7 +2343,59 @@ async function refreshHealth() {
   } catch {}
 }
 
-function renderTasksList(tasks) {
+let LAST_LIVE = null;
+function renderLiveRadar(live) {
+  const inFlight = Array.isArray(live?.inFlight) ? live.inFlight : [];
+  const recent = Array.isArray(live?.recentActivity) ? live.recentActivity : [];
+  const badge = document.getElementById("ovRadarBadge");
+  if (badge) {
+    badge.textContent = String(inFlight.length);
+    badge.className = "tag " + (inFlight.length > 0 ? "warn" : "off");
+  }
+  const box = document.getElementById("ovRadarInflight");
+  if (box) {
+    if (!inFlight.length) {
+      const sp = live?.securityProfile || STATE?.policy?.securityProfile || "power";
+      box.innerHTML = '<div class="radar-idle"><span style="display:flex;align-items:center;gap:8px;"><span class="dot"></span>' +
+        (LANG === "zh" ? "当前所有通道空闲待命 —— 客户端调用工具时会在此实时显示进度" : "All channels idle — live tool calls appear here in real time") +
+        '</span><span class="tag off mono">' + esc(sp) + '</span></div>';
+    } else {
+      box.innerHTML = inFlight.map((c) =>
+        '<div class="radar-call">' +
+          '<div style="min-width:0;flex:1;">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<span class="dot pulse"></span>' +
+              '<strong class="mono" style="font-size:12px;">' + esc(c.clientId || c.principal || "client") + '</strong>' +
+              '<span style="color:var(--muted);">→</span>' +
+              '<span class="tag warn mono">' + esc(c.toolName || "tool") + '</span>' +
+            '</div>' +
+            '<div class="row-desc mono" style="margin-top:3px;word-break:break-all;">' + esc(c.argsSummary || "executing...") + '</div>' +
+          '</div>' +
+          '<span class="tag note mono">' + fmtDurMs(c.elapsedMs) + '</span>' +
+        '</div>'
+      ).join("");
+    }
+  }
+  const tbody = document.getElementById("ovRadarActivityBody");
+  if (tbody) {
+    tbody.innerHTML = recent.slice(0, 25).map((r) => {
+      const tsStr = String(r.ts || "").slice(11, 19);
+      const stTag = r.ok === false ? '<span class="tag err">ERR</span>' : '<span class="tag ok">OK</span>';
+      const redTag = r.redactedCount > 0 ? ' <span class="tag warn">🔒' + r.redactedCount + '</span>' : "";
+      const latCls = r.durationMs != null ? (r.durationMs > 1500 ? " lat-slow" : (r.durationMs < 120 ? " lat-fast" : "")) : "";
+      return '<tr>' +
+        '<td class="mono" style="white-space:nowrap;color:var(--muted);">' + esc(tsStr) + '</td>' +
+        '<td class="mono" style="white-space:nowrap;">' + esc(r.clientId || r.principal || "-") + '</td>' +
+        '<td class="mono" style="white-space:nowrap;font-weight:500;">' + esc(r.toolName || "-") + '</td>' +
+        '<td style="white-space:nowrap;">' + stTag + redTag + '</td>' +
+        '<td class="mono' + latCls + '" style="white-space:nowrap;text-align:right;">' + (r.durationMs != null ? fmtDurMs(r.durationMs) : "-") + '</td>' +
+        '<td class="mono detail-cell" title="' + esc(r.argsSummary || "") + '">' + esc((r.argsSummary || "-").slice(0, 90)) + '</td>' +
+      '</tr>';
+    }).join("") || '<tr><td colspan="6" style="color:var(--muted);padding:14px;text-align:center;">' + (LANG === "zh" ? "暂无实时执行记录" : "No live execution events yet") + '</td></tr>';
+  }
+}
+
+function renderTasksList(tasks, inFlightCount = 0) {
   const box = document.getElementById("ovTasksList");
   const badge = document.getElementById("ovTasksBadge");
   if (!box) return;
@@ -2237,7 +2405,8 @@ function renderTasksList(tasks) {
     badge.textContent = String(runningCnt);
     badge.className = "tag " + (runningCnt > 0 ? "warn" : "off");
   }
-  setNavBadge("navBadgeOverview", runningCnt > 0 ? String(runningCnt) : "", "warn");
+  const activeTotal = runningCnt + Math.max(0, Number(inFlightCount) || 0);
+  setNavBadge("navBadgeOverview", activeTotal > 0 ? String(activeTotal) : "", "warn");
   if (!list.length) {
     box.innerHTML = renderEmptyState(LANG === "zh" ? "暂无后台异步任务记录" : "No background tasks yet");
     return;
@@ -2261,9 +2430,15 @@ function renderTasksList(tasks) {
 async function refreshLive() {
   try {
     const [live, tasksRes] = await Promise.all([apiGet("/api/live"), apiGet("/api/tasks?limit=15")]);
-    renderTasksList(tasksRes?.tasks || live?.tasks || []);
-    if (STATE && live?.activeLocks) {
-      STATE.clientsState = { ...(STATE.clientsState || {}), activeLocks: live.activeLocks };
+    LAST_LIVE = live || null;
+    renderLiveRadar(live);
+    renderTasksList(tasksRes?.tasks || live?.tasks || [], live?.inFlight?.length || 0);
+    if (STATE && live) {
+      STATE.clientsState = {
+        ...(STATE.clientsState || {}),
+        activeLocks: live.activeLocks || STATE.clientsState?.activeLocks || {},
+        liveClients: Array.isArray(live.clients) ? live.clients : (STATE.clientsState?.liveClients || [])
+      };
       renderClientsLocks(STATE);
     }
   } catch {}
@@ -2296,14 +2471,32 @@ function renderToolGroups(s) {
 
 function renderClientsLocks(s) {
   const box = document.getElementById("clientsLocksList");
-  const clients = s.clientsState?.clients || [];
+  const liveClients = Array.isArray(s.clientsState?.liveClients) ? s.clientsState.liveClients : [];
+  const staticClients = s.clientsState?.clients || [];
+  const clients = liveClients.length ? liveClients : staticClients;
   const locks = s.clientsState?.activeLocks || {};
   const lockKeys = Object.keys(locks);
   let html = "";
   if (clients.length) {
     html += clients.map((c) => {
-      const tags = [c.readOnlyMode ? "RO" : "", c.disableShell ? "NoShell" : "", c.securityProfile || "", c.pauseWrites ? "423" : "", c.enabledToolGroups ? ("groups:" + c.enabledToolGroups.join(",")) : "all-tools"].filter(Boolean).join(" · ");
-      return '<div class="row" style="padding:7px 0;"><div><div class="row-label mono" style="font-size:12px;">' + esc(c.id) + '</div><div class="row-desc">' + esc(tags) + '</div></div></div>';
+      const st = c.status || "standby";
+      const stCls = st === "busy" ? "warn" : (st === "online" ? "ok" : "off");
+      const stLbl = st === "busy"
+        ? (LANG === "zh" ? "执行中" : "BUSY")
+        : (st === "online" ? (LANG === "zh" ? "在线" : "ONLINE") : (st === "idle" ? (LANG === "zh" ? "近期" : "IDLE") : (LANG === "zh" ? "待命" : "STANDBY")));
+      const tags = [
+        c.securityProfile || "",
+        c.readOnlyMode ? "RO" : "",
+        c.disableShell ? "NoShell" : "",
+        c.pauseWrites ? "423" : "",
+        c.currentTool ? ("running: " + c.currentTool) : (c.lastTool ? ("last: " + c.lastTool) : ""),
+        c.totalCalls ? (c.totalCalls + " calls") : "",
+        c.enabledToolGroups ? ("groups:" + c.enabledToolGroups.join(",")) : ""
+      ].filter(Boolean).join(" · ");
+      return '<div class="row" style="padding:7px 0;"><div><div class="row-label mono" style="font-size:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+        '<span>' + esc(c.id) + '</span>' +
+        '<span class="tag ' + stCls + '">' + stLbl + '</span>' +
+        '</div><div class="row-desc">' + esc(tags || "all-tools") + '</div></div></div>';
     }).join("");
   } else {
     html += '<div class="row-desc">' + (LANG === "zh" ? "当前为单端 SecretPath / OAuth2 模式（未配置多端 clientPaths）。" : "Single-client SecretPath / OAuth2 mode (no clientPaths configured).") + '</div>';
@@ -2319,31 +2512,142 @@ function renderClientsLocks(s) {
   box.innerHTML = html;
 }
 
+let CLIENT_PERMS_CACHE = { clients: [], toolGroups: {}, allToolsCount: 0, globalDefaults: {} };
+const CLIENT_PERMS_OPEN = new Set();
+const CLIENT_PERMS_ROOTS = new Map();
+
+function toLocalDatetimeValue(isoStr) {
+  if (!isoStr) return "";
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function renderClientPermRootsHtml(clientId) {
+  const roots = CLIENT_PERMS_ROOTS.get(clientId) || [];
+  if (!roots.length) {
+    return '<span class="row-desc">' + (LANG === "zh" ? "当前为空（沿用全局工作区目录）" : "Empty (inherits global allowedRoots)") + '</span>';
+  }
+  return roots.map((r) =>
+    '<span class="cp-root-chip mono"><span>' + esc(r) + '</span><button type="button" data-action="cp-remove-root" data-client="' + encodeURIComponent(clientId) + '" data-val="' + encodeURIComponent(r) + '" title="Remove">×</button></span>'
+  ).join("");
+}
+
+function renderClientPermissionsList() {
+  const box = document.getElementById("clientPermsList");
+  if (!box) return;
+  const clients = CLIENT_PERMS_CACHE?.clients || [];
+  const toolGroups = CLIENT_PERMS_CACHE?.toolGroups || STATE?.toolGroupsCatalog || {};
+  const groupNames = Object.keys(toolGroups);
+  const allToolsFlat = groupNames.flatMap((g) => toolGroups[g] || []);
+  const totalTools = CLIENT_PERMS_CACHE?.allToolsCount || allToolsFlat.length;
+
+  if (!clients.length) {
+    box.innerHTML = '<div class="row-desc">' + (LANG === "zh" ? "未配置多端 clientPaths，当前沿用全局安全策略。" : "No per-client clientPaths configured; using global defaults.") + '</div>';
+    return;
+  }
+
+  box.innerHTML = clients.map((c) => {
+    const sp = c.securityProfile || "power";
+    const opts = ["power", "standard", "readonly"].map((p) =>
+      '<option value="' + p + '"' + (sp === p ? " selected" : "") + '>' + p + '</option>'
+    ).join("");
+    const rootsArr = CLIENT_PERMS_ROOTS.has(c.id) ? CLIENT_PERMS_ROOTS.get(c.id) : (Array.isArray(c.allowedRoots) ? [...c.allowedRoots] : []);
+    CLIENT_PERMS_ROOTS.set(c.id, rootsArr);
+    const rootsDesc = rootsArr.length ? ("roots: " + rootsArr.length) : (LANG === "zh" ? "沿用全局目录" : "global roots");
+    const activeGroups = Array.isArray(c.enabledToolGroups) ? c.enabledToolGroups : groupNames;
+    const activeTools = Array.isArray(c.enabledTools) ? c.enabledTools : allToolsFlat;
+    const grpDesc = Array.isArray(c.enabledToolGroups) ? ("groups: " + activeGroups.length + "/" + groupNames.length) : (LANG === "zh" ? "全部工具组" : "all groups");
+    const toolDesc = Array.isArray(c.enabledTools) ? ("tools: " + activeTools.length + "/" + totalTools) : (LANG === "zh" ? "全部工具" : "all tools");
+    const meta = [rootsDesc, grpDesc, toolDesc, c.expired ? "EXPIRED" : (c.expiresAt ? ("exp:" + c.expiresAt.slice(0, 10)) : "")].filter(Boolean).join(" · ");
+    const isOpen = CLIENT_PERMS_OPEN.has(c.id);
+    const encId = encodeURIComponent(c.id);
+
+    const groupChips = groupNames.map((g) => {
+      const checked = activeGroups.includes(g);
+      const cnt = (toolGroups[g] || []).length;
+      return '<label class="tg-chip' + (checked ? " on" : "") + '" style="padding:4px 9px;font-size:11.5px;">' +
+        '<input type="checkbox" data-cp-group="' + esc(g) + '"' + (checked ? " checked" : "") + '>' +
+        '<span class="mono">' + esc(g) + '</span><span class="tg-cnt">(' + cnt + ')</span>' +
+      '</label>';
+    }).join("");
+
+    const toolsByGroupHtml = groupNames.map((g) => {
+      const tList = toolGroups[g] || [];
+      if (!tList.length) return "";
+      return '<div class="cp-tool-group-lbl">' + esc(g) + ' (' + tList.length + ')</div>' +
+        '<div class="cp-tools-grid">' +
+        tList.map((t) => {
+          const checked = activeTools.includes(t);
+          return '<label class="cp-tool-chip mono"><input type="checkbox" data-cp-tool="' + esc(t) + '" data-cp-tool-group="' + esc(g) + '"' + (checked ? " checked" : "") + '><span>' + esc(t) + '</span></label>';
+        }).join("") +
+        '</div>';
+    }).join("");
+
+    return '<div class="cp-card" data-cp-id="' + esc(c.id) + '">' +
+      '<div class="cp-head">' +
+        '<div style="min-width:150px;flex:1;">' +
+          '<div class="row-label mono" style="font-size:12.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span>' + esc(c.id) + '</span>' +
+            (c.pauseWrites ? '<span class="tag warn">423</span>' : '') +
+            (c.expired ? '<span class="tag err">EXPIRED</span>' : '') +
+            '<span class="tag off">epoch ' + (c.policyEpoch || 1) + '</span>' +
+          '</div>' +
+          '<div class="row-desc">' + esc(meta) + '</div>' +
+        '</div>' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+          '<select data-client-perm-profile="' + esc(c.id) + '" style="min-width:105px;">' + opts + '</select>' +
+          '<label class="row-desc" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" data-client-perm-pause="' + esc(c.id) + '"' + (c.pauseWrites ? " checked" : "") + '> 423</label>' +
+          '<button type="button" class="sm" data-action="toggle-client-perm" data-val="' + encId + '">' + (isOpen ? (LANG === "zh" ? "收起" : "Hide") : (LANG === "zh" ? "高级编辑" : "Edit")) + '</button>' +
+          '<button type="button" class="primary sm" data-action="save-client-perm" data-val="' + encId + '">' + (LANG === "zh" ? "保存" : "Save") + '</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cp-detail' + (isOpen ? " open" : "") + '">' +
+        '<div class="cp-section">' +
+          '<div class="cp-sec-title"><span>' + (LANG === "zh" ? "独立目录白名单 (allowedRoots)" : "Per-Client Allowed Roots") + '</span><button type="button" class="sm" data-action="cp-clear-roots" data-val="' + encId + '">' + (LANG === "zh" ? "清空(沿用全局)" : "Reset to Global") + '</button></div>' +
+          '<div class="cp-roots-wrap" data-cp-roots-box="' + esc(c.id) + '">' + renderClientPermRootsHtml(c.id) + '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<input type="text" data-cp-root-input="' + esc(c.id) + '" style="flex:1;" placeholder="D:\\projects or /Users/me/work">' +
+            '<button type="button" class="sm" data-action="cp-pick-root" data-val="' + encId + '">' + (LANG === "zh" ? "选目录..." : "Browse...") + '</button>' +
+            '<button type="button" class="sm" data-action="cp-add-root" data-val="' + encId + '">' + (LANG === "zh" ? "添加" : "Add") + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cp-section">' +
+          '<div class="cp-sec-title"><span>' + (LANG === "zh" ? "授权有效期 (expiresAt · 留空永不过期)" : "Expiration (expiresAt · blank = never)") + '</span><button type="button" class="sm" data-action="cp-clear-expires" data-val="' + encId + '">' + (LANG === "zh" ? "清除期限" : "Clear") + '</button></div>' +
+          '<input type="datetime-local" data-cp-expires="' + esc(c.id) + '" value="' + esc(toLocalDatetimeValue(c.expiresAt)) + '" style="max-width:260px;">' +
+        '</div>' +
+        '<div class="cp-section">' +
+          '<div class="cp-sec-title"><span>' + (LANG === "zh" ? "允许的工具组 (enabledToolGroups)" : "Allowed Tool Groups") + '</span><button type="button" class="sm" data-action="cp-groups-all" data-val="' + encId + '">' + (LANG === "zh" ? "全选" : "Select All") + '</button></div>' +
+          '<div class="cp-groups-wrap">' + groupChips + '</div>' +
+        '</div>' +
+        '<div class="cp-section">' +
+          '<details class="cp-tools-box">' +
+            '<summary>' +
+              '<span>' + (LANG === "zh" ? "单工具精细白名单 (enabledTools · " : "Per-Tool Allowlist (enabledTools · ") + '<span class="mono" data-cp-tools-count="' + esc(c.id) + '">' + activeTools.length + '/' + totalTools + '</span>)</span>' +
+              '<span style="display:inline-flex;gap:5px;">' +
+                '<button type="button" class="sm" data-action="cp-tools-sync-groups" data-val="' + encId + '">' + (LANG === "zh" ? "按上方工具组同步" : "Sync from Groups") + '</button>' +
+                '<button type="button" class="sm" data-action="cp-tools-all" data-val="' + encId + '">' + (LANG === "zh" ? "全选" : "All") + '</button>' +
+              '</span>' +
+            '</summary>' +
+            toolsByGroupHtml +
+          '</details>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
 async function refreshClientPermissions() {
   try {
     const res = await apiGet("/api/clients/permissions");
-    const box = document.getElementById("clientPermsList");
-    if (!box) return;
-    const clients = res?.clients || [];
-    if (!clients.length) {
-      box.innerHTML = '<div class="row-desc">' + (LANG === "zh" ? "未配置多端 clientPaths，当前沿用全局安全策略。" : "No per-client clientPaths configured; using global defaults.") + '</div>';
-      return;
+    CLIENT_PERMS_CACHE = res || { clients: [], toolGroups: {}, allToolsCount: 0, globalDefaults: {} };
+    CLIENT_PERMS_ROOTS.clear();
+    for (const c of (CLIENT_PERMS_CACHE.clients || [])) {
+      CLIENT_PERMS_ROOTS.set(c.id, Array.isArray(c.allowedRoots) ? [...c.allowedRoots] : []);
     }
-    box.innerHTML = clients.map((c) => {
-      const sp = c.securityProfile || "power";
-      const opts = ["power", "standard", "readonly"].map((p) =>
-        '<option value="' + p + '"' + (sp === p ? " selected" : "") + '>' + p + '</option>'
-      ).join("");
-      const rootsDesc = (c.allowedRoots && c.allowedRoots.length) ? ("roots: " + c.allowedRoots.join(", ")) : (LANG === "zh" ? "沿用全局目录" : "global roots");
-      const meta = [rootsDesc, c.expired ? "EXPIRED" : (c.expiresAt ? ("exp:" + c.expiresAt.slice(0, 10)) : "")].filter(Boolean).join(" · ");
-      return '<div class="row" style="padding:7px 0;gap:8px;flex-wrap:wrap;">' +
-        '<div style="min-width:140px;flex:1;"><div class="row-label mono" style="font-size:12px;">' + esc(c.id) + (c.pauseWrites ? ' <span class="tag warn">423</span>' : '') + '</div><div class="row-desc">' + esc(meta) + '</div></div>' +
-        '<div style="display:flex;align-items:center;gap:6px;">' +
-          '<select data-client-perm-profile="' + esc(c.id) + '" style="min-width:105px;">' + opts + '</select>' +
-          '<label class="row-desc" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" data-client-perm-pause="' + esc(c.id) + '"' + (c.pauseWrites ? " checked" : "") + '> 423</label>' +
-          '<button type="button" class="primary sm" data-action="save-client-perm" data-val="' + encodeURIComponent(c.id) + '">' + (LANG === "zh" ? "保存" : "Save") + '</button>' +
-        '</div></div>';
-    }).join("");
+    renderClientPermissionsList();
   } catch {}
 }
 const refreshClientPermsBtn = document.getElementById("refreshClientPermsBtn");
@@ -2376,12 +2680,12 @@ async function refreshMcpHub() {
     }
     box.innerHTML = list.map((srv) =>
       '<div class="row" style="padding:7px 0;gap:6px;">' +
-      '<div style="min-width:0;flex:1;"><div class="row-label">' + esc(srv.id) + ' <span class="tag ' + (srv.connected ? "ok" : (srv.enabled ? "off" : "warn")) + '">' + (srv.connected ? ("connected · " + srv.toolCount) : (srv.enabled ? srv.mode : "disabled")) + '</span></div>' +
+      '<div style="min-width:0;flex:1;"><div class="row-label" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>' + esc(srv.id) + '</span> <span class="tag ' + (srv.connected ? "ok" : (srv.enabled ? "off" : "warn")) + '">' + (srv.connected ? ("connected · " + srv.toolCount) : (srv.enabled ? srv.mode : "disabled")) + '</span>' + (srv.circuitOpen ? ' <span class="tag err">CIRCUIT OPEN</span>' : '') + '</div>' +
       '<div class="row-desc mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;">' + esc(srv.command + " " + (srv.args || []).join(" ")) + '</div></div>' +
       '<div style="display:flex;gap:4px;flex-shrink:0;">' +
       '<button type="button" class="sm" data-action="mcp-toggle" data-val="' + encodeURIComponent(srv.id) + '">' + (srv.enabled ? "Off" : "On") + '</button>' +
       '<button type="button" class="sm" data-action="mcp-mode" data-val="' + encodeURIComponent(srv.id) + '">' + (srv.mode === "direct" ? "→catalog" : "→direct") + '</button>' +
-      '<button type="button" class="sm" data-action="mcp-reconnect" data-val="' + encodeURIComponent(srv.id) + '">↻</button>' +
+      '<button type="button" class="sm" data-action="mcp-reconnect" data-val="' + encodeURIComponent(srv.id) + '" title="Reconnect">↻</button>' +
       '<button type="button" class="danger sm" data-action="mcp-remove" data-val="' + encodeURIComponent(srv.id) + '">×</button>' +
       '</div></div>'
     ).join("");
@@ -2780,6 +3084,18 @@ function closeCmdPalette() {
 }
 
 /* ==================== Interactive Controls & Wiring ==================== */
+document.getElementById("ovActivityTabGroup")?.addEventListener("click", (e) => {
+  const btn = e.target?.closest?.("[data-act-tab]");
+  if (!btn) return;
+  const tab = btn.getAttribute("data-act-tab");
+  document.querySelectorAll("#ovActivityTabGroup .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  const pRecent = document.getElementById("ovPaneRecentCalls");
+  const pRadar = document.getElementById("ovPaneRadar");
+  if (pRecent) pRecent.style.display = tab === "recent" ? "block" : "none";
+  if (pRadar) pRadar.style.display = tab === "radar" ? "flex" : "none";
+  if (tab === "radar") refreshLive().catch(() => {});
+});
+
 document.getElementById("ovLiveTabGroup")?.addEventListener("click", (e) => {
   const btn = e.target?.closest?.("[data-live-tab]");
   if (!btn) return;
@@ -2796,6 +3112,8 @@ document.getElementById("ovInfraTabGroup")?.addEventListener("click", (e) => {
   const tab = btn.getAttribute("data-infra-tab");
   document.querySelectorAll("#ovInfraTabGroup .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
   document.getElementById("ovPaneHealth").style.display = tab === "health" ? "block" : "none";
+  const pGroups = document.getElementById("ovPaneGroups");
+  if (pGroups) pGroups.style.display = tab === "groups" ? "block" : "none";
   document.getElementById("ovPaneSystem").style.display = tab === "system" ? "block" : "none";
 });
 
@@ -2948,13 +3266,25 @@ document.getElementById("addRootBtn").onclick = async () => {
   document.getElementById("newRootInput").value = "";
 };
 
-let MODAL_CUR_DIR = "", MODAL_PARENT_DIR = "";
+let MODAL_CUR_DIR = "", MODAL_PARENT_DIR = "", FOLDER_PICK_CALLBACK = null;
 async function addAllowedRoot(dirPath) {
   const clean = String(dirPath || "").trim();
   if (!clean) return;
   const cur = STATE?.policy?.allowedRoots || [];
   if (!cur.includes(clean)) await savePolicy({ allowedRoots: [...cur, clean] });
   else toast(LANG === "zh" ? "该目录已在白名单中" : "Already in allowedRoots");
+}
+function openFolderPicker(initialDir = "", onSelect = null) {
+  FOLDER_PICK_CALLBACK = typeof onSelect === "function" ? onSelect : null;
+  document.getElementById("folderModal").classList.add("open");
+  loadFolderDir(initialDir);
+}
+async function handleFolderPicked(dirPath) {
+  const cb = FOLDER_PICK_CALLBACK;
+  FOLDER_PICK_CALLBACK = null;
+  closeFolderModal();
+  if (cb) await cb(dirPath);
+  else await addAllowedRoot(dirPath);
 }
 async function loadFolderDir(dir = "") {
   const listEl = document.getElementById("folderDirList");
@@ -2984,17 +3314,16 @@ async function loadFolderDir(dir = "") {
 }
 function closeFolderModal() { document.getElementById("folderModal").classList.remove("open"); }
 document.getElementById("pickFolderBtn").onclick = () => {
-  document.getElementById("folderModal").classList.add("open");
-  loadFolderDir(document.getElementById("newRootInput").value.trim());
+  openFolderPicker(document.getElementById("newRootInput").value.trim(), null);
 };
 document.getElementById("folderCloseBtn").onclick = closeFolderModal;
 document.getElementById("folderCancelBtn").onclick = closeFolderModal;
 document.getElementById("folderModal").onclick = (e) => { if (e.target?.id === "folderModal") closeFolderModal(); };
 document.getElementById("folderUpBtn").onclick = () => { if (MODAL_CUR_DIR) loadFolderDir(MODAL_PARENT_DIR); };
-document.getElementById("folderSelectBtn").onclick = async () => { if (!MODAL_CUR_DIR) return; closeFolderModal(); await addAllowedRoot(MODAL_CUR_DIR); };
+document.getElementById("folderSelectBtn").onclick = async () => { if (!MODAL_CUR_DIR) return; await handleFolderPicked(MODAL_CUR_DIR); };
 document.getElementById("folderDirList").onclick = async (e) => {
   const pickBtn = e.target?.closest?.("[data-pick-dir]");
-  if (pickBtn) { e.stopPropagation(); closeFolderModal(); await addAllowedRoot(decodeURIComponent(pickBtn.getAttribute("data-pick-dir") || "")); return; }
+  if (pickBtn) { e.stopPropagation(); await handleFolderPicked(decodeURIComponent(pickBtn.getAttribute("data-pick-dir") || "")); return; }
   const row = e.target?.closest?.("[data-dir]");
   if (row) loadFolderDir(decodeURIComponent(row.getAttribute("data-dir") || ""));
 };
@@ -3035,6 +3364,26 @@ document.getElementById("scanMcpBtn").onclick = async () => {
   ).join("");
   toast("Found " + found.length + " MCP server(s)");
 };
+const reconnectAllMcpBtn = document.getElementById("reconnectAllMcpBtn");
+if (reconnectAllMcpBtn) {
+  reconnectAllMcpBtn.onclick = async () => {
+    reconnectAllMcpBtn.disabled = true;
+    try {
+      const r = await apiPost("/api/mcp-hub/reconnect", {});
+      if (r?.ok) {
+        const directCnt = Array.isArray(r.direct) ? r.direct.filter((x) => x.ok).length : 0;
+        toast(LANG === "zh"
+          ? ("已全量重连并复位熔断器" + (directCnt ? ("（直连就绪 " + directCnt + " 个）") : ""))
+          : ("Reconnected all MCP servers & reset circuits" + (directCnt ? (" (" + directCnt + " direct ready)") : "")));
+      } else {
+        toast(r?.error || (LANG === "zh" ? "全量重连失败" : "Reconnect all failed"));
+      }
+      await Promise.all([refreshMcpHub(), refreshHealth()]);
+    } finally {
+      reconnectAllMcpBtn.disabled = false;
+    }
+  };
+}
 document.getElementById("resetToolGroupsBtn").onclick = () => savePolicy({ enabledToolGroups: [] });
 document.getElementById("releaseAllLocksBtn").onclick = async () => {
   const r = await apiPost("/api/locks/release", {});
@@ -3156,17 +3505,116 @@ document.addEventListener("click", async (e) => {
     await apiPost("/api/locks/release", { slot: val });
     toast("Lock released: " + val);
     await refreshAll();
-  } else if (action === "save-client-perm") {
-    const row = btn.closest(".row");
-    const sel = row ? row.querySelector("select[data-client-perm-profile]") : null;
-    const chk = row ? row.querySelector("input[data-client-perm-pause]") : null;
-    const r = await apiPost("/api/clients/permissions", {
-      clientId: val,
-      patch: {
-        securityProfile: sel ? sel.value : "power",
-        pauseWrites: chk ? Boolean(chk.checked) : false
-      }
+  } else if (action === "toggle-client-perm") {
+    if (CLIENT_PERMS_OPEN.has(val)) CLIENT_PERMS_OPEN.delete(val);
+    else CLIENT_PERMS_OPEN.add(val);
+    const card = btn.closest(".cp-card");
+    const detail = card ? card.querySelector(".cp-detail") : null;
+    if (detail) {
+      detail.classList.toggle("open", CLIENT_PERMS_OPEN.has(val));
+      btn.textContent = CLIENT_PERMS_OPEN.has(val) ? (LANG === "zh" ? "收起" : "Hide") : (LANG === "zh" ? "高级编辑" : "Edit");
+    }
+  } else if (action === "cp-add-root") {
+    const card = btn.closest(".cp-card");
+    const inp = card ? card.querySelector('input[data-cp-root-input]') : null;
+    const dir = inp ? inp.value.trim() : "";
+    if (!dir) return;
+    const cur = CLIENT_PERMS_ROOTS.get(val) || [];
+    if (!cur.includes(dir)) cur.push(dir);
+    CLIENT_PERMS_ROOTS.set(val, cur);
+    if (inp) inp.value = "";
+    const box = card ? card.querySelector('[data-cp-roots-box]') : null;
+    if (box) box.innerHTML = renderClientPermRootsHtml(val);
+  } else if (action === "cp-remove-root") {
+    const cid = decodeURIComponent(btn.getAttribute("data-client") || "");
+    const cur = (CLIENT_PERMS_ROOTS.get(cid) || []).filter((x) => x !== val);
+    CLIENT_PERMS_ROOTS.set(cid, cur);
+    const card = btn.closest(".cp-card");
+    const box = card ? card.querySelector('[data-cp-roots-box]') : null;
+    if (box) box.innerHTML = renderClientPermRootsHtml(cid);
+  } else if (action === "cp-clear-roots") {
+    CLIENT_PERMS_ROOTS.set(val, []);
+    const card = btn.closest(".cp-card");
+    const box = card ? card.querySelector('[data-cp-roots-box]') : null;
+    if (box) box.innerHTML = renderClientPermRootsHtml(val);
+  } else if (action === "cp-pick-root") {
+    const card = btn.closest(".cp-card");
+    const inp = card ? card.querySelector('input[data-cp-root-input]') : null;
+    openFolderPicker(inp ? inp.value.trim() : "", (picked) => {
+      const clean = String(picked || "").trim();
+      if (!clean) return;
+      const cur = CLIENT_PERMS_ROOTS.get(val) || [];
+      if (!cur.includes(clean)) cur.push(clean);
+      CLIENT_PERMS_ROOTS.set(val, cur);
+      const box = card ? card.querySelector('[data-cp-roots-box]') : null;
+      if (box) box.innerHTML = renderClientPermRootsHtml(val);
     });
+  } else if (action === "cp-clear-expires") {
+    const card = btn.closest(".cp-card");
+    const expInp = card ? card.querySelector('input[data-cp-expires]') : null;
+    if (expInp) expInp.value = "";
+  } else if (action === "cp-groups-all") {
+    const card = btn.closest(".cp-card");
+    if (card) {
+      card.querySelectorAll('input[data-cp-group]').forEach((el) => {
+        el.checked = true;
+        el.closest(".tg-chip")?.classList.add("on");
+      });
+    }
+  } else if (action === "cp-tools-all") {
+    e.preventDefault();
+    const card = btn.closest(".cp-card");
+    if (card) {
+      const boxes = [...card.querySelectorAll('input[data-cp-tool]')];
+      boxes.forEach((el) => { el.checked = true; });
+      const cntEl = card.querySelector('[data-cp-tools-count]');
+      if (cntEl) cntEl.textContent = boxes.length + "/" + boxes.length;
+    }
+  } else if (action === "cp-tools-sync-groups") {
+    e.preventDefault();
+    const card = btn.closest(".cp-card");
+    if (card) {
+      const selGroups = new Set([...card.querySelectorAll('input[data-cp-group]:checked')].map((el) => el.getAttribute("data-cp-group")));
+      const boxes = [...card.querySelectorAll('input[data-cp-tool]')];
+      let checkedCnt = 0;
+      boxes.forEach((el) => {
+        el.checked = selGroups.has(el.getAttribute("data-cp-tool-group"));
+        if (el.checked) checkedCnt++;
+      });
+      const cntEl = card.querySelector('[data-cp-tools-count]');
+      if (cntEl) cntEl.textContent = checkedCnt + "/" + boxes.length;
+    }
+  } else if (action === "save-client-perm") {
+    const card = btn.closest(".cp-card") || btn.closest(".row");
+    const sel = card ? card.querySelector("select[data-client-perm-profile]") : null;
+    const chk = card ? card.querySelector("input[data-client-perm-pause]") : null;
+    const expInp = card ? card.querySelector("input[data-cp-expires]") : null;
+    const grpBoxes = card ? [...card.querySelectorAll("input[data-cp-group]")] : [];
+    const toolBoxes = card ? [...card.querySelectorAll("input[data-cp-tool]")] : [];
+
+    const patch = {
+      securityProfile: sel ? sel.value : "power",
+      pauseWrites: chk ? Boolean(chk.checked) : false,
+      allowedRoots: CLIENT_PERMS_ROOTS.has(val) ? [...CLIENT_PERMS_ROOTS.get(val)] : []
+    };
+    if (expInp) {
+      const rawExp = expInp.value.trim();
+      if (!rawExp) patch.expiresAt = null;
+      else {
+        const ms = Date.parse(rawExp);
+        if (!Number.isFinite(ms)) { toast(LANG === "zh" ? "有效期格式无效" : "Invalid expiration date"); return; }
+        patch.expiresAt = new Date(ms).toISOString();
+      }
+    }
+    if (grpBoxes.length) {
+      const checkedGrps = grpBoxes.filter((el) => el.checked).map((el) => el.getAttribute("data-cp-group"));
+      patch.enabledToolGroups = checkedGrps.length >= grpBoxes.length ? null : checkedGrps;
+    }
+    if (toolBoxes.length) {
+      const checkedTools = toolBoxes.filter((el) => el.checked).map((el) => el.getAttribute("data-cp-tool"));
+      patch.enabledTools = checkedTools.length >= toolBoxes.length ? null : checkedTools;
+    }
+    const r = await apiPost("/api/clients/permissions", { clientId: val, patch });
     toast(r?.ok ? ((LANG === "zh" ? "已更新客户端权限: " : "Updated client permissions: ") + val) : (r?.error || "Save failed"));
     await refreshAll();
   } else if (action === "mcp-import") {
@@ -3212,9 +3660,32 @@ document.addEventListener("change", (e) => {
   if (inp) { toggleAgent(decodeURIComponent(inp.getAttribute("data-val") || ""), Boolean(inp.checked)); return; }
   const tg = e.target?.closest?.('input[data-action="toggle-tool-group"]');
   if (tg) {
-    const checked = [...document.querySelectorAll('input[data-action="toggle-tool-group"]:checked')].map((el) => decodeURIComponent(el.getAttribute("data-val") || ""));
+    const container = tg.closest("#ovToolGroupsGrid, #toolGroupsList") || document;
+    const checked = [...new Set([...container.querySelectorAll('input[data-action="toggle-tool-group"]:checked')].map((el) => decodeURIComponent(el.getAttribute("data-val") || "")))];
+    const checkedSet = new Set(checked);
+    document.querySelectorAll('input[data-action="toggle-tool-group"]').forEach((el) => {
+      const k = decodeURIComponent(el.getAttribute("data-val") || "");
+      el.checked = checkedSet.has(k);
+      el.closest(".tg-chip")?.classList.toggle("on", el.checked);
+    });
     const allNames = Object.keys(STATE?.toolGroupsCatalog || {});
     savePolicy({ enabledToolGroups: checked.length >= allNames.length ? [] : checked });
+    return;
+  }
+  const cpGrp = e.target?.closest?.('input[data-cp-group]');
+  if (cpGrp) {
+    cpGrp.closest(".tg-chip")?.classList.toggle("on", Boolean(cpGrp.checked));
+    return;
+  }
+  const cpTool = e.target?.closest?.('input[data-cp-tool]');
+  if (cpTool) {
+    const card = cpTool.closest(".cp-card");
+    if (card) {
+      const boxes = [...card.querySelectorAll('input[data-cp-tool]')];
+      const cnt = boxes.filter((x) => x.checked).length;
+      const cntEl = card.querySelector('[data-cp-tools-count]');
+      if (cntEl) cntEl.textContent = cnt + "/" + boxes.length;
+    }
   }
 });
 
@@ -3250,6 +3721,9 @@ function connectSse() {
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data || "{}");
+        if (msg.type === "client_presence" && msg.event === "connect") {
+          toast((msg.clientId || "Client") + (LANG === "zh" ? " 已接入控制" : " connected"));
+        }
         if ((msg.type === "update_available" || msg.type === "update_state") && msg.update) renderUpdateUi(msg.update);
         if (msg.type !== "hello") scheduleLiveSync();
       } catch {}

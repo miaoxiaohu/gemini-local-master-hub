@@ -173,17 +173,34 @@ if ($ScanAgents) {
 Write-Host "[3/4] Writing hidden interactive launchers..."
 $cmdFile = Join-Path $HubDir "start-hub-daemon.cmd"
 $vbsFile = Join-Path $HubDir "start-hub-daemon.vbs"
-@"
+@'
 @echo off
-cd /d "$HubDir"
-node "$HubDir\run-all.mjs" >> "$HubDir\hub-daemon.log" 2>&1
-"@ | Set-Content -Path $cmdFile -Encoding ASCII
+setlocal
+set "HUB_DIR=%~dp0"
+if "%HUB_DIR:~-1%"=="\" set "HUB_DIR=%HUB_DIR:~0,-1%"
+cd /d "%HUB_DIR%"
+set "LOG_FILE=%HUB_DIR%\hub-daemon.log"
+set "LOG_BAK=%HUB_DIR%\hub-daemon.log.1"
+if exist "%LOG_FILE%" (
+  for %%A in ("%LOG_FILE%") do (
+    if %%~zA GTR 2097152 (
+      if exist "%LOG_BAK%" del /f /q "%LOG_BAK%" >nul 2>&1
+      move /y "%LOG_FILE%" "%LOG_BAK%" >nul 2>&1
+    )
+  )
+)
+set "NODE_EXE=node"
+where node >nul 2>&1 || if exist "C:\Program Files\nodejs\node.exe" set "NODE_EXE=C:\Program Files\nodejs\node.exe"
+"%NODE_EXE%" "%HUB_DIR%\run-all.mjs" >> "%LOG_FILE%" 2>&1
+'@ | Set-Content -Path $cmdFile -Encoding ASCII
 
-@"
+@'
+Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
-sh.CurrentDirectory = "$HubDir"
-sh.Run """$cmdFile""", 0, False
-"@ | Set-Content -Path $vbsFile -Encoding ASCII
+hubDir = fso.GetParentFolderName(WScript.ScriptFullName)
+sh.CurrentDirectory = hubDir
+sh.Run """" & hubDir & "\start-hub-daemon.cmd""", 0, False
+'@ | Set-Content -Path $vbsFile -Encoding ASCII
 
 if ($RegisterTask) {
   Write-Host "[4/4] Registering interactive Windows Scheduled Task 'GeminiLocalMasterHub' (WinSta0\Default)..."

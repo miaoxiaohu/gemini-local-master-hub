@@ -1332,6 +1332,12 @@
           <div id="clientsLocksList" style="max-height:220px;overflow:auto;"></div>
         </div>
 
+        <!-- Access Card 4: Per-Client Permissions (v2.10.1+) -->
+        <div class="card wide" data-group="access">
+          <h2><span data-i18n="clientPermsTitle">分端独立权限配置 (clientPaths)</span><button type="button" id="refreshClientPermsBtn" class="sm">Refresh</button></h2>
+          <div id="clientPermsList" style="max-height:240px;overflow:auto;"></div>
+        </div>
+
         <!-- Security Card 1: Live Policy -->
         <div class="card" data-group="security">
           <h2><span data-i18n="secTitle">实时安全策略（立即生效）</span></h2>
@@ -1368,6 +1374,7 @@
             <select id="authModeSel">
               <option value="legacy" data-i18n="optSecretPath">快速直连链接 (SecretPath · 推荐 Gemini)</option>
               <option value="oauth2" data-i18n="optOAuth2">OAuth 2.1 标准门禁 (PIN · Claude/ChatGPT)</option>
+              <option value="dual" data-i18n="optDual">双模式兼容 (SecretPath + OAuth 2.1)</option>
             </select>
           </div>
         </div>
@@ -2109,7 +2116,7 @@ async function refreshAll() {
   if (refBtn) refBtn.classList.add("spinning");
   try {
     await syncState();
-    await Promise.all([refreshAudit(), refreshOverview(), refreshLive(), refreshHealth(), refreshUpdate(false), refreshCheckpoints(), refreshMcpHub(), refreshMetrics()]);
+    await Promise.all([refreshAudit(), refreshOverview(), refreshLive(), refreshHealth(), refreshUpdate(false), refreshCheckpoints(), refreshMcpHub(), refreshMetrics(), refreshClientPermissions()]);
   } finally {
     if (refBtn) refBtn.classList.remove("spinning");
   }
@@ -2293,6 +2300,36 @@ function renderClientsLocks(s) {
   }
   box.innerHTML = html;
 }
+
+async function refreshClientPermissions() {
+  try {
+    const res = await apiGet("/api/clients/permissions");
+    const box = document.getElementById("clientPermsList");
+    if (!box) return;
+    const clients = res?.clients || [];
+    if (!clients.length) {
+      box.innerHTML = '<div class="row-desc">' + (LANG === "zh" ? "未配置多端 clientPaths，当前沿用全局安全策略。" : "No per-client clientPaths configured; using global defaults.") + '</div>';
+      return;
+    }
+    box.innerHTML = clients.map((c) => {
+      const sp = c.securityProfile || "power";
+      const opts = ["power", "standard", "readonly"].map((p) =>
+        '<option value="' + p + '"' + (sp === p ? " selected" : "") + '>' + p + '</option>'
+      ).join("");
+      const rootsDesc = (c.allowedRoots && c.allowedRoots.length) ? ("roots: " + c.allowedRoots.join(", ")) : (LANG === "zh" ? "沿用全局目录" : "global roots");
+      const meta = [rootsDesc, c.expired ? "EXPIRED" : (c.expiresAt ? ("exp:" + c.expiresAt.slice(0, 10)) : "")].filter(Boolean).join(" · ");
+      return '<div class="row" style="padding:7px 0;gap:8px;flex-wrap:wrap;">' +
+        '<div style="min-width:140px;flex:1;"><div class="row-label mono" style="font-size:12px;">' + esc(c.id) + (c.pauseWrites ? ' <span class="tag warn">423</span>' : '') + '</div><div class="row-desc">' + esc(meta) + '</div></div>' +
+        '<div style="display:flex;align-items:center;gap:6px;">' +
+          '<select data-client-perm-profile="' + esc(c.id) + '" style="min-width:105px;">' + opts + '</select>' +
+          '<label class="row-desc" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" data-client-perm-pause="' + esc(c.id) + '"' + (c.pauseWrites ? " checked" : "") + '> 423</label>' +
+          '<button type="button" class="primary sm" data-action="save-client-perm" data-val="' + encodeURIComponent(c.id) + '">' + (LANG === "zh" ? "保存" : "Save") + '</button>' +
+        '</div></div>';
+    }).join("");
+  } catch {}
+}
+const refreshClientPermsBtn = document.getElementById("refreshClientPermsBtn");
+if (refreshClientPermsBtn) refreshClientPermsBtn.onclick = () => refreshClientPermissions();
 
 async function refreshCheckpoints() {
   try {
@@ -3089,6 +3126,19 @@ document.addEventListener("click", async (e) => {
   } else if (action === "release-lock") {
     await apiPost("/api/locks/release", { slot: val });
     toast("Lock released: " + val);
+    await refreshAll();
+  } else if (action === "save-client-perm") {
+    const row = btn.closest(".row");
+    const sel = row ? row.querySelector("select[data-client-perm-profile]") : null;
+    const chk = row ? row.querySelector("input[data-client-perm-pause]") : null;
+    const r = await apiPost("/api/clients/permissions", {
+      clientId: val,
+      patch: {
+        securityProfile: sel ? sel.value : "power",
+        pauseWrites: chk ? Boolean(chk.checked) : false
+      }
+    });
+    toast(r?.ok ? ((LANG === "zh" ? "已更新客户端权限: " : "Updated client permissions: ") + val) : (r?.error || "Save failed"));
     await refreshAll();
   } else if (action === "mcp-import") {
     const item = LAST_SCANNED_MCP.find((x) => x.id === val);

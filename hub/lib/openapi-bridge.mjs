@@ -41,7 +41,7 @@ export function suggestClosestTools(unknownName, validNames = [], limit = 3) {
 export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
   const jsonlPath = path.join(dataDir, "audit.jsonl");
   if (!fs.existsSync(jsonlPath)) {
-    return { totalEvents: 0, tools: [] };
+    return { totalEvents: 0, tools: [], clients: [], timeline: [] };
   }
   let raw = "";
   try {
@@ -56,12 +56,21 @@ export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
       fs.closeSync(fd);
     }
   } catch {
-    return { totalEvents: 0, tools: [] };
+    return { totalEvents: 0, tools: [], clients: [], timeline: [] };
   }
 
   const lines = raw.split(/\r?\n/).filter(Boolean).slice(-maxEntries);
   const byTool = new Map();
+  const byClient = new Map();
+  const validEvents = [];
   let totalEvents = 0;
+
+  const normalizeClient = (principal) => {
+    const p = String(principal || "").trim();
+    if (!p) return "local";
+    if (p === "legacy:secretPath") return "legacy";
+    return p.replace(/^(?:client:|oauth:)/i, "") || "local";
+  };
 
   for (const line of lines) {
     let rec;
@@ -86,14 +95,42 @@ export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
     }
     const stat = byTool.get(name);
     stat.calls++;
-    if (rec.blockedBy) stat.blockedCount++;
-    else if (rec.ok === false) stat.errorCount++;
+    const isBlocked = Boolean(rec.blockedBy);
+    const isErr = !isBlocked && rec.ok === false;
+    if (isBlocked) stat.blockedCount++;
+    else if (isErr) stat.errorCount++;
     else stat.okCount++;
-    if (typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0) {
-      stat.durations.push(rec.durationMs);
+    const dur = (typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0)
+      ? rec.durationMs
+      : null;
+    if (dur !== null) {
+      stat.durations.push(dur);
     }
     if (rec.ts && (!stat.lastCalledAt || rec.ts > stat.lastCalledAt)) {
       stat.lastCalledAt = rec.ts;
+    }
+
+    const clientName = normalizeClient(rec.principal);
+    if (!byClient.has(clientName)) {
+      byClient.set(clientName, {
+        client: clientName,
+        calls: 0,
+        okCount: 0,
+        errorCount: 0,
+        blockedCount: 0,
+        durations: []
+      });
+    }
+    const cStat = byClient.get(clientName);
+    cStat.calls++;
+    if (isBlocked) cStat.blockedCount++;
+    else if (isErr) cStat.errorCount++;
+    else cStat.okCount++;
+    if (dur !== null) cStat.durations.push(dur);
+
+    const tsMs = rec.ts ? Date.parse(rec.ts) : NaN;
+    if (Number.isFinite(tsMs)) {
+      validEvents.push({ tsMs, isBlocked, isErr });
     }
   }
 
@@ -118,7 +155,66 @@ export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
     };
   }).sort((a, b) => b.calls - a.calls || b.p95Ms - a.p95Ms);
 
-  return { totalEvents, tools };
+  const clients = [...byClient.values()].map((c) => {
+    const avgMs = c.durations.length ? Math.round(c.durations.reduce((a, b) => a + b, 0) / c.durations.length) : 0;
+    return {
+      client: c.client,
+      calls: c.calls,
+      okCount: c.okCount,
+      errorCount: c.errorCount,
+      blockedCount: c.blockedCount,
+      avgMs
+    };
+  }).sort((a, b) => b.calls - a.calls || a.client.localeCompare(b.client));
+
+  let timeline = [];
+  if (validEvents.length > 0) {
+    let minTs = validEvents[0].tsMs;
+    let maxTs = validEvents[0].tsMs;
+    for (const ev of validEvents) {
+      if (ev.tsMs < minTs) minTs = ev.tsMs;
+      if (ev.tsMs > maxTs) maxTs = ev.tsMs;
+    }
+    const spanMs = maxTs - minTs;
+    const showDate = spanMs > 24 * 3600 * 1000;
+    const fmtBucketLabel = (ms) => {
+      const d = new Date(ms);
+      const pad = (n) => String(n).padStart(2, "0");
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      return showDate ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}` : hm;
+    };
+    if (spanMs === 0) {
+      const single = { label: fmtBucketLabel(minTs), calls: 0, okCount: 0, errorCount: 0, blockedCount: 0 };
+      for (const ev of validEvents) {
+        single.calls++;
+        if (ev.isBlocked) single.blockedCount++;
+        else if (ev.isErr) single.errorCount++;
+        else single.okCount++;
+      }
+      timeline = [single];
+    } else {
+      const bucketCount = Math.min(12, Math.max(2, validEvents.length));
+      const bucketWidth = spanMs / bucketCount;
+      const buckets = Array.from({ length: bucketCount }, (_, idx) => ({
+        label: fmtBucketLabel(minTs + idx * bucketWidth),
+        calls: 0,
+        okCount: 0,
+        errorCount: 0,
+        blockedCount: 0
+      }));
+      for (const ev of validEvents) {
+        const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ev.tsMs - minTs) / bucketWidth)));
+        const b = buckets[idx];
+        b.calls++;
+        if (ev.isBlocked) b.blockedCount++;
+        else if (ev.isErr) b.errorCount++;
+        else b.okCount++;
+      }
+      timeline = buckets;
+    }
+  }
+
+  return { totalEvents, tools, clients, timeline };
 }
 
 const RESTART_REQUIRED_KEYS = new Set([
@@ -226,7 +322,7 @@ export function applyCorsHeaders(req, res, allowedOrigins = []) {
 export function buildOpenApiSpec({
   tools = [],
   serverUrl = "http://127.0.0.1:28790/mcp/rest",
-  version = "2.11.1",
+  version = "2.12.0",
   title = "Gemini Local Master Hub (OpenAPI Bridge)",
   maxOps = 30,
   authMode = "legacy",

@@ -168,10 +168,17 @@ function renderConsoleHtml(csrfToken) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gemini Hub · Mission Control</title>
-<style>
+  <style>
   :root {
+    color-scheme: dark;
     --bg: #09090b;
     --sidebar: #0c0d11;
+    --sidebar-bg: rgba(12, 13, 17, 0.88);
+    --topbar-bg: rgba(9, 9, 11, 0.72);
+    --shell-bg:
+      radial-gradient(680px 360px at 28% -12%, rgba(99, 102, 241, 0.12), transparent 65%),
+      radial-gradient(560px 320px at 88% -8%, rgba(56, 189, 248, 0.08), transparent 60%),
+      var(--bg);
     --surface: #11131a;
     --surface-2: #161923;
     --surface-hover: #1c202d;
@@ -179,16 +186,98 @@ function renderConsoleHtml(csrfToken) {
     --border: rgba(255, 255, 255, 0.075);
     --border-strong: rgba(255, 255, 255, 0.14);
     --highlight: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --shadow-card: var(--highlight);
+    --hover-tint: rgba(255, 255, 255, 0.025);
+    --nav-active-bg: linear-gradient(180deg, rgba(255,255,255,0.085), rgba(255,255,255,0.04));
+    --nav-active-border: rgba(255,255,255,0.1);
+    --nav-active-shadow: 0 2px 10px rgba(0,0,0,0.28), var(--highlight);
+    --nav-active-icon: #818cf8;
+    --nav-pill-bg: rgba(255,255,255,0.06);
+    --nav-pill-active-bg: rgba(99,102,241,0.24);
+    --nav-pill-active-text: #c7d2fe;
     --text: #f4f4f5;
+    --text-strong: #ffffff;
     --text-2: #a1a1aa;
     --text-3: #71717a;
     --brand: #6366f1;
     --brand-2: #38bdf8;
+    --accent-text: #7dd3fc;
     --ok: #10b981;
     --warn: #f59e0b;
     --err: #ef4444;
+    --radar-bg: linear-gradient(180deg, rgba(22, 25, 35, 0.95) 0%, rgba(17, 19, 26, 0.95) 100%);
+    --radar-border: rgba(129, 140, 248, 0.22);
+    --radar-idle-border: rgba(255, 255, 255, 0.1);
+    --code-bg: #05060a;
+    --code-text: #d4d4d8;
+    --th-bg: rgba(17, 19, 26, 0.92);
+    --chip-bg: rgba(255, 255, 255, 0.04);
+    --slider-bg: #27272a;
+    --scrollbar-thumb: rgba(255, 255, 255, 0.12);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+    --toast-bg: rgba(22, 25, 35, 0.96);
+    --toast-text: #ffffff;
+    --modal-backdrop: rgba(4, 5, 10, 0.72);
+    --pin-color: #a5b4fc;
+    --bar-track: rgba(255, 255, 255, 0.06);
+    --bar-ok: linear-gradient(90deg, #10b981, #34d399);
+    --bar-ok-v: linear-gradient(180deg, #34d399, #10b981);
+    --bar-err: #ef4444;
+    --bar-warn: #f59e0b;
+    --bar-avg: linear-gradient(90deg, #38bdf8, #0ea5e9);
+    --bar-p95: linear-gradient(90deg, #6366f1, #818cf8);
+    --bar-client: linear-gradient(90deg, #6366f1, #38bdf8);
     --radius: 14px;
     --radius-sm: 9px;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fb;
+    --sidebar: #ffffff;
+    --sidebar-bg: rgba(255, 255, 255, 0.94);
+    --topbar-bg: rgba(255, 255, 255, 0.85);
+    --shell-bg:
+      radial-gradient(680px 340px at 26% -10%, rgba(99, 102, 241, 0.08), transparent 65%),
+      radial-gradient(520px 300px at 88% -8%, rgba(14, 165, 233, 0.07), transparent 60%),
+      var(--bg);
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --surface-hover: #e2e8f0;
+    --well: #f8fafc;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --highlight: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.05), 0 4px 16px rgba(15, 23, 42, 0.03);
+    --hover-tint: rgba(15, 23, 42, 0.03);
+    --nav-active-bg: linear-gradient(180deg, #eef2ff, #e0e7ff);
+    --nav-active-border: rgba(99, 102, 241, 0.28);
+    --nav-active-shadow: 0 1px 4px rgba(79, 70, 229, 0.1);
+    --nav-active-icon: #4f46e5;
+    --nav-pill-bg: rgba(15, 23, 42, 0.07);
+    --nav-pill-active-bg: rgba(79, 70, 229, 0.15);
+    --nav-pill-active-text: #4338ca;
+    --text: #1e293b;
+    --text-strong: #0f172a;
+    --text-2: #475569;
+    --text-3: #64748b;
+    --brand: #4f46e5;
+    --brand-2: #0284c7;
+    --accent-text: #0284c7;
+    --radar-bg: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+    --radar-border: rgba(79, 70, 229, 0.22);
+    --radar-idle-border: rgba(15, 23, 42, 0.15);
+    --code-bg: #f1f5f9;
+    --code-text: #334155;
+    --th-bg: rgba(248, 250, 252, 0.96);
+    --chip-bg: #f1f5f9;
+    --slider-bg: #cbd5e1;
+    --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+    --toast-bg: #0f172a;
+    --toast-text: #f8fafc;
+    --modal-backdrop: rgba(15, 23, 42, 0.42);
+    --pin-color: #4f46e5;
+    --bar-track: rgba(15, 23, 42, 0.075);
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
@@ -205,18 +294,15 @@ function renderConsoleHtml(csrfToken) {
   /* Subtle custom scrollbar */
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 99px; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+  ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 
   /* App Shell */
   .shell {
     display: grid;
     grid-template-columns: 236px minmax(0, 1fr);
     height: 100vh;
-    background:
-      radial-gradient(680px 360px at 28% -12%, rgba(99, 102, 241, 0.12), transparent 65%),
-      radial-gradient(560px 320px at 88% -8%, rgba(56, 189, 248, 0.08), transparent 60%),
-      var(--bg);
+    background: var(--shell-bg);
   }
   @media (max-width: 820px) {
     .shell { grid-template-columns: 1fr; overflow: auto; }
@@ -225,7 +311,7 @@ function renderConsoleHtml(csrfToken) {
 
   /* Left Sidebar */
   .sidebar {
-    background: rgba(12, 13, 17, 0.88);
+    background: var(--sidebar-bg);
     border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
     padding: 18px 14px 16px;
@@ -243,7 +329,7 @@ function renderConsoleHtml(csrfToken) {
     box-shadow: 0 6px 20px rgba(79, 70, 229, 0.35), inset 0 1px 0 rgba(255,255,255,0.28);
     display: grid; place-items: center; flex: 0 0 auto;
   }
-  .brand-title { font-size: 14px; font-weight: 700; letter-spacing: -.2px; color: #fff; }
+  .brand-title { font-size: 14px; font-weight: 700; letter-spacing: -.2px; color: var(--text-strong); }
   .brand-sub { font-size: 11px; color: var(--text-3); margin-top: 2px; display: flex; align-items: center; gap: 6px; }
 
   .nav-group-label {
@@ -258,27 +344,27 @@ function renderConsoleHtml(csrfToken) {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     cursor: pointer; transition: all .15s ease; text-align: left;
   }
-  .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .nav-item:hover { background: var(--hover-tint); color: var(--text-strong); }
   .nav-item.active {
-    background: linear-gradient(180deg, rgba(255,255,255,0.085), rgba(255,255,255,0.04));
-    border-color: rgba(255,255,255,0.1);
-    color: #fff; font-weight: 600;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.28), var(--highlight);
+    background: var(--nav-active-bg);
+    border-color: var(--nav-active-border);
+    color: var(--text-strong); font-weight: 600;
+    box-shadow: var(--nav-active-shadow);
   }
   .nav-left { display: flex; align-items: center; gap: 9px; }
   .nav-item svg { width: 16px; height: 16px; opacity: .78; flex: 0 0 auto; }
-  .nav-item.active svg { opacity: 1; color: #818cf8; }
+  .nav-item.active svg { opacity: 1; color: var(--nav-active-icon); }
   .nav-pill {
     font-size: 11px; padding: 1px 7px; border-radius: 999px;
-    background: rgba(255,255,255,0.06); color: var(--text-2); font-weight: 600;
+    background: var(--nav-pill-bg); color: var(--text-2); font-weight: 600;
   }
-  .nav-item.active .nav-pill { background: rgba(99,102,241,0.24); color: #c7d2fe; }
+  .nav-item.active .nav-pill { background: var(--nav-pill-active-bg); color: var(--nav-pill-active-text); }
 
   .sidebar-spacer { flex: 1; }
 
   .sidebar-card {
     background: var(--surface); border: 1px solid var(--border);
-    border-radius: 12px; padding: 12px; box-shadow: var(--highlight);
+    border-radius: 12px; padding: 12px; box-shadow: var(--shadow-card);
     margin-top: 10px;
   }
   .sse-row {
@@ -309,12 +395,12 @@ function renderConsoleHtml(csrfToken) {
     height: 58px; flex: 0 0 auto;
     padding: 0 26px;
     border-bottom: 1px solid var(--border);
-    background: rgba(9, 9, 11, 0.72);
+    background: var(--topbar-bg);
     backdrop-filter: blur(14px);
     display: flex; align-items: center; justify-content: space-between; gap: 14px;
   }
   .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .page-title { font-size: 15px; font-weight: 600; color: #fff; white-space: nowrap; }
+  .page-title { font-size: 15px; font-weight: 600; color: var(--text-strong); white-space: nowrap; }
   .page-meta { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
@@ -326,6 +412,10 @@ function renderConsoleHtml(csrfToken) {
     border-bottom: 1px solid rgba(129, 140, 248, 0.28);
     align-items: center; justify-content: space-between; gap: 12px;
     font-size: 12.5px; color: #e0e7ff;
+  }
+  :root[data-theme="light"] .update-banner {
+    background: linear-gradient(90deg, rgba(99,102,241,0.12), rgba(14,165,233,0.1));
+    color: #312e81;
   }
   .update-banner.show { display: flex; animation: fadeIn .2s ease-out; }
 
@@ -341,12 +431,12 @@ function renderConsoleHtml(csrfToken) {
   .kpi {
     background: var(--surface); border: 1px solid var(--border);
     border-radius: var(--radius); padding: 16px 18px;
-    box-shadow: var(--highlight);
+    box-shadow: var(--shadow-card);
     transition: border-color .16s;
   }
   .kpi:hover { border-color: var(--border-strong); }
   .kpi-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-2); }
-  .kpi-val { font-size: 28px; font-weight: 700; letter-spacing: -.03em; margin-top: 8px; color: #fff; }
+  .kpi-val { font-size: 28px; font-weight: 700; letter-spacing: -.03em; margin-top: 8px; color: var(--text-strong); }
   .kpi-sub { font-size: 11.5px; color: var(--text-3); margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* Cards */
@@ -355,22 +445,22 @@ function renderConsoleHtml(csrfToken) {
   .card {
     background: var(--surface); border: 1px solid var(--border);
     border-radius: var(--radius); padding: 18px 20px;
-    box-shadow: var(--highlight);
+    box-shadow: var(--shadow-card);
   }
   .card-head {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     margin-bottom: 14px; flex-wrap: wrap;
   }
-  .card-title { font-size: 14px; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .card-title { font-size: 14px; font-weight: 600; color: var(--text-strong); display: flex; align-items: center; gap: 8px; }
   .card-sub { font-size: 12px; color: var(--text-3); }
 
   /* Live Execution Radar */
   .radar-card {
-    background: linear-gradient(180deg, rgba(22, 25, 35, 0.95) 0%, rgba(17, 19, 26, 0.95) 100%);
-    border: 1px solid rgba(129, 140, 248, 0.22);
+    background: var(--radar-bg);
+    border: 1px solid var(--radar-border);
     border-radius: var(--radius); padding: 18px 20px;
     margin-bottom: 16px;
-    box-shadow: 0 8px 30px rgba(0,0,0,0.28), var(--highlight);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.16), var(--shadow-card);
   }
   .live-call {
     position: relative; overflow: hidden;
@@ -384,20 +474,20 @@ function renderConsoleHtml(csrfToken) {
     animation: shimmer 1.5s linear infinite;
   }
   .radar-idle {
-    background: var(--well); border: 1px dashed rgba(255,255,255,0.1);
+    background: var(--well); border: 1px dashed var(--radar-idle-border);
     border-radius: 11px; padding: 13px 16px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     font-size: 12.5px; color: var(--text-2);
   }
 
   /* Client Cards */
-  .clients-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .clients-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
   .client-card {
     background: var(--well); border: 1px solid var(--border);
     border-radius: 12px; padding: 13px;
     display: flex; flex-direction: column; gap: 9px; transition: all .15s;
   }
-  .client-card:hover { border-color: var(--border-strong); background: rgba(255,255,255,0.02); }
+  .client-card:hover { border-color: var(--border-strong); background: var(--hover-tint); }
   .client-card.busy { border-color: rgba(56,189,248,0.45); box-shadow: 0 0 20px rgba(56,189,248,0.1); }
   .client-card.online { border-color: rgba(16,185,129,0.32); }
   .client-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -407,6 +497,15 @@ function renderConsoleHtml(csrfToken) {
     box-shadow: inset 0 1px 0 rgba(255,255,255,0.25);
   }
   .client-meta { font-size: 11.5px; color: var(--text-3); line-height: 1.55; }
+  .client-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
+  .note-badge {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+    background: rgba(99,102,241,0.14); color: var(--nav-active-icon);
+    border: 1px solid rgba(99,102,241,0.26);
+  }
+  .btn-mini {
+    padding: 3px 8px; font-size: 11px; border-radius: 7px;
+  }
 
   /* Dispatch Task Flow */
   .task-card {
@@ -418,8 +517,8 @@ function renderConsoleHtml(csrfToken) {
   .arrow { color: var(--text-3); font-size: 12px; }
   .task-log {
     margin-top: 8px; padding: 10px 12px; border-radius: 9px;
-    background: #05060a; border: 1px solid var(--border);
-    font-size: 11px; color: #d4d4d8; white-space: pre-wrap; word-break: break-all;
+    background: var(--code-bg); border: 1px solid var(--border);
+    font-size: 11px; color: var(--code-text); white-space: pre-wrap; word-break: break-all;
     max-height: 130px; overflow: auto; line-height: 1.5;
   }
 
@@ -433,11 +532,87 @@ function renderConsoleHtml(csrfToken) {
   .health-item.ok { border-left: 2.5px solid var(--ok); }
   .health-item.warn { border-left: 2.5px solid var(--warn); }
   .health-item.err { border-left: 2.5px solid var(--err); }
-  .health-item.off { border-left: 2.5px solid #3f3f46; }
+  .health-item.off { border-left: 2.5px solid var(--text-3); }
   .tool-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
   .tool-chip {
     font-size: 10.5px; padding: 2px 7px; border-radius: 6px;
-    background: rgba(255,255,255,0.04); border: 1px solid var(--border); color: var(--text-2);
+    background: var(--chip-bg); border: 1px solid var(--border); color: var(--text-2);
+  }
+
+  /* Bar Charts */
+  .chart-tabs {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px;
+    background: var(--well); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .chart-tab {
+    border: 1px solid transparent; background: transparent; color: var(--text-2);
+    padding: 4px 10px; font-size: 11.5px; border-radius: 7px; font-weight: 500;
+  }
+  .chart-tab:hover { background: var(--hover-tint); color: var(--text-strong); border-color: transparent; }
+  .chart-tab.active {
+    background: var(--surface); color: var(--text-strong); border-color: var(--border-strong);
+    box-shadow: var(--shadow-card); font-weight: 600;
+  }
+  .chart-legend {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    font-size: 11.5px; color: var(--text-2); margin-bottom: 10px;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-dot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+  .bar-chart { display: flex; flex-direction: column; gap: 9px; }
+  .bar-row {
+    display: grid; grid-template-columns: minmax(110px, 170px) minmax(0, 1fr) auto;
+    align-items: center; gap: 10px; font-size: 12px;
+  }
+  @media (max-width: 640px) {
+    .bar-row { grid-template-columns: 110px minmax(0, 1fr) auto; gap: 8px; }
+  }
+  .bar-label {
+    color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .bar-sub { font-size: 10.5px; color: var(--text-3); }
+  .bar-track {
+    height: 12px; background: var(--bar-track); border-radius: 999px;
+    overflow: hidden; display: flex; align-items: stretch;
+  }
+  .bar-track.dual {
+    background: transparent; height: auto; flex-direction: column; gap: 4px; border-radius: 0;
+  }
+  .bar-subtrack {
+    height: 7px; background: var(--bar-track); border-radius: 999px; overflow: hidden; display: flex;
+  }
+  .bar-seg { height: 100%; transition: width .25s ease; min-width: 2px; }
+  .bar-seg.ok { background: var(--bar-ok); }
+  .bar-seg.err { background: var(--bar-err); }
+  .bar-seg.warn { background: var(--bar-warn); }
+  .bar-seg.avg { background: var(--bar-avg); }
+  .bar-seg.p95 { background: var(--bar-p95); }
+  .bar-seg.client { background: var(--bar-client); }
+  .bar-val {
+    font-size: 11.5px; color: var(--text-2); white-space: nowrap; text-align: right; min-width: 72px;
+  }
+  .col-chart {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(36px, 1fr));
+    gap: 8px; align-items: end; padding-top: 8px;
+  }
+  .col-item { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+  .col-val { font-size: 10.5px; color: var(--text-2); }
+  .col-wrap {
+    width: 100%; max-width: 34px; height: 124px;
+    background: var(--bar-track); border-radius: 8px;
+    display: flex; align-items: flex-end; overflow: hidden;
+  }
+  .col-stack {
+    width: 100%; display: flex; flex-direction: column-reverse; overflow: hidden;
+    border-radius: 6px 6px 0 0; transition: height .25s ease;
+  }
+  .col-seg { width: 100%; min-height: 2px; }
+  .col-seg.ok { background: var(--bar-ok-v); }
+  .col-seg.err { background: var(--bar-err); }
+  .col-seg.warn { background: var(--bar-warn); }
+  .col-label {
+    font-size: 10px; color: var(--text-3); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; max-width: 100%;
   }
 
   /* Controls & Inputs */
@@ -449,29 +624,41 @@ function renderConsoleHtml(csrfToken) {
     cursor: pointer; transition: all .14s;
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   }
-  button:hover { background: var(--surface-hover); border-color: rgba(255,255,255,0.22); }
+  button:hover { background: var(--surface-hover); border-color: var(--border-strong); }
   button:disabled { opacity: .5; cursor: not-allowed; }
   button.primary {
     background: linear-gradient(180deg, #6366f1 0%, #4f46e5 100%);
     border-color: rgba(129,140,248,0.6); color: #fff; font-weight: 600;
-    box-shadow: 0 2px 10px rgba(79,70,229,0.35), inset 0 1px 0 rgba(255,255,255,0.2);
+    box-shadow: 0 2px 10px rgba(79,70,229,0.28), inset 0 1px 0 rgba(255,255,255,0.2);
   }
   button.primary:hover { filter: brightness(1.08); }
   button.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
-  button.ghost:hover { background: rgba(255,255,255,0.06); color: #fff; }
+  button.ghost:hover { background: var(--hover-tint); color: var(--text-strong); }
   button.danger {
     background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.35); color: #fca5a5;
+  }
+  :root[data-theme="light"] button.danger {
+    background: rgba(239,68,68,0.08); border-color: rgba(220,38,38,0.3); color: #dc2626;
   }
   button.danger:hover { background: rgba(239,68,68,0.22); }
   button.pause-btn {
     width: 100%; justify-content: center; padding: 8px 10px;
     background: rgba(245,158,11,0.1); border-color: rgba(245,158,11,0.3); color: #fcd34d;
   }
+  :root[data-theme="light"] button.pause-btn {
+    background: rgba(245,158,11,0.12); border-color: rgba(217,119,6,0.35); color: #b45309;
+  }
   button.pause-btn.active {
     background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.55); color: #fecaca;
   }
+  :root[data-theme="light"] button.pause-btn.active {
+    background: rgba(239,68,68,0.14); border-color: rgba(220,38,38,0.45); color: #b91c1c;
+  }
   button.update-ready {
     background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.42); color: #6ee7b7;
+  }
+  :root[data-theme="light"] button.update-ready {
+    background: rgba(16,185,129,0.12); border-color: rgba(5,150,105,0.38); color: #047857;
   }
 
   input[type=text], select {
@@ -493,12 +680,12 @@ function renderConsoleHtml(csrfToken) {
   .switch { position: relative; width: 38px; height: 22px; flex: 0 0 auto; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
-    position: absolute; inset: 0; background: #27272a; border: 1px solid var(--border-strong);
+    position: absolute; inset: 0; background: var(--slider-bg); border: 1px solid var(--border-strong);
     border-radius: 999px; transition: .18s; cursor: pointer;
   }
   .slider:before {
     content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px;
-    background: #fff; border-radius: 50%; transition: .18s; box-shadow: 0 1px 3px rgba(0,0,0,.4);
+    background: #fff; border-radius: 50%; transition: .18s; box-shadow: 0 1px 3px rgba(0,0,0,.35);
   }
   .switch input:checked + .slider { background: var(--brand); border-color: var(--brand); }
   .switch input:checked + .slider:before { transform: translateX(16px); }
@@ -510,9 +697,13 @@ function renderConsoleHtml(csrfToken) {
   }
   .tag.ok { background: rgba(16,185,129,0.14); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.25); }
   .tag.busy { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.32); }
-  .tag.off { background: rgba(255,255,255,0.05); color: var(--text-2); border: 1px solid var(--border); }
+  .tag.off { background: var(--chip-bg); color: var(--text-2); border: 1px solid var(--border); }
   .tag.warn { background: rgba(245,158,11,0.15); color: #fcd34d; border: 1px solid rgba(245,158,11,0.28); }
   .tag.err { background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.3); }
+  :root[data-theme="light"] .tag.ok { background: rgba(16,185,129,0.12); color: #047857; border-color: rgba(5,150,105,0.28); }
+  :root[data-theme="light"] .tag.busy { background: rgba(14,165,233,0.12); color: #0369a1; border-color: rgba(2,132,199,0.28); }
+  :root[data-theme="light"] .tag.warn { background: rgba(245,158,11,0.14); color: #b45309; border-color: rgba(217,119,6,0.3); }
+  :root[data-theme="light"] .tag.err { background: rgba(239,68,68,0.12); color: #b91c1c; border-color: rgba(220,38,38,0.3); }
 
   .url-line {
     background: var(--well); border: 1px solid var(--border); border-radius: 10px;
@@ -524,7 +715,7 @@ function renderConsoleHtml(csrfToken) {
     border-radius: 12px; padding: 13px 15px; display: flex; align-items: center; justify-content: space-between;
     gap: 10px; margin-bottom: 12px;
   }
-  .pin-val { font-size: 22px; font-weight: 700; letter-spacing: 4px; color: #a5b4fc; }
+  .pin-val { font-size: 22px; font-weight: 700; letter-spacing: 4px; color: var(--pin-color); }
 
   .agents-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
   .agent-item {
@@ -542,15 +733,15 @@ function renderConsoleHtml(csrfToken) {
   th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th {
     color: var(--text-3); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
-    background: rgba(17,19,26,0.92); position: sticky; top: 0; backdrop-filter: blur(8px);
+    background: var(--th-bg); position: sticky; top: 0; backdrop-filter: blur(8px);
   }
   tr:last-child td { border-bottom: none; }
-  tbody tr:hover td { background: rgba(255,255,255,0.02); }
+  tbody tr:hover td { background: var(--hover-tint); }
 
-  /* Update Dialog (Opened only when user clicks Check Update or Update Banner) */
+  /* Dialogs */
   .modal-backdrop {
     position: fixed; inset: 0; z-index: 120;
-    background: rgba(4, 5, 10, 0.72); backdrop-filter: blur(10px);
+    background: var(--modal-backdrop); backdrop-filter: blur(10px);
     display: none; align-items: center; justify-content: center; padding: 20px;
   }
   .modal-backdrop.open { display: flex; animation: fadeIn .16s ease-out; }
@@ -558,7 +749,7 @@ function renderConsoleHtml(csrfToken) {
     width: 100%; max-width: 500px;
     background: var(--surface); border: 1px solid var(--border-strong);
     border-radius: 18px; padding: 22px 24px;
-    box-shadow: 0 28px 80px rgba(0,0,0,0.75), var(--highlight);
+    box-shadow: 0 28px 80px rgba(0,0,0,0.45), var(--shadow-card);
   }
   .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
   .modal-ver {
@@ -575,9 +766,9 @@ function renderConsoleHtml(csrfToken) {
 
   .toast {
     position: fixed; right: 22px; bottom: 22px;
-    background: rgba(22, 25, 35, 0.96); border: 1px solid var(--border-strong);
-    color: #fff; padding: 10px 15px; border-radius: 11px; font-size: 12.5px;
-    display: none; z-index: 140; box-shadow: 0 14px 36px rgba(0,0,0,0.6);
+    background: var(--toast-bg); border: 1px solid var(--border-strong);
+    color: var(--toast-text); padding: 10px 15px; border-radius: 11px; font-size: 12.5px;
+    display: none; z-index: 140; box-shadow: 0 14px 36px rgba(0,0,0,0.35);
   }
 </style>
 </head>
@@ -649,6 +840,7 @@ function renderConsoleHtml(csrfToken) {
       <div class="topbar-actions">
         <span class="card-sub num" id="liveUpdatedAt"></span>
         <button class="ghost" id="popoutBtn" title="以独立桌面小窗打开">独立小窗</button>
+        <button class="ghost" id="themeBtn" title="切换黑白主题">浅色</button>
         <button class="ghost" id="langBtn">EN / 中文</button>
         <button class="primary" id="refreshBtn">刷新</button>
       </div>
@@ -704,7 +896,10 @@ function renderConsoleHtml(csrfToken) {
           <div class="card">
             <div class="card-head">
               <div class="card-title" data-i18n="whoControlTitle">谁在控制 · 多端通道与资源锁</div>
-              <button id="releaseAllLocksBtn" class="danger">释放全部锁</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="addClientNoteBtn">+ 备注用户</button>
+                <button id="releaseAllLocksBtn" class="danger">释放全部锁</button>
+              </div>
             </div>
             <div class="clients-grid" id="liveClientsGrid"></div>
             <div id="liveLocksBox" style="margin-top:12px;"></div>
@@ -717,6 +912,20 @@ function renderConsoleHtml(csrfToken) {
             </div>
             <div id="tasksBoardBox" style="max-height:420px;overflow:auto;"></div>
           </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div class="card-title" data-i18n="vizTitle">执行可视化 · 柱状图统计</div>
+            <div class="chart-tabs" id="liveChartTabs">
+              <button class="chart-tab active" data-chart-mode="tools">工具调用量</button>
+              <button class="chart-tab" data-chart-mode="latency">耗时对比</button>
+              <button class="chart-tab" data-chart-mode="clients">按用户</button>
+              <button class="chart-tab" data-chart-mode="timeline">执行趋势</button>
+            </div>
+          </div>
+          <div class="chart-legend" id="liveChartLegend"></div>
+          <div id="liveChartBox"></div>
         </div>
 
         <div class="card">
@@ -951,6 +1160,28 @@ function renderConsoleHtml(csrfToken) {
 
       <!-- ==================== TAB 4: AUDIT & METRICS ==================== -->
       <section class="tab-pane" id="tab-audit">
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="auditCallsChartTitle">Top 10 工具调用量（柱状图）</div>
+              <span class="card-sub" id="auditTotalEventsSub">-</span>
+            </div>
+            <div class="chart-legend" id="auditCallsLegend"></div>
+            <div id="auditCallsChart"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title" data-i18n="auditRightChartTitle">耗时与趋势（柱状图）</div>
+              <div class="chart-tabs" id="auditRightTabs">
+                <button class="chart-tab active" data-audit-chart="latency">Avg / P95 耗时</button>
+                <button class="chart-tab" data-audit-chart="timeline">时段趋势</button>
+              </div>
+            </div>
+            <div class="chart-legend" id="auditRightLegend"></div>
+            <div id="auditRightChart"></div>
+          </div>
+        </div>
+
         <div class="card" style="margin-bottom:16px;">
           <div class="card-head">
             <div class="card-title" data-i18n="metricsTitle">单工具调用统计与耗时（P95 / 错误率）</div>
@@ -991,7 +1222,7 @@ function renderConsoleHtml(csrfToken) {
   <div class="modal-card">
     <div class="modal-head">
       <div>
-        <div style="font-size:15px;font-weight:700;color:#fff;" id="updModalTitle">版本更新</div>
+        <div style="font-size:15px;font-weight:700;color:var(--text-strong);" id="updModalTitle">版本更新</div>
         <div class="row-desc" id="updModalSub">您可以选择立即更新，或跳过此版本</div>
       </div>
       <button class="ghost" id="updCloseX" style="padding:4px 8px;">×</button>
@@ -1013,14 +1244,64 @@ function renderConsoleHtml(csrfToken) {
   </div>
 </div>
 
+<!-- Client Note Modal -->
+<div class="modal-backdrop" id="noteModal" role="dialog" aria-modal="true">
+  <div class="modal-card" style="max-width:440px;">
+    <div class="modal-head">
+      <div>
+        <div style="font-size:15px;font-weight:700;color:var(--text-strong);">备注用户 / 通道</div>
+        <div class="row-desc">为任意 Client ID 设置易读别名（仅保存在本地 config.json）</div>
+      </div>
+      <button class="ghost" id="noteCloseX" style="padding:4px 8px;">×</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-bottom:16px;">
+      <div>
+        <div class="row-label" style="margin-bottom:6px;">用户 / 通道 ID</div>
+        <input type="text" id="noteClientId" style="width:100%;" placeholder="例如：gemini / muse / legacy / 自定义ID">
+      </div>
+      <div>
+        <div class="row-label" style="margin-bottom:6px;">备注名称（留空即清除）</div>
+        <input type="text" id="noteInput" maxlength="120" style="width:100%;" placeholder="例如：主号 Gemini、公司笔记本、手机端">
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="danger" id="noteClearBtn" style="margin-right:auto;">清除备注</button>
+      <button id="noteCancelBtn">取消</button>
+      <button class="primary" id="noteSaveBtn">保存备注</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const CSRF = ${JSON.stringify(csrfToken)};
 let STATE = null;
 let LIVE = null;
 let HEALTH = null;
+let METRICS = null;
 let UPDATE_INFO = null;
 let LANG = "zh";
+let THEME = "dark";
+let LIVE_CHART_MODE = "tools";
+let AUDIT_RIGHT_MODE = "latency";
+let CLIENT_NOTES = {};
 let LAST_SCANNED_MCP = [];
+
+try {
+  const savedTheme = localStorage.getItem("hub_studio_theme");
+  if (savedTheme === "light" || savedTheme === "dark") THEME = savedTheme;
+} catch {}
+
+function applyTheme(nextTheme) {
+  THEME = nextTheme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", THEME);
+  try { localStorage.setItem("hub_studio_theme", THEME); } catch {}
+  const btn = document.getElementById("themeBtn");
+  if (btn) {
+    const isLight = THEME === "light";
+    btn.textContent = LANG === "en" ? (isLight ? "Dark" : "Light") : (isLight ? "深色" : "浅色");
+    btn.title = LANG === "en" ? "Toggle light/dark theme" : "切换黑白主题";
+  }
+}
 
 const CLIENT_STYLES = {
   gemini: { label: "Gemini", color: "linear-gradient(135deg,#4f46e5,#38bdf8)", short: "G" },
@@ -1034,12 +1315,30 @@ const CLIENT_STYLES = {
   local:  { label: "Local Hub", color: "linear-gradient(135deg,#3f3f46,#52525b)", short: "H" }
 };
 
+function getClientNote(id) {
+  const raw = String(id || "").trim();
+  if (!raw) return "";
+  if (Object.prototype.hasOwnProperty.call(CLIENT_NOTES, raw)) return String(CLIENT_NOTES[raw] || "").trim();
+  const low = raw.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(CLIENT_NOTES, low)) return String(CLIENT_NOTES[low] || "").trim();
+  return "";
+}
+
 function clientMeta(id) {
-  const key = String(id || "local").toLowerCase();
-  return CLIENT_STYLES[key] || {
-    label: id || "Unknown",
+  const raw = String(id || "local");
+  const key = raw.toLowerCase();
+  const base = CLIENT_STYLES[key] || {
+    label: raw || "Unknown",
     color: "linear-gradient(135deg,#4f46e5,#0ea5e9)",
-    short: String(id || "?").slice(0, 1).toUpperCase()
+    short: (raw || "?").slice(0, 1).toUpperCase()
+  };
+  const note = getClientNote(raw);
+  return {
+    ...base,
+    baseLabel: base.label,
+    note,
+    label: note || base.label,
+    short: note ? note.slice(0, 1).toUpperCase() : base.short
   };
 }
 
@@ -1053,23 +1352,27 @@ const I18N = {
     navConsole: "控制台", tabLive: "实时总览", tabHealth: "功能与健康", tabSecurity: "安全与接入", tabAudit: "审计与性能",
     kpiInFlight: "此刻执行中", kpiClients: "控制通道", kpiTasks: "派活任务", kpiHealth: "功能就绪度",
     radarTitle: "此刻正在干嘛 · 实时执行雷达", whoControlTitle: "谁在控制 · 多端通道与资源锁",
-    dispatchBoardTitle: "派活给谁 · 异步任务调度流", recentLiveTitle: "最近实时动态",
+    dispatchBoardTitle: "派活给谁 · 异步任务调度流", vizTitle: "执行可视化 · 柱状图统计", recentLiveTitle: "最近实时动态",
     subsystemsTitle: "子系统与依赖健康体检（哪些正常 / 哪些未加载）", toolGroupsMatrixTitle: "9 大工具组加载矩阵",
     agentsTitle: "本机可插拔多智能体", mcpHubTitle: "外部 stdio MCP 聚合", scanMcp: "扫描本机 IDE",
     popupTitle: "桌面面板弹出与更新", autoOpenLabel: "自动弹出时机", autoOpenDesc: "每次启动最多自动弹 1 次，绝不重复叠开窗口",
     winModeLabel: "窗口形态", winModeDesc: "独立小窗使用无地址栏 App 窗口", endpointsTitle: "MCP 接入端点与穿透",
-    secTitle: "实时安全策略", permCenterTitle: "客户端精细权限中心（Permission Center）", metricsTitle: "单工具调用统计与耗时（P95 / 错误率）", auditTitle: "工具调用审计日志（已脱敏）"
+    secTitle: "实时安全策略", permCenterTitle: "客户端精细权限中心（Permission Center）",
+    auditCallsChartTitle: "Top 10 工具调用量（柱状图）", auditRightChartTitle: "耗时与趋势（柱状图）",
+    metricsTitle: "单工具调用统计与耗时（P95 / 错误率）", auditTitle: "工具调用审计日志（已脱敏）"
   },
   en: {
-    navConsole: "Console", tabLive: "Mission Control", tabHealth: "Health & Tools", tabSecurity: "Security & Access", tabAudit: "Audit & Metrics",
+    navConsole: "Console", tabLive: "Mission Control", tabHealth: "Health & Modules", tabSecurity: "Security & Access", tabAudit: "Audit & Metrics",
     kpiInFlight: "Running Now", kpiClients: "Control Channels", kpiTasks: "Dispatched Tasks", kpiHealth: "Modules Ready",
     radarTitle: "Live Execution Radar", whoControlTitle: "Active Clients & Resource Locks",
-    dispatchBoardTitle: "Task Dispatch Pipeline", recentLiveTitle: "Recent Live Activity",
+    dispatchBoardTitle: "Task Dispatch Pipeline", vizTitle: "Execution Analytics · Bar Charts", recentLiveTitle: "Recent Live Activity",
     subsystemsTitle: "Subsystems & Dependencies Health", toolGroupsMatrixTitle: "Tool Groups Matrix",
     agentsTitle: "Pluggable Local Agents", mcpHubTitle: "External stdio MCP Hub", scanMcp: "Scan Local IDEs",
     popupTitle: "Desktop Window & Updates", autoOpenLabel: "Auto-Open Trigger", autoOpenDesc: "Opens at most once per session — never stacks windows",
     winModeLabel: "Window Mode", winModeDesc: "App mode opens a frameless desktop window", endpointsTitle: "Endpoints & Tunnel",
-    secTitle: "Live Security Policy", permCenterTitle: "Per-Client Permission Center", metricsTitle: "Tool Latency & Error Rate (P95)", auditTitle: "Tool Audit Log (Redacted)"
+    secTitle: "Live Security Policy", permCenterTitle: "Per-Client Permission Center",
+    auditCallsChartTitle: "Top 10 Tools Volume (Bar Chart)", auditRightChartTitle: "Latency & Trend (Bar Chart)",
+    metricsTitle: "Tool Latency & Error Rate (P95)", auditTitle: "Tool Audit Log (Redacted)"
   }
 };
 
@@ -1084,6 +1387,7 @@ function applyI18n() {
     const t = activeNav.getAttribute("data-tab");
     document.getElementById("topPageTitle").textContent = (TAB_TITLES[LANG] || TAB_TITLES.zh)[t] || t;
   }
+  applyTheme(THEME);
 }
 
 function toast(msg) {
@@ -1131,6 +1435,9 @@ function copyLegacy() {
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
+function escAttr(s) {
+  return esc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
 function fmtMs(ms) {
   const n = Number(ms) || 0;
   if (n < 1000) return n + "ms";
@@ -1170,6 +1477,9 @@ async function refreshLive() {
 
 function renderLive(lv) {
   if (!lv) return;
+  if (lv.clientNotes && typeof lv.clientNotes === "object") {
+    CLIENT_NOTES = { ...lv.clientNotes };
+  }
   const inFlight = lv.inFlight || [];
   const clients = lv.clients || [];
   const tasks = lv.tasks || [];
@@ -1222,7 +1532,7 @@ function renderLive(lv) {
             '<div class="row-desc mono" style="margin-top:3px;word-break:break-all;">' + esc(c.argsSummary || "executing...") + '</div>' +
           '</div>' +
         '</div>' +
-        '<div class="mono num" style="font-size:12.5px;font-weight:600;color:#7dd3fc;">' + fmtMs(c.elapsedMs) + '</div>' +
+        '<div class="mono num" style="font-size:12.5px;font-weight:600;color:var(--accent-text);">' + fmtMs(c.elapsedMs) + '</div>' +
       '</div>';
     }).join("");
   }
@@ -1230,7 +1540,7 @@ function renderLive(lv) {
   // Clients Grid
   const cg = document.getElementById("liveClientsGrid");
   if (!clients.length) {
-    cg.innerHTML = '<div class="row-desc">单通道模式（暂未检测到活跃客户端）</div>';
+    cg.innerHTML = '<div class="row-desc">单通道模式（暂未检测到活跃客户端，点右上角「+ 备注用户」可先为通道添加备注）</div>';
   } else {
     cg.innerHTML = clients.map((c) => {
       const cm = clientMeta(c.id);
@@ -1241,14 +1551,18 @@ function renderLive(lv) {
         '<div class="client-head">' +
           '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
             '<div class="avatar" style="background:' + cm.color + ';">' + esc(cm.short) + '</div>' +
-            '<div style="min-width:0;"><div style="font-size:13px;font-weight:600;color:#fff;">' + esc(cm.label) + '</div><div class="mono" style="font-size:10.5px;color:var(--text-3);">' + esc(c.id) + '</div></div>' +
+            '<div style="min-width:0;"><div style="font-size:13px;font-weight:600;color:var(--text-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(cm.label) + '</div><div class="mono" style="font-size:10.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(c.id) + (cm.note && cm.baseLabel !== c.id ? (' · ' + esc(cm.baseLabel)) : '') + '</div></div>' +
           '</div>' +
           '<span class="tag ' + stClass + '">' + stLabel + '</span>' +
         '</div>' +
         '<div class="client-meta">' +
-          (c.currentTool ? ('<div>正在调用 <span class="mono" style="color:#7dd3fc;">' + esc(c.currentTool) + '</span></div>') :
+          (c.currentTool ? ('<div>正在调用 <span class="mono" style="color:var(--accent-text);">' + esc(c.currentTool) + '</span></div>') :
             (c.lastTool ? ('<div>最近 <span class="mono" style="color:var(--text-2);">' + esc(c.lastTool) + '</span></div>') : '<div>最近 -</div>')) +
           '<div class="num">' + esc(fmtAgo(c.lastSeenAt)) + ' · ' + c.totalCalls + ' 次 · <span class="mono">' + esc(perm || "power") + '</span></div>' +
+        '</div>' +
+        '<div class="client-foot">' +
+          (cm.note ? '<span class="note-badge">已备注</span>' : '<span class="row-desc" style="margin:0;">未备注</span>') +
+          '<button class="btn-mini" data-action="edit-client-note" data-val="' + encodeURIComponent(c.id) + '">' + (cm.note ? "改备注" : "备注") + '</button>' +
         '</div>' +
       '</div>';
     }).join("");
@@ -1302,15 +1616,18 @@ function renderLive(lv) {
   const recent = lv.recentActivity || [];
   rb.innerHTML = recent.slice(0, 20).map((r) => {
     const cm = clientMeta(r.clientId);
+    const titleAttr = cm.note ? (' title="ID: ' + escAttr(r.clientId || "") + '"') : "";
     return '<tr>' +
       '<td class="mono num" style="white-space:nowrap;color:var(--text-3);">' + esc((r.ts || "").replace("T", " ").slice(11, 19)) + '</td>' +
-      '<td><span class="tag off">' + esc(cm.label) + '</span></td>' +
+      '<td><span class="tag off"' + titleAttr + '>' + esc(cm.label) + '</span></td>' +
       '<td class="mono">' + esc(r.toolName) + '</td>' +
       '<td class="mono" style="max-width:340px;word-break:break-all;color:var(--text-2);">' + esc(r.argsSummary || "-") + '</td>' +
       '<td>' + (r.ok ? '<span class="tag ok">OK</span>' : '<span class="tag err">ERR</span>') + '</td>' +
       '<td class="mono num">' + fmtMs(r.durationMs) + '</td>' +
     '</tr>';
   }).join("") || '<tr><td colspan="6" style="color:var(--text-3);padding:14px;">本次启动后暂无调用记录（历史记录在「审计与性能」查看）。</td></tr>';
+
+  if (!METRICS || !METRICS.totalEvents) renderCharts();
 }
 
 async function refreshHealth() {
@@ -1335,7 +1652,7 @@ function renderHealth(h) {
     const tagTxt = s.status === "ok" ? "正常" : (s.status === "warn" ? "需检查" : (s.status === "err" ? "异常" : "待机"));
     return '<div class="health-item ' + esc(s.status) + '">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-        '<strong style="font-size:13px;color:#fff;">' + esc(s.name) + '</strong>' +
+        '<strong style="font-size:13px;color:var(--text-strong);">' + esc(s.name) + '</strong>' +
         '<span class="tag ' + esc(s.status) + '">' + tagTxt + '</span>' +
       '</div>' +
       '<div class="mono" style="font-size:11px;color:var(--text-2);word-break:break-all;">' + esc(s.detail) + '</div>' +
@@ -1349,7 +1666,7 @@ function renderHealth(h) {
     const stTxt = g.status === "ok" ? "已加载" : (g.status === "warn" ? "策略受限" : "未加载");
     return '<div class="health-item ' + esc(g.status) + '">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-        '<div><strong style="font-size:13px;color:#fff;">' + esc(g.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-3);">(' + g.toolCount + ')</span></div>' +
+        '<div><strong style="font-size:13px;color:var(--text-strong);">' + esc(g.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-3);">(' + g.toolCount + ')</span></div>' +
         '<label class="switch"><input type="checkbox" data-action="toggle-tool-group" data-val="' + encodeURIComponent(g.id) + '" ' + (g.enabled ? "checked" : "") + '><span class="slider"></span></label>' +
       '</div>' +
       '<div><span class="tag ' + esc(g.status) + '">' + stTxt + '</span> <span class="mono" style="font-size:11px;color:var(--text-3);">' + esc(g.id) + '</span></div>' +
@@ -1411,6 +1728,9 @@ async function refreshUpdate(forceCheck = false) {
 async function refreshAll() {
   const s = await apiGet("/api/state");
   STATE = s;
+  if (s.clientNotes && typeof s.clientNotes === "object") {
+    CLIENT_NOTES = { ...s.clientNotes };
+  }
   document.getElementById("osBadge").textContent = s.platform;
   document.getElementById("verBadge").textContent = "v" + s.version;
   document.getElementById("portBadge").textContent = ":" + s.mcpPort;
@@ -1463,7 +1783,7 @@ async function refreshAll() {
   ).join("") || '<div class="row-desc">暂无白名单目录</div>';
 
   document.getElementById("agentsGrid").innerHTML = (s.agents || []).map((a) =>
-    '<div class="agent-item"><div class="agent-top"><strong style="font-size:13px;color:#fff;">' + esc(a.label) + '</strong><label class="switch"><input type="checkbox" ' + (a.enabled ? "checked" : "") + ' data-action="toggle-agent" data-val="' + encodeURIComponent(a.id) + '"><span class="slider"></span></label></div>' +
+    '<div class="agent-item"><div class="agent-top"><strong style="font-size:13px;color:var(--text-strong);">' + esc(a.label) + '</strong><label class="switch"><input type="checkbox" ' + (a.enabled ? "checked" : "") + ' data-action="toggle-agent" data-val="' + encodeURIComponent(a.id) + '"><span class="slider"></span></label></div>' +
     '<div><span class="tag ' + (a.installed ? "ok" : "off") + '">' + (a.installed ? "已安装" : "未找到") + '</span> <span class="mono" style="font-size:11px;color:var(--text-3);">' + esc(a.id) + '</span></div>' +
     '<div class="row-desc mono" style="word-break:break-all;">' + esc(a.resolvedCommand || a.command || "-") + '</div></div>'
   ).join("");
@@ -1471,13 +1791,180 @@ async function refreshAll() {
   await Promise.all([refreshLive(), refreshHealth(), refreshUpdate(false), refreshAudit(), refreshCheckpoints(), refreshMcpHub(), refreshMetrics(), refreshClientPermissions()]);
 }
 
+function getChartDataset() {
+  if (METRICS && METRICS.totalEvents > 0) return METRICS;
+  const recent = LIVE?.recentActivity || [];
+  if (!recent.length) return { totalEvents: 0, tools: [], clients: [], timeline: [] };
+  const byTool = new Map();
+  const byClient = new Map();
+  const bucketMap = new Map();
+  for (const r of recent) {
+    const tName = String(r.toolName || "unknown");
+    if (!byTool.has(tName)) byTool.set(tName, { tool: tName, calls: 0, okCount: 0, errorCount: 0, blockedCount: 0, durations: [] });
+    const t = byTool.get(tName);
+    t.calls++;
+    if (r.ok) t.okCount++; else t.errorCount++;
+    if (typeof r.durationMs === "number") t.durations.push(r.durationMs);
+
+    const cName = String(r.clientId || "local");
+    if (!byClient.has(cName)) byClient.set(cName, { client: cName, calls: 0, okCount: 0, errorCount: 0, blockedCount: 0, durations: [] });
+    const c = byClient.get(cName);
+    c.calls++;
+    if (r.ok) c.okCount++; else c.errorCount++;
+    if (typeof r.durationMs === "number") c.durations.push(r.durationMs);
+
+    const label = String(r.ts || "").replace("T", " ").slice(11, 16) || "now";
+    if (!bucketMap.has(label)) bucketMap.set(label, { label, calls: 0, okCount: 0, errorCount: 0, blockedCount: 0 });
+    const b = bucketMap.get(label);
+    b.calls++;
+    if (r.ok) b.okCount++; else b.errorCount++;
+  }
+  const tools = [...byTool.values()].map((t) => {
+    const s = [...t.durations].sort((a, b) => a - b);
+    const avgMs = s.length ? Math.round(s.reduce((a, b) => a + b, 0) / s.length) : 0;
+    const p95Ms = s.length ? s[Math.min(s.length - 1, Math.floor(s.length * 0.95))] : 0;
+    return { ...t, avgMs, p95Ms };
+  }).sort((a, b) => b.calls - a.calls);
+  const clients = [...byClient.values()].map((c) => ({
+    ...c,
+    avgMs: c.durations.length ? Math.round(c.durations.reduce((a, b) => a + b, 0) / c.durations.length) : 0
+  })).sort((a, b) => b.calls - a.calls);
+  const timeline = [...bucketMap.values()].reverse();
+  return { totalEvents: recent.length, tools, clients, timeline };
+}
+
+function renderStackedBarHtml(rows, { emptyText, showClientMeta = false } = {}) {
+  if (!rows || !rows.length) {
+    return '<div class="row-desc" style="padding:10px 0;">' + esc(emptyText || "暂无工具调用数据，调用工具后这里将展示柱状图") + '</div>';
+  }
+  const maxVal = Math.max(1, ...rows.map((r) => r.calls || 0));
+  return '<div class="bar-chart">' + rows.map((r) => {
+    const okW = ((r.okCount || 0) / maxVal) * 100;
+    const errW = ((r.errorCount || 0) / maxVal) * 100;
+    const blkW = ((r.blockedCount || 0) / maxVal) * 100;
+    let labelHtml = '<span class="mono">' + esc(r.label) + '</span>';
+    let titleText = r.label;
+    if (showClientMeta) {
+      const cm = clientMeta(r.label);
+      titleText = cm.note ? (cm.note + " (" + r.label + ")") : r.label;
+      labelHtml = '<span>' + esc(cm.label) + '</span>' + (cm.note ? ' <span class="bar-sub mono">(' + esc(r.label) + ')</span>' : '');
+    }
+    const failCount = (r.errorCount || 0) + (r.blockedCount || 0);
+    return '<div class="bar-row" title="' + escAttr(titleText + " · 总计 " + r.calls + " 次 (成功 " + (r.okCount || 0) + ", 异常 " + failCount + ")") + '">' +
+      '<div class="bar-label">' + labelHtml + '</div>' +
+      '<div class="bar-track">' +
+        (r.okCount ? '<div class="bar-seg ok" style="width:' + okW.toFixed(2) + '%"></div>' : '') +
+        (r.errorCount ? '<div class="bar-seg err" style="width:' + errW.toFixed(2) + '%"></div>' : '') +
+        (r.blockedCount ? '<div class="bar-seg warn" style="width:' + blkW.toFixed(2) + '%"></div>' : '') +
+      '</div>' +
+      '<div class="bar-val mono num">' + r.calls + ' 次' + (failCount ? (' <span style="color:var(--err);">(' + failCount + ')</span>') : '') + '</div>' +
+    '</div>';
+  }).join("") + '</div>';
+}
+
+function renderLatencyBarHtml(tools) {
+  const list = (tools || []).filter((t) => (t.p95Ms || t.avgMs) > 0).slice(0, 10);
+  if (!list.length) {
+    return '<div class="row-desc" style="padding:10px 0;">暂无耗时统计数据</div>';
+  }
+  const maxMs = Math.max(1, ...list.map((t) => Math.max(t.p95Ms || 0, t.avgMs || 0)));
+  return '<div class="bar-chart">' + list.map((t) => {
+    const avgW = ((t.avgMs || 0) / maxMs) * 100;
+    const p95W = ((t.p95Ms || 0) / maxMs) * 100;
+    return '<div class="bar-row" title="' + escAttr(t.tool + " · Avg " + t.avgMs + "ms / P95 " + t.p95Ms + "ms") + '">' +
+      '<div class="bar-label mono">' + esc(t.tool) + '</div>' +
+      '<div class="bar-track dual">' +
+        '<div class="bar-subtrack"><div class="bar-seg avg" style="width:' + avgW.toFixed(2) + '%"></div></div>' +
+        '<div class="bar-subtrack"><div class="bar-seg p95" style="width:' + p95W.toFixed(2) + '%"></div></div>' +
+      '</div>' +
+      '<div class="bar-val mono num">' + fmtMs(t.avgMs) + ' / ' + fmtMs(t.p95Ms) + '</div>' +
+    '</div>';
+  }).join("") + '</div>';
+}
+
+function renderTimelineColumnHtml(buckets) {
+  if (!buckets || !buckets.length) {
+    return '<div class="row-desc" style="padding:10px 0;">暂无时段趋势数据</div>';
+  }
+  const maxCalls = Math.max(1, ...buckets.map((b) => b.calls || 0));
+  return '<div class="col-chart">' + buckets.map((b) => {
+    const totalH = Math.max(b.calls > 0 ? 6 : 0, Math.round(((b.calls || 0) / maxCalls) * 100));
+    const okPct = b.calls ? ((b.okCount || 0) / b.calls) * 100 : 0;
+    const errPct = b.calls ? ((b.errorCount || 0) / b.calls) * 100 : 0;
+    const blkPct = b.calls ? ((b.blockedCount || 0) / b.calls) * 100 : 0;
+    return '<div class="col-item" title="' + escAttr(b.label + " · " + b.calls + " 次") + '">' +
+      '<div class="col-val mono num">' + b.calls + '</div>' +
+      '<div class="col-wrap"><div class="col-stack" style="height:' + totalH + '%;">' +
+        (b.okCount ? '<div class="col-seg ok" style="height:' + okPct.toFixed(2) + '%"></div>' : '') +
+        (b.errorCount ? '<div class="col-seg err" style="height:' + errPct.toFixed(2) + '%"></div>' : '') +
+        (b.blockedCount ? '<div class="col-seg warn" style="height:' + blkPct.toFixed(2) + '%"></div>' : '') +
+      '</div></div>' +
+      '<div class="col-label mono num">' + esc(b.label) + '</div>' +
+    '</div>';
+  }).join("") + '</div>';
+}
+
+function renderLegend(mode) {
+  if (mode === "latency") {
+    return '<span class="legend-item"><span class="legend-dot" style="background:var(--bar-avg);"></span>Avg 平均耗时</span>' +
+      '<span class="legend-item"><span class="legend-dot" style="background:var(--bar-p95);"></span>P95 耗时</span>';
+  }
+  return '<span class="legend-item"><span class="legend-dot" style="background:var(--ok);"></span>成功 OK</span>' +
+    '<span class="legend-item"><span class="legend-dot" style="background:var(--err);"></span>异常 Err</span>' +
+    '<span class="legend-item"><span class="legend-dot" style="background:var(--warn);"></span>策略/锁拦截 Blocked</span>';
+}
+
+function renderCharts() {
+  const ds = getChartDataset();
+  const topTools = (ds.tools || []).slice(0, 10).map((t) => ({
+    label: t.tool, calls: t.calls, okCount: t.okCount, errorCount: t.errorCount, blockedCount: t.blockedCount
+  }));
+  const topClients = (ds.clients || []).slice(0, 10).map((c) => ({
+    label: c.client, calls: c.calls, okCount: c.okCount, errorCount: c.errorCount, blockedCount: c.blockedCount
+  }));
+
+  const liveLegend = document.getElementById("liveChartLegend");
+  const liveBox = document.getElementById("liveChartBox");
+  if (liveLegend && liveBox) {
+    liveLegend.innerHTML = renderLegend(LIVE_CHART_MODE);
+    if (LIVE_CHART_MODE === "tools") {
+      liveBox.innerHTML = renderStackedBarHtml(topTools, { emptyText: "暂无调用记录，AI 调用任意工具后此处将显示柱状图" });
+    } else if (LIVE_CHART_MODE === "latency") {
+      liveBox.innerHTML = renderLatencyBarHtml(ds.tools || []);
+    } else if (LIVE_CHART_MODE === "clients") {
+      liveBox.innerHTML = renderStackedBarHtml(topClients, { emptyText: "暂无按用户调用记录", showClientMeta: true });
+    } else {
+      liveBox.innerHTML = renderTimelineColumnHtml(ds.timeline || []);
+    }
+  }
+
+  const auditSub = document.getElementById("auditTotalEventsSub");
+  if (auditSub) auditSub.textContent = "总记录 " + (ds.totalEvents || 0) + " 条";
+  const auditCallsLegend = document.getElementById("auditCallsLegend");
+  const auditCallsChart = document.getElementById("auditCallsChart");
+  if (auditCallsLegend && auditCallsChart) {
+    auditCallsLegend.innerHTML = renderLegend("tools");
+    auditCallsChart.innerHTML = renderStackedBarHtml(topTools, { emptyText: "暂无工具调用记录" });
+  }
+  const auditRightLegend = document.getElementById("auditRightLegend");
+  const auditRightChart = document.getElementById("auditRightChart");
+  if (auditRightLegend && auditRightChart) {
+    auditRightLegend.innerHTML = renderLegend(AUDIT_RIGHT_MODE);
+    auditRightChart.innerHTML = AUDIT_RIGHT_MODE === "timeline"
+      ? renderTimelineColumnHtml(ds.timeline || [])
+      : renderLatencyBarHtml(ds.tools || []);
+  }
+}
+
 async function refreshMetrics() {
   try {
     const res = await apiGet("/api/metrics");
+    METRICS = res;
     const list = (res.tools || []).slice(0, 25);
     document.getElementById("metricsBody").innerHTML = list.map((m) =>
       '<tr><td class="mono">' + esc(m.tool) + '</td><td class="mono num">' + m.calls + '</td><td class="mono num">' + m.okCount + '</td><td class="mono num">' + (m.errorCount + m.blockedCount) + '</td><td class="mono num">' + m.errorRate + '%</td><td class="mono num">' + m.avgMs + 'ms</td><td class="mono num">' + m.p95Ms + 'ms</td><td class="mono num">' + m.maxMs + 'ms</td></tr>'
     ).join("") || '<tr><td colspan="8" style="color:var(--text-3);padding:12px;">暂无统计数据</td></tr>';
+    renderCharts();
   } catch {}
 }
 
@@ -1519,8 +2006,12 @@ async function refreshAudit() {
   document.getElementById("auditBody").innerHTML = (res.entries || []).map((e) => {
     const statusTag = e.blockedBy ? '<span class="tag warn">BLOCKED</span>' : (e.ok === false ? '<span class="tag err">ERR</span>' : '<span class="tag ok">OK</span>');
     const detail = typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail || "");
-    const who = String(e.principal || "local").replace(/^client:/, "");
-    return '<tr><td class="mono num" style="white-space:nowrap;color:var(--text-3);">' + esc((e.ts || "").replace("T"," ").slice(0,19)) + '</td><td><span class="tag off">' + esc(who) + '</span></td><td class="mono">' + esc(e.tool) + '</td><td>' + statusTag + '</td><td class="mono num">' + (e.durationMs != null ? e.durationMs + "ms" : "-") + '</td><td class="mono" style="word-break:break-all;max-width:420px;color:var(--text-2);">' + esc(detail.slice(0, 220)) + '</td></tr>';
+    const who = String(e.principal || "local").replace(/^(?:client:|oauth:)/i, "").replace(/^legacy:secretPath$/i, "legacy");
+    const cm = clientMeta(who);
+    const whoHtml = cm.note
+      ? ('<span class="tag off" title="' + escAttr("ID: " + who) + '">' + esc(cm.label) + ' <span style="opacity:.65;">(' + esc(who) + ')</span></span>')
+      : ('<span class="tag off">' + esc(cm.label) + '</span>');
+    return '<tr><td class="mono num" style="white-space:nowrap;color:var(--text-3);">' + esc((e.ts || "").replace("T"," ").slice(11,19)) + '</td><td>' + whoHtml + '</td><td class="mono">' + esc(e.tool) + '</td><td>' + statusTag + '</td><td class="mono num">' + (e.durationMs != null ? e.durationMs + "ms" : "-") + '</td><td class="mono" style="word-break:break-all;max-width:420px;color:var(--text-2);">' + esc(detail.slice(0, 220)) + '</td></tr>';
   }).join("") || '<tr><td colspan="6" style="color:var(--text-3);padding:14px;">暂无审计记录</td></tr>';
 }
 
@@ -1680,7 +2171,7 @@ async function refreshClientPermissions() {
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
           '<div style="display:flex;align-items:center;gap:8px;">' +
             '<div class="avatar" style="background:' + cm.color + ';">' + esc(cm.short) + '</div>' +
-            '<div><strong style="color:#fff;font-size:13px;">' + esc(cm.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-3);">(' + esc(c.id) + ')</span></div>' +
+            '<div><strong style="color:var(--text-strong);font-size:13px;">' + esc(cm.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-3);">(' + esc(c.id) + ')</span></div>' +
             (c.expired ? '<span class="tag err">已过期</span>' : '<span class="tag ok">epoch ' + esc(String(c.policyEpoch || 1)) + '</span>') +
           '</div>' +
           '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -1727,9 +2218,66 @@ document.getElementById("releaseAllLocksBtn").onclick = async () => {
   await refreshLive();
 };
 document.getElementById("refreshBtn").onclick = () => refreshAll();
+document.getElementById("themeBtn").onclick = () => {
+  applyTheme(THEME === "light" ? "dark" : "light");
+  toast(THEME === "light" ? "已切换为浅色主题" : "已切换为深色主题");
+};
 document.getElementById("langBtn").onclick = () => { LANG = LANG === "zh" ? "en" : "zh"; applyI18n(); };
 document.getElementById("auditFilter").oninput = () => refreshAudit();
 document.getElementById("auditOnlyErr").onchange = () => refreshAudit();
+
+function openNoteModal(clientId = "") {
+  const idInput = document.getElementById("noteClientId");
+  const noteInput = document.getElementById("noteInput");
+  idInput.value = clientId;
+  noteInput.value = clientId ? getClientNote(clientId) : "";
+  document.getElementById("noteModal").classList.add("open");
+  setTimeout(() => (clientId ? noteInput : idInput).focus(), 30);
+}
+function closeNoteModal() {
+  document.getElementById("noteModal").classList.remove("open");
+}
+async function submitClientNote(clearFlag = false) {
+  const clientId = document.getElementById("noteClientId").value.trim();
+  if (!clientId) { toast("请先输入用户 / 通道 ID"); return; }
+  const note = clearFlag ? "" : document.getElementById("noteInput").value.trim();
+  const r = await apiPost("/api/clients/note", { clientId, note });
+  if (!r || r.ok === false) {
+    toast(r?.error || "保存备注失败");
+    return;
+  }
+  if (r.clientNotes && typeof r.clientNotes === "object") CLIENT_NOTES = { ...r.clientNotes };
+  closeNoteModal();
+  toast(note ? ("已备注 " + clientId + " → " + note) : ("已清除 " + clientId + " 的备注"));
+  if (LIVE) renderLive(LIVE);
+  renderCharts();
+  refreshAudit();
+  refreshLive();
+}
+document.getElementById("addClientNoteBtn").onclick = () => openNoteModal("");
+document.getElementById("noteCloseX").onclick = closeNoteModal;
+document.getElementById("noteCancelBtn").onclick = closeNoteModal;
+document.getElementById("noteClearBtn").onclick = () => submitClientNote(true);
+document.getElementById("noteSaveBtn").onclick = () => submitClientNote(false);
+document.getElementById("noteModal").onclick = (e) => { if (e.target === e.currentTarget) closeNoteModal(); };
+document.getElementById("noteInput").onkeydown = (e) => { if (e.key === "Enter") submitClientNote(false); };
+document.getElementById("noteClientId").onkeydown = (e) => { if (e.key === "Enter") document.getElementById("noteInput").focus(); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeNoteModal(); });
+
+document.querySelectorAll("#liveChartTabs [data-chart-mode]").forEach((btn) => {
+  btn.onclick = () => {
+    LIVE_CHART_MODE = btn.getAttribute("data-chart-mode") || "tools";
+    document.querySelectorAll("#liveChartTabs [data-chart-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+    renderCharts();
+  };
+});
+document.querySelectorAll("#auditRightTabs [data-audit-chart]").forEach((btn) => {
+  btn.onclick = () => {
+    AUDIT_RIGHT_MODE = btn.getAttribute("data-audit-chart") || "latency";
+    document.querySelectorAll("#auditRightTabs [data-audit-chart]").forEach((b) => b.classList.toggle("active", b === btn));
+    renderCharts();
+  };
+});
 
 document.addEventListener("click", (e) => {
   const btn = e.target?.closest?.("[data-action]");
@@ -1763,6 +2311,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (action === "remove-root") removeRoot(val);
+  else if (action === "edit-client-note") openNoteModal(val);
   else if (action === "revoke-token") revokeOne(val);
   else if (action === "cancel-task") {
     if (!confirm("确定立即终止任务 " + val + " ？")) return;
@@ -1817,12 +2366,19 @@ document.addEventListener("change", (e) => {
 });
 
 let _liveRefreshTimer = null;
+let _metricsRefreshAt = 0;
 function scheduleLiveRefresh() {
   if (_liveRefreshTimer) return;
   _liveRefreshTimer = setTimeout(() => {
     _liveRefreshTimer = null;
     refreshLive();
   }, 250);
+}
+function scheduleMetricsRefresh() {
+  const now = Date.now();
+  if (now - _metricsRefreshAt < 1500) return;
+  _metricsRefreshAt = now;
+  refreshMetrics();
 }
 
 function connectSse() {
@@ -1838,8 +2394,18 @@ function connectSse() {
         if (msg.type === "client_presence" && msg.event === "connect") {
           toast(clientMeta(msg.clientId).label + " 已接入控制");
         }
+        if (msg.type === "client_note_updated" && msg.clientId) {
+          if (msg.note) CLIENT_NOTES[msg.clientId] = msg.note;
+          else delete CLIENT_NOTES[msg.clientId];
+          if (LIVE) renderLive(LIVE);
+          renderCharts();
+          refreshAudit();
+        }
         if ((msg.type === "update_available" || msg.type === "update_state") && msg.update) {
           renderUpdateUi(msg.update);
+        }
+        if (msg.type === "call_end") {
+          scheduleMetricsRefresh();
         }
         if (msg.type !== "hello") scheduleLiveRefresh();
       } catch {}
@@ -1854,6 +2420,7 @@ function connectSse() {
   } catch {}
 }
 
+applyTheme(THEME);
 applyI18n();
 refreshAll();
 connectSse();
@@ -1889,6 +2456,7 @@ export function startAdminConsole({
   toolGroupsCatalog = {},
   getClientsState = () => ({ clients: [], activeLocks: {} }),
   releaseLock = () => ({ released: 0 }),
+  onClientNoteUpdated = () => {},
   getClientPermissions = () => ({ clients: [], toolGroups: {}, allToolsCount: 0, globalDefaults: {} }),
   saveClientPermission = () => ({ ok: false, error: "Not configured" }),
   getLiveSnapshot = () => ({ ts: new Date().toISOString(), uptimeSec: 0, inFlight: [], recentActivity: [], clients: [], activeLocks: {}, tasks: [], runningTasksCount: 0 }),
@@ -2201,6 +2769,7 @@ export function startAdminConsole({
           },
           toolGroupsCatalog,
           clientsState: getClientsState(),
+          clientNotes: (cfg.clientNotes && typeof cfg.clientNotes === "object" && !Array.isArray(cfg.clientNotes)) ? cfg.clientNotes : {},
           agents: getAgents()
         });
         return;
@@ -2362,6 +2931,29 @@ export function startAdminConsole({
         const body = await readJsonBody(req);
         const out = releaseLock(body?.slot ? String(body.slot) : "");
         writeJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      if (url.pathname === "/api/clients/note" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const clientId = String(body?.clientId || "").trim();
+        if (!clientId || !/^[a-zA-Z0-9_.:@ -]{1,64}$/.test(clientId)) {
+          writeJson(res, 400, { ok: false, error: "Invalid clientId (1-64 chars: letters, digits, _, ., :, @, space, -)" });
+          return;
+        }
+        const note = String(body?.note ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+        const cfg = getConfig() || {};
+        const curNotes = (cfg.clientNotes && typeof cfg.clientNotes === "object" && !Array.isArray(cfg.clientNotes))
+          ? { ...cfg.clientNotes }
+          : {};
+        if (note) curNotes[clientId] = note;
+        else delete curNotes[clientId];
+        updateConfig({ clientNotes: curNotes });
+        try { onClientNoteUpdated(clientId, note); } catch {}
+        if (typeof subscribeLive !== "function") {
+          broadcastSse({ type: "client_note_updated", clientId, note });
+        }
+        writeJson(res, 200, { ok: true, clientId, note, clientNotes: curNotes });
         return;
       }
 

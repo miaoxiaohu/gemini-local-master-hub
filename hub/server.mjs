@@ -82,7 +82,7 @@ import {
 
 const IS_WIN = process.platform === "win32";
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-let HUB_VERSION = "2.11.1";
+let HUB_VERSION = "2.12.0";
 try {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8").replace(/^\uFEFF/, ""));
   if (pkgJson?.version) HUB_VERSION = String(pkgJson.version);
@@ -1002,7 +1002,13 @@ function getLiveSnapshot() {
   const configuredClients = (config.clientPaths && typeof config.clientPaths === "object")
     ? Object.keys(config.clientPaths)
     : [];
-  const allClientIds = new Set([...configuredClients, ...clientActivity.keys()]);
+  const clientNotes = (config.clientNotes && typeof config.clientNotes === "object" && !Array.isArray(config.clientNotes))
+    ? config.clientNotes
+    : {};
+  const allClientIds = new Set([...configuredClients, ...clientActivity.keys(), ...Object.keys(clientNotes)]);
+  if (resolveEffectiveAuthMode(config) !== "oauth2") {
+    allClientIds.add("legacy");
+  }
   const clients = [...allClientIds].map((id) => {
     const act = clientActivity.get(id);
     const activeCalls = inFlight.filter((c) => c.clientId === id);
@@ -1012,6 +1018,7 @@ function getLiveSnapshot() {
     return {
       id,
       configured: configuredClients.includes(id),
+      note: String(clientNotes[id] || ""),
       status,
       activeCallsCount: activeCalls.length,
       currentTool: activeCalls[0]?.toolName || null,
@@ -1041,6 +1048,7 @@ function getLiveSnapshot() {
     inFlight,
     recentActivity: recentActivity.slice(0, 30),
     clients,
+    clientNotes: { ...clientNotes },
     activeLocks: resourceLocker.getLocks(),
     tasks: allTasks,
     runningTasksCount: runningTasks.length,
@@ -4930,6 +4938,10 @@ if (IS_STDIO_MODE) {
         return { ok: true, clientId: id, policyEpoch: baseObj.policyEpoch };
       },
       getLiveSnapshot,
+      onClientNoteUpdated: (clientId, note) => {
+        auditLogger.log("client_note_updated", { clientId, hasNote: Boolean(note) });
+        emitLiveEvent("client_note_updated", { clientId, note });
+      },
       getHealthMatrix: buildHealthMatrix,
       getTasksList: (limit) => listLiveTasks(limit),
       cancelTask: (id) => cancelLiveTask(id),

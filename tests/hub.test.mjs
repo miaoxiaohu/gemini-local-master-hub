@@ -614,9 +614,9 @@ test("openapi-bridge: spellcheck suggestions, metrics P95, policy guard, CORS wh
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-test-metrics-"));
   try {
     fs.writeFileSync(path.join(dir, "audit.jsonl"), [
-      JSON.stringify({ ts: "2026-12-10T01:00:00Z", tool: "read_file", ok: true, durationMs: 10 }),
-      JSON.stringify({ ts: "2026-12-10T01:00:01Z", tool: "read_file", ok: true, durationMs: 50 }),
-      JSON.stringify({ ts: "2026-12-10T01:00:02Z", tool: "read_file", ok: false, durationMs: 90 })
+      JSON.stringify({ ts: "2026-12-10T01:00:00Z", tool: "read_file", ok: true, durationMs: 10, principal: "client:gemini" }),
+      JSON.stringify({ ts: "2026-12-10T01:00:01Z", tool: "read_file", ok: true, durationMs: 50, principal: "client:gemini" }),
+      JSON.stringify({ ts: "2026-12-10T01:00:02Z", tool: "read_file", ok: false, durationMs: 90, principal: "legacy:secretPath" })
     ].join("\n") + "\n");
     const m = computeToolMetrics({ dataDir: dir });
     assert.equal(m.totalEvents, 3);
@@ -624,6 +624,12 @@ test("openapi-bridge: spellcheck suggestions, metrics P95, policy guard, CORS wh
     assert.equal(m.tools[0].calls, 3);
     assert.equal(m.tools[0].errorCount, 1);
     assert.equal(m.tools[0].avgMs, 50);
+    assert.equal(m.clients[0].client, "gemini");
+    assert.equal(m.clients[0].calls, 2);
+    assert.equal(m.clients[1].client, "legacy");
+    assert.equal(m.clients[1].errorCount, 1);
+    assert.ok(Array.isArray(m.timeline) && m.timeline.length >= 2);
+    assert.equal(m.timeline.reduce((sum, b) => sum + b.calls, 0), 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -2197,5 +2203,79 @@ test("win32-desktop fallback parity: actions and parameter flags match win32-des
     assert.equal(typeof clip.has_text, "boolean");
     assert.equal(typeof clip.has_image, "boolean");
     assert.equal(typeof clip.has_files, "boolean");
+  }
+});
+
+test("admin-console: theme toggle, client remarks API & bar chart visualization markup", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-test-console-ui-"));
+  let cfg = { secretPath: "/mcp-ui1234567890", authMode: "legacy", allowedRoots: [dir] };
+  const updatedNotes = [];
+  const handle = startAdminConsole({
+    port: 0,
+    mcpPort: 29988,
+    version: "2.11.0-test",
+    dataDir: dir,
+    getConfig: () => cfg,
+    updateConfig: (p) => { cfg = { ...cfg, ...p }; return cfg; },
+    getOAuthStatus: () => ({ enabled: false, pin: "AAAA-BBBB-CCCC", activeTokens: [] }),
+    rotatePin: () => "AAAA-BBBB-CCCC",
+    revokeAllTokens: () => ({ revokedTokens: 0 }),
+    revokeToken: () => false,
+    getAgents: () => [],
+    setAgentEnabled: () => {},
+    readAuditRecent: () => [],
+    onClientNoteUpdated: (clientId, note) => updatedNotes.push({ clientId, note }),
+    toolGroupsCatalog: TOOL_GROUPS,
+    maskSecretPath: (p) => p
+  });
+  await new Promise((r) => handle.server.once("listening", r));
+  const addrPort = handle.server.address().port;
+  try {
+    const htmlRes = await fetch(`http://127.0.0.1:${addrPort}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('id="themeBtn"'), "Expected themeBtn in console HTML");
+    assert.ok(html.includes('data-theme="light"'), "Expected light theme CSS rules");
+    assert.ok(html.includes('id="noteModal"'), "Expected noteModal in console HTML");
+    assert.ok(html.includes('id="liveChartBox"'), "Expected liveChartBox bar chart container");
+    assert.ok(html.includes('id="auditCallsChart"'), "Expected auditCallsChart bar chart container");
+
+    const badRes = await fetch(`http://127.0.0.1:${addrPort}/api/clients/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ clientId: "bad/id!", note: "test" })
+    });
+    assert.equal(badRes.status, 400);
+
+    const setRes = await fetch(`http://127.0.0.1:${addrPort}/api/clients/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ clientId: "gemini", note: "主号 Gemini" })
+    });
+    assert.equal(setRes.status, 200);
+    const setBody = await setRes.json();
+    assert.equal(setBody.ok, true);
+    assert.equal(setBody.note, "主号 Gemini");
+    assert.equal(cfg.clientNotes?.gemini, "主号 Gemini");
+    assert.deepEqual(updatedNotes[0], { clientId: "gemini", note: "主号 Gemini" });
+
+    const stRes = await fetch(`http://127.0.0.1:${addrPort}/api/state`, {
+      headers: { "X-CSRF-Token": handle.csrfToken }
+    });
+    const stBody = await stRes.json();
+    assert.equal(stBody.clientNotes?.gemini, "主号 Gemini");
+
+    const clrRes = await fetch(`http://127.0.0.1:${addrPort}/api/clients/note`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ clientId: "gemini", note: "" })
+    });
+    assert.equal(clrRes.status, 200);
+    const clrBody = await clrRes.json();
+    assert.equal(clrBody.note, "");
+    assert.equal(cfg.clientNotes?.gemini, undefined);
+  } finally {
+    handle.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

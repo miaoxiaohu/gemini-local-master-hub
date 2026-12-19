@@ -61,7 +61,7 @@
 
 平时用网页版或桌面版 **Gemini**，它只能隔着屏幕给你贴代码、出主意——碰不到你硬盘里的项目、跑不了终端和脚本、看不到网页报错、点不了桌面软件，也没法指挥你电脑里装的其他 AI 工具。
 
-**Gemini Local Master Hub（v2.11.1）** 原生支持 **Windows / macOS / Linux**，装在自己电脑上就能把 **53 个本地工具（9 大功能组）** 安全接进 Gemini，同时提供免费永久公网直连、**双向协同（支持 Antigravity 反向派单给本地 Gemini Desktop 省额度）**和**全新桌面级 Mission Control 可视控制面板**：
+**Gemini Local Master Hub（v2.12.0）** 原生支持 **Windows / macOS / Linux**，装在自己电脑上就能把 **53 个本地工具（9 大功能组）** 安全接进 Gemini，同时提供免费永久公网直连、**双向协同（支持 Antigravity 反向派单给本地 Gemini Desktop 省额度）**和**全新桌面级 Mission Control 可视控制面板**：
 
 - **像本机编程助手一样写代码、改完不怕翻车**：批量读文件、查代码结构、搜全项目、一次改多个文件；改完自动跑检查，一旦报错**自动恢复原状**，还支持在控制台点一下按钮整批回滚。
 - **一句顶十句，省时间也省对话额度**：支持**多步连跑**（一次指令连做「搜文件 → 读代码 → 改代码 → 跑测试」），减少公网来回等待；自带**不会断线的中文交互终端**（PowerShell / Bash / Python / Node），变量和上下文跨轮保留，彻底告别中文乱码。
@@ -83,14 +83,14 @@
   - **实时总览**：**此刻正在干嘛**（SSE 实时执行雷达 + 耗时秒表）、**谁在控制**（多端彩色通道卡片与资源锁一键释放）、**派活给谁**（`发起方 → 执行方` 异步任务调度流 + 实时终端尾部 + 一键终止）。
   - **功能与健康**：10 大子系统健康体检（MCP 主服务 / 公网隧道 / 多智能体 / CUA 桌面桥 / DevTools / Python / Ripgrep / 视觉代理 / Cocos / 外部 MCP）+ 9 大工具组 53 工具加载矩阵（标清正常 / 受限 / 待机原因，支持一键开关裁剪）。
   - **安全与接入**：自动弹出时机与窗口形态设置、快速直连链接一键换锁、OAuth 2.1 PIN 门禁、三档安全权限、一键熔断写入（423）、目录白名单与 Checkpoints 一键回滚。
-  - **审计与性能**：单工具 P95/Avg/Max 耗时与错误率看板 + 按控制方（Client）追踪的脱敏审计日志。
+  - **审计与性能**：单工具 P95/Avg/Max 耗时与错误率看板 + 按控制方（Client）追踪的脱敏审计日志 + 一键浅色/深色主题切换、客户端自定义备注（按通道标记「主号 Gemini / 手机端 / 公司电脑」等）与多维度柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势）。
 - **克制的新版本更新提示**：每 2 小时自动双源检查（GitHub Releases + npm registry 兜底），有新版时在面板顶部显示一次轻量提示条，侧边栏随时可点 **「检查更新」** 决定「立即更新 / 暂不更新 / 跳过此版本」。
 
 ### 官方收录与第三方安全/质量评级
 
 | 权威平台 / 榜单 | 收录与评级状态 | 实测亮点 |
 | :--- | :--- | :--- |
-| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **官方总注册表已认证（`active`）** | 官方命名空间 `io.github.441777523/gemini-local-master-hub` 已通过 GitHub OIDC 自动同步至 **`v2.11.1`**，供全球 MCP 客户端与目录索引 |
+| **[Official MCP Registry](https://github.com/modelcontextprotocol/registry)** | **官方总注册表已认证（`active`）** | 官方命名空间 `io.github.441777523/gemini-local-master-hub` 已通过 GitHub OIDC 自动同步至 **`v2.12.0`**，供全球 MCP 客户端与目录索引 |
 | **[mcprush](https://mcprush.com/to/gemini-local-master-hub-mcp?ref=badge)** | **Security `A`**（最高安全等级） | 本地高权限系统操控类 MCP 仍通过安全审计获评 **`A`**，且支持本地免登录直用（`high access, no sign-in`） |
 | **[Glama](https://glama.ai/mcp/servers/441777523/gemini-local-master-hub)** | **作者认证（Claimed）· License `A` · TDQS `B` (`3.2/5.0`)** | 容器自动探测已通过：开源合规 **`A`**、功能完备度 **`4/5`**、命名规范性 **`4/5`**、质量 **`B`**、维护 **`B`** |
 | **[OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/441777523/gemini-local-master-hub)** | **实时动态安全评分（已接入 CodeQL SAST & Dependabot）** | `Vulnerabilities`、`SAST`、`Security-Policy`、`Token-Permissions`、`Dependency-Update-Tool`、`Binary-Artifacts`、`Dangerous-Workflow`、`License` 均获 **`10/10`** |
@@ -135,11 +135,12 @@
 
 ---
 
-## 更新日志（已同步至 v2.11.1，完整记录见 [CHANGELOG.md](./CHANGELOG.md)）
+## 更新日志（已同步至 v2.12.0，完整记录见 [CHANGELOG.md](./CHANGELOG.md)）
 
 | 版本 | 新增 / 修复核心项 | 解决什么痛点 & 有什么作用 |
 | :--- | :--- | :--- |
-| **v2.11.1**（最新） | **两轮全量深度体检清零收口（`68/68` 自动化测试全绿）**：<br>1. **沙箱与单客户端隔离闭环**：`batch_search`/`project_diagnostics`/`project_bootstrap`/`system_inspect(dir_size)` 全面透传敏感路径守卫；`git_inspect`/`git_action(add/commit -a)` 补齐软链与敏感文件拦截；单客户端 `allowedRoots` 覆盖会话/技能读取与默认工作目录；面板新增可视化 **Permission Center** 且 0 分组勾选严格 fail-closed；`assertSafeRegex` 兼容 IPv4/IPv6 有界量词；<br>2. **`ask-gemini-mcp` v0.2.3 加固**：支持 npm 全局软链入口、`stdio` EOF 在途请求优雅排空、`allowedRoots` 回执目录自适应、170s 总时限控制与 `--result` 失败非零退出码；<br>3. **桌面/视觉/桥接与脚本完善**：Win32 降级补齐多屏 `VirtualScreen`、缩放坐标换算、`desktop_drag` 降级与截图定期清理；修复 JPEG `0xFF` 解析与 Linux/macOS 裁剪；`cua-bridge`/`devtools-bridge` 补齐握手超时与自愈；OAuth 2.1 原生识别 `ngrok` 域名；OpenAPI `dual` 补齐 `bearerAuth`；补齐 `.gitattributes` 防跨平台换行符污染。 | 彻底清零两轮交叉深审抓出的全部安全边界、跨平台细节与极端竞态隐患，开箱即稳。 |
+| **v2.12.0**（最新） | **Mission Control 可视化分析升级 + 浅色/深色主题 + 客户端备注 + 多维柱状图（`69/69` 自动化测试全绿）**：<br>1. **一键浅色/深色主题**：控制台右上角随时切换并记住偏好（`localStorage`），卡片/标签/提示条/弹窗/按钮全套浅色样式与中英双语；<br>2. **客户端备注**：新增 `POST /api/clients/note`（严格校验 `clientId`、单行 120 字、留空即清除），持久化到 `clientNotes` 并广播实时事件；「谁在控制」卡片与工具栏可一键备注/改备注/清除，直观区分主号、手机端、公司电脑等通道；<br>3. **执行可视化柱状图**：实时执行雷达新增 4 种柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势），审计页新增 Top 10 工具堆叠柱状图与 Avg/P95 耗时 & 时段趋势切换；`computeToolMetrics()` 补充按客户端聚合与时间分桶趋势数据；实时快照补齐 `clientNotes` 与 `legacy` 虚拟客户端。 | 多端共用一台电脑时一眼分辨「这条通道是谁在用」，谁在调什么、耗时多少、趋势如何都用柱状图直观看懂，白天看也不刺眼。 |
+| **v2.11.1** | **两轮全量深度体检清零收口（`68/68` 自动化测试全绿）**：<br>1. **沙箱与单客户端隔离闭环**：`batch_search`/`project_diagnostics`/`project_bootstrap`/`system_inspect(dir_size)` 全面透传敏感路径守卫；`git_inspect`/`git_action(add/commit -a)` 补齐软链与敏感文件拦截；单客户端 `allowedRoots` 覆盖会话/技能读取与默认工作目录；面板新增可视化 **Permission Center** 且 0 分组勾选严格 fail-closed；`assertSafeRegex` 兼容 IPv4/IPv6 有界量词；<br>2. **`ask-gemini-mcp` v0.2.3 加固**：支持 npm 全局软链入口、`stdio` EOF 在途请求优雅排空、`allowedRoots` 回执目录自适应、170s 总时限控制与 `--result` 失败非零退出码；<br>3. **桌面/视觉/桥接与脚本完善**：Win32 降级补齐多屏 `VirtualScreen`、缩放坐标换算、`desktop_drag` 降级与截图定期清理；修复 JPEG `0xFF` 解析与 Linux/macOS 裁剪；`cua-bridge`/`devtools-bridge` 补齐握手超时与自愈；OAuth 2.1 原生识别 `ngrok` 域名；OpenAPI `dual` 补齐 `bearerAuth`；补齐 `.gitattributes` 防跨平台换行符污染。 | 彻底清零两轮交叉深审抓出的全部安全边界、跨平台细节与极端竞态隐患，开箱即稳。 |
 | **v2.11.0** | **新增 `ask-gemini-mcp` 反向派单省额度桥接 + 配套 Antigravity 三大官方插件**：<br>1. **内置 `ask-gemini-mcp`（`hub/ask-gemini-mcp.mjs`，同步注册 npm `bin`）**：支持 Antigravity 等本地 MCP 客户端把大仓摸底、批量审计/重构、长日志与生图反向派给本机 Gemini Desktop 后台执行（无抢焦点 UIA 注入 + 文件回执防上下文爆炸 + 150s 超时保护 + `waitSec` 异步续接 + 7 天旧回执自动清理）；<br>2. **同步开源 3 款配套 Antigravity 插件**：[agy-ask-gemini](https://github.com/441777523/agy-ask-gemini)（反向派单技能+MCP）、[agy-quota-guard](https://github.com/441777523/agy-quota-guard)（调用前 0 扣费额度保护 Hook）、[agy-memory](https://github.com/441777523/agy-memory)（跨会话持久记忆，与本 Hub `MEMORY.handoff.md` 互通）。 | 打通「Gemini 调动本机 Agent」与「Antigravity 反向调动本地 Gemini 省额度」双向闭环，并配齐额度守卫与跨端记忆插件。 |
 | **v2.10.2** | **全仓深度体检 28 项安全与稳定性收口（`53/53` 自动化测试全绿）**：<br>1. **安全防线补齐**：`notifyDesktop()` 改用环境变量传参彻底消除 PowerShell 弯引号注入；补全混合斜杠 UNC / `\\?\` / 递归符号链接 / 父目录 `fs_manage` / 递归 `grep`/`find` 敏感路径守卫；补齐浏览器 WAL 与 macOS/Linux 凭证规则、行号前缀 Secret Shield、多层嵌套 ReDoS 与工具路径键名（`destination_root`/`output_dir`/`dir`/`launch_path`）；<br>2. **OAuth 2.1 与多端稳定**：修复 `/oauth/authorize` CSP `form-action` 阻断 Chrome/Safari 跨源 302 回调、修复 `resolveAuthorizedClient` 认证穿透、修复 `admin-console` `dual` 模式 UI 与 SSE 防崩、修复 `run-all.mjs` `"local"` fail-open 开公网隧道；<br>3. **执行与跨平台体验**：4 大子进程管理器关机异步收口防孤儿进程；修复 `devtools-bridge` `--isolated` 恢复死代码与 `list_pages` 串台、`run_pipeline` `missingIds`、`winrt-ocr.ps1` 语言回退类缺失、`git_action(add)` `extraArgs`、`setup.ps1` 中文路径编码等。 | 全面补齐开源版安全护栏、OAuth 2.1 浏览器回调、优雅关机与 Windows/跨平台边界稳定性。 |
 | **v2.10.1** | **按客户端细粒度权限中心 + `dual` 认证模式保留 + `mcp_hub` 全量重连熔断清零**：<br>1. **按客户端权限中心（`server.mjs` / `admin-console.mjs`）**：新增 `GET/POST /api/clients/permissions`，支持为不同云端客户端独立配置 `allowedRoots` 与 `enabledTools`；<br>2. **修复 `authMode: "dual"` 误覆盖**：控制台 `/api/state` 与 `/api/policy` 正确识别并保留 `"dual"` 模式，保存策略不再回写为 `"legacy"`；<br>3. **修复 `mcp_hub` 全量重连**：不指定 `server` 全量重连时同步清零 `crashes` / `circuitUntil` 熔断器并主动重连 `direct` 服务。 | 多客户端共享本机时权限隔离更细，双模认证保存不回退，外部 MCP 全量重连一次恢复。 |

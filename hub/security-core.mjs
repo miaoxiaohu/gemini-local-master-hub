@@ -13,11 +13,13 @@ const PLACEHOLDER_RE = /^(?:REPLACE_WITH_|YOUR_|EXAMPLE|DUMMY|TEST_|CHANGEME|PLA
 
 const UPPER_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{2,}$/;
 const PLAIN_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const TEMPLATE_VAR_RE = /^(?:\$[A-Za-z_][A-Za-z0-9_:]*|\$\{[^}]+\}|\/mcp-\$[A-Za-z_][A-Za-z0-9_]*|<[^>\s]{2,40}>|%[A-Za-z_][A-Za-z0-9_]*%)$/;
 
 function looksLikeRealSecretLiteral(val) {
   if (!val || val.length < 12) return false;
   if (PLACEHOLDER_RE.test(val) || val.includes("[REDACTED:")) return false;
   if (UPPER_ENV_NAME_RE.test(val)) return false;
+  if (TEMPLATE_VAR_RE.test(val)) return false;
   if (/[()[\]{}\s]/.test(val)) return false;
   // Require either a digit or high-entropy mixed/symbol content so normal English/camelCase words are never mangled
   if (PLAIN_IDENTIFIER_RE.test(val) && !/\d/.test(val) && val.length < 28) return false;
@@ -110,7 +112,7 @@ const SECRET_RULES = [
   },
   {
     type: "env_line_secret",
-    re: /^((?:[^\r\n:]{1,200}:\d+:[ \t]*|\d+:[ \t]*)?[ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|BEARER_TOKEN|PASSWORD|PASSWD)[ \t]*=[ \t]*)([^\s"'#;,()[\]{}]{12,})([ \t]*(?:#.*)?)$/gm,
+    re: /^((?:[^\r\n:]{1,200}:\d+:[ \t]*|\d+:[ \t]*)?[ \t]*(?:export[ \t]+)?(?:[A-Z][A-Z0-9_]*)?(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|BEARER_TOKEN|PASSWORD|PASSWD)[ \t]*=[ \t]*)([^\s"'#;,()[\]{}]{12,})([ \t]*(?:#.*)?)$/gm,
     replace: (_m, prefix, val, suffix) => {
       // Skip code expressions like os.environ.get / process.env.KEY / plain identifiers
       if (val.includes(".") || !looksLikeRealSecretLiteral(val)) return `${prefix}${val}${suffix}`;
@@ -358,52 +360,140 @@ export function buildSensitivePathRules({ userHome = os.homedir(), dataDir = "",
 
 const BROWSER_CREDENTIAL_RE = /(?:[\\/](?:chrome|chromium|edge|microsoft edge|brave|brave-browser|google-chrome|arc|opera|vivaldi)[^\\/]*(?:[\\/]user data)?[\\/].*(?:login data(?: for account)?|cookies|local state|web data|network[\\/]cookies)(?:-(?:wal|shm|journal))?|[\\/](?:firefox[\\/]profiles|\.mozilla[\\/]firefox)[\\/][^\\/]+[\\/](?:logins\.json|key4\.db|cookies\.sqlite)(?:-(?:wal|shm|journal))?)$/i;
 
-export function checkSensitivePath(targetPath, { userHome = os.homedir(), dataDir = "", blockedPaths = [], allowedSensitivePaths = [] } = {}) {
-  const raw = String(targetPath || "");
-  const cleaned = IS_WIN ? raw.replace(/^\\\\[?.]\\/, "") : raw;
-  const resolved = path.resolve(cleaned);
-  for (const allow of allowedSensitivePaths || []) {
-    if (allow && isSameOrChildPath(resolved, allow)) return { blocked: false, reason: null };
-  }
+const BROWSER_CREDENTIAL_DIR_RE = /(?:[\\/](?:google[\\/]chrome|microsoft[\\/]edge|bravesoftware[\\/]brave-browser|chromium|vivaldi)[\\/]user data(?:[\\/].*)?|[\\/](?:google[\\/]chrome|microsoft edge|bravesoftware[\\/]brave-browser|\.config[\\/](?:google-chrome|chromium|microsoft-edge|bravesoftware[\\/]brave-browser))(?:[\\/].*)?|[\\/](?:mozilla[\\/]firefox[\\/]profiles|firefox[\\/]profiles|\.mozilla[\\/]firefox)(?:[\\/].*)?|[\\/]opera software[\\/]opera stable(?:[\\/].*)?)$/i;
 
+function buildBrowserSensitiveDirs(userHome) {
+  if (!userHome) return [];
+  const rels = [
+    ["AppData", "Local", "Google", "Chrome", "User Data"],
+    ["AppData", "Local", "Microsoft", "Edge", "User Data"],
+    ["AppData", "Local", "BraveSoftware", "Brave-Browser", "User Data"],
+    ["AppData", "Local", "Chromium", "User Data"],
+    ["AppData", "Local", "Vivaldi", "User Data"],
+    ["AppData", "Roaming", "Opera Software", "Opera Stable"],
+    ["AppData", "Roaming", "Mozilla", "Firefox", "Profiles"],
+    ["Library", "Application Support", "Google", "Chrome"],
+    ["Library", "Application Support", "Microsoft Edge"],
+    ["Library", "Application Support", "BraveSoftware", "Brave-Browser"],
+    ["Library", "Application Support", "Firefox", "Profiles"],
+    [".config", "google-chrome"],
+    [".config", "chromium"],
+    [".config", "microsoft-edge"],
+    [".config", "BraveSoftware", "Brave-Browser"],
+    [".mozilla", "firefox"]
+  ];
+  return rels.map((segs) => path.join(userHome, ...segs));
+}
+
+export function compileSensitivePathMatcher({ userHome = os.homedir(), dataDir = "", blockedPaths = [], allowedSensitivePaths = [] } = {}) {
   const { dirs, files } = buildSensitivePathRules({ userHome, dataDir, extraBlocked: blockedPaths });
-  for (const d of dirs) {
-    if (isSameOrChildPath(resolved, d)) {
-      return { blocked: true, reason: `Sensitive credential directory blocked: "${d}"` };
-    }
-  }
-  for (const f of files) {
+  const normAllowed = (allowedSensitivePaths || []).filter(Boolean).map((p) => {
+    const n = normPathForCompare(p);
+    return { norm: n, prefix: n.endsWith(path.sep) ? n : n + path.sep };
+  });
+  const normDirs = dirs.map((d) => {
+    const n = normPathForCompare(d);
+    return { raw: d, norm: n, prefix: n.endsWith(path.sep) ? n : n + path.sep };
+  });
+  const normFiles = files.map((f) => ({ raw: f, norm: normPathForCompare(f) }));
+
+  return function matchSensitive(targetPath) {
+    const raw = String(targetPath || "");
+    const cleaned = IS_WIN ? raw.replace(/^\\\\[?.]\\/, "") : raw;
+    const resolved = path.resolve(cleaned);
     const normRes = normPathForCompare(resolved);
-    const normFile = normPathForCompare(f);
-    if (normRes === normFile) {
-      return { blocked: true, reason: `Sensitive credential file blocked: "${f}"` };
+
+    for (const a of normAllowed) {
+      if (normRes === a.norm || normRes.startsWith(a.prefix)) return { blocked: false, reason: null };
     }
-    if (normRes.startsWith(`${normFile}.`) || normRes.startsWith(`${normFile}~`)) {
-      return { blocked: true, reason: `Sensitive credential file blocked (sidecar): "${f}"` };
+    for (const d of normDirs) {
+      if (normRes === d.norm || normRes.startsWith(d.prefix)) {
+        return { blocked: true, reason: `Sensitive credential directory blocked: "${d.raw}"` };
+      }
     }
-  }
-  if (BROWSER_CREDENTIAL_RE.test(resolved)) {
-    return { blocked: true, reason: "Browser credential/cookie store access is blocked by Sensitive Path Guard." };
-  }
-  return { blocked: false, reason: null };
+    for (const f of normFiles) {
+      if (normRes === f.norm) {
+        return { blocked: true, reason: `Sensitive credential file blocked: "${f.raw}"` };
+      }
+      if (normRes.startsWith(`${f.norm}.`) || normRes.startsWith(`${f.norm}~`)) {
+        return { blocked: true, reason: `Sensitive credential file blocked (sidecar): "${f.raw}"` };
+      }
+    }
+    if (BROWSER_CREDENTIAL_RE.test(resolved)) {
+      return { blocked: true, reason: "Browser credential/cookie store access is blocked by Sensitive Path Guard." };
+    }
+    return { blocked: false, reason: null };
+  };
+}
+
+export function checkSensitivePath(targetPath, { userHome = os.homedir(), dataDir = "", blockedPaths = [], allowedSensitivePaths = [] } = {}) {
+  return compileSensitivePathMatcher({ userHome, dataDir, blockedPaths, allowedSensitivePaths })(targetPath);
 }
 
 export function checkContainsSensitivePath(targetDir, { userHome = os.homedir(), dataDir = "", blockedPaths = [], allowedSensitivePaths = [] } = {}) {
   const raw = String(targetDir || "");
   const cleaned = IS_WIN ? raw.replace(/^\\\\[?.]\\/, "") : raw;
   const resolved = path.resolve(cleaned);
-  for (const allow of allowedSensitivePaths || []) {
-    if (allow && isSameOrChildPath(resolved, allow)) return { blocked: false, reason: null };
-  }
-  const { dirs, files } = buildSensitivePathRules({ userHome, dataDir, extraBlocked: blockedPaths });
-  for (const d of dirs) {
-    if (isSameOrChildPath(d, resolved)) {
-      return { blocked: true, reason: `Directory "${resolved}" contains sensitive credential directory "${d}".` };
+  const candidates = [resolved];
+  const pushUnique = (p) => {
+    if (!p) return;
+    const norm = normPathForCompare(p);
+    if (!candidates.some((c) => normPathForCompare(c) === norm)) candidates.push(p);
+  };
+  const resolveRealVariants = (p) => {
+    try { pushUnique(fs.realpathSync(p)); } catch {}
+    if (IS_WIN && typeof fs.realpathSync.native === "function") {
+      try { pushUnique(fs.realpathSync.native(p)); } catch {}
+    }
+  };
+  if (fs.existsSync(resolved)) {
+    resolveRealVariants(resolved);
+  } else {
+    // Walk up to the deepest existing ancestor so non-existent destPath under a symlink or 8.3 short parent still resolves
+    const tail = [];
+    let cur = resolved;
+    for (let i = 0; i < 64; i++) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      if (fs.existsSync(cur)) {
+        const ancestorVariants = [];
+        try { ancestorVariants.push(fs.realpathSync(cur)); } catch {}
+        if (IS_WIN && typeof fs.realpathSync.native === "function") {
+          try { ancestorVariants.push(fs.realpathSync.native(cur)); } catch {}
+        }
+        for (const anc of ancestorVariants) {
+          pushUnique(path.join(anc, ...tail));
+        }
+        break;
+      }
     }
   }
-  for (const f of files) {
-    if (isSameOrChildPath(f, resolved)) {
-      return { blocked: true, reason: `Directory "${resolved}" contains sensitive credential file "${f}".` };
+  const allowList = (allowedSensitivePaths || []).filter(Boolean);
+  if (allowList.length > 0 && candidates.every((cand) => allowList.some((allow) => isSameOrChildPath(cand, allow)))) {
+    return { blocked: false, reason: null };
+  }
+  const { dirs, files } = buildSensitivePathRules({ userHome, dataDir, extraBlocked: blockedPaths });
+  const browserDirs = buildBrowserSensitiveDirs(userHome);
+  for (const cand of candidates) {
+    for (const d of dirs) {
+      if (isSameOrChildPath(d, cand)) {
+        return { blocked: true, reason: `Directory "${cand}" contains sensitive credential directory "${d}".` };
+      }
+    }
+    for (const f of files) {
+      if (isSameOrChildPath(f, cand)) {
+        return { blocked: true, reason: `Directory "${cand}" contains sensitive credential file "${f}".` };
+      }
+    }
+    for (const b of browserDirs) {
+      if (isSameOrChildPath(b, cand) || isSameOrChildPath(cand, b)) {
+        return { blocked: true, reason: `Directory "${cand}" targets or contains browser credential store "${b}".` };
+      }
+    }
+    if (BROWSER_CREDENTIAL_DIR_RE.test(cand)) {
+      return { blocked: true, reason: `Directory "${cand}" targets a browser credential/profile directory blocked by Sensitive Path Guard.` };
     }
   }
   return { blocked: false, reason: null };
@@ -623,20 +713,41 @@ export function isLoopbackHttpUrl(rawUrl) {
   }
 }
 
-export function validateToolPathArgs(args, keys, resolvePathSafe) {
+export function validateToolPathArgs(args, keys, resolvePathSafe, maxDepth = 8) {
   if (!args || typeof args !== "object" || typeof resolvePathSafe !== "function") return;
-  for (const key of keys) {
-    const val = args[key];
-    if (typeof val === "string" && val.trim()) {
-      resolvePathSafe(val);
-    } else if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === "string" && item.trim()) {
-          resolvePathSafe(item);
+  const keySet = new Set(Array.isArray(keys) ? keys : []);
+  const seen = new WeakSet();
+  const walk = (node, depth) => {
+    if (!node || typeof node !== "object" || depth > maxDepth) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === "object") walk(item, depth + 1);
+      }
+      return;
+    }
+    for (const [k, val] of Object.entries(node)) {
+      if (keySet.has(k)) {
+        if (typeof val === "string" && val.trim()) {
+          resolvePathSafe(val);
+        } else if (Array.isArray(val)) {
+          for (const item of val) {
+            if (typeof item === "string" && item.trim()) {
+              resolvePathSafe(item);
+            } else if (item && typeof item === "object") {
+              walk(item, depth + 1);
+            }
+          }
+        } else if (val && typeof val === "object") {
+          walk(val, depth + 1);
         }
+      } else if (val && typeof val === "object") {
+        walk(val, depth + 1);
       }
     }
-  }
+  };
+  walk(args, 0);
 }
 
 export function evaluateToolPolicy(toolName, args = {}, policy = {}) {
@@ -842,12 +953,89 @@ export function assertSafeRegex(pattern, { maxLength = 300 } = {}) {
         ) {
           throw new Error("Unsafe regex rejected: nested quantifiers can cause catastrophic backtracking (ReDoS). Simplify the pattern.");
         }
-        const body = s.slice(grp.start + 1, i).replace(/^\?:/, "");
-        if (body.includes("|") && !/[()[\]\\]/.test(body)) {
-          const alts = body.split("|").filter(Boolean);
+        const body = s.slice(grp.start + 1, i).replace(/^\?(?::|=|!|<=|<!|<[^>]+>)/, "");
+        if (body.includes("|")) {
+          // Split on top-level '|' (ignoring pipes inside [...] or nested (...))
+          const topAlts = [];
+          let curAlt = "";
+          let inCls = false;
+          let nest = 0;
+          for (let k = 0; k < body.length; k++) {
+            const c = body[k];
+            if (c === "\\") { curAlt += c + (body[k + 1] || ""); k++; continue; }
+            if (inCls) {
+              curAlt += c;
+              if (c === "]") inCls = false;
+              continue;
+            }
+            if (c === "[") { inCls = true; curAlt += c; continue; }
+            if (c === "(") { nest++; curAlt += c; continue; }
+            if (c === ")") { nest = Math.max(0, nest - 1); curAlt += c; continue; }
+            if (c === "|" && nest === 0) {
+              topAlts.push(curAlt);
+              curAlt = "";
+              continue;
+            }
+            curAlt += c;
+          }
+          topAlts.push(curAlt);
+          const alts = topAlts.filter(Boolean);
+          const classifyLiteral = (ch) => {
+            if (/[A-Za-z]/.test(ch)) return { kind: "literal", ch, tag: "ALPHA" };
+            if (/[0-9]/.test(ch)) return { kind: "literal", ch, tag: "DIGIT" };
+            if (ch === "_") return { kind: "literal", ch, tag: "UNDERSCORE" };
+            if (/\s/.test(ch)) return { kind: "literal", ch, tag: "SPACE" };
+            return { kind: "literal", ch, tag: "OTHER" };
+          };
+          const firstCharSet = (alt) => {
+            if (!alt) return null;
+            if (alt === ".") return { kind: "any" };
+            if (alt === "\\w") return { kind: "class", tags: new Set(["ALPHA", "DIGIT", "UNDERSCORE"]) };
+            if (alt === "\\d") return { kind: "class", tags: new Set(["DIGIT"]) };
+            if (alt === "\\s") return { kind: "class", tags: new Set(["SPACE"]) };
+            if (alt === "\\W") return { kind: "class", tags: new Set(["SPACE", "OTHER"]) };
+            if (alt === "\\D") return { kind: "class", tags: new Set(["ALPHA", "UNDERSCORE", "SPACE", "OTHER"]) };
+            if (alt === "\\S") return { kind: "class", tags: new Set(["ALPHA", "DIGIT", "UNDERSCORE", "OTHER"]) };
+            if (alt.startsWith("[")) {
+              const closeIdx = alt.indexOf("]");
+              if (closeIdx > 1) {
+                const inner = alt.slice(1, closeIdx);
+                if (inner.startsWith("^")) return { kind: "any" };
+                const tags = new Set();
+                if (/a-z|A-Z|\\w|[A-Za-z]/.test(inner)) tags.add("ALPHA");
+                if (/0-9|\\d|\d/.test(inner)) tags.add("DIGIT");
+                if (/\\s|\s|\\t|\\r|\\n/.test(inner)) tags.add("SPACE");
+                if (inner.includes("_") || /\\w/.test(inner)) tags.add("UNDERSCORE");
+                return tags.size ? { kind: "class", tags } : { kind: "class", tags: new Set(["OTHER"]) };
+              }
+            }
+            if (alt.startsWith("\\") && alt.length === 2) {
+              const escMap = { r: "\r", n: "\n", t: "\t", f: "\f", v: "\v" };
+              const ch = Object.prototype.hasOwnProperty.call(escMap, alt[1]) ? escMap[alt[1]] : alt[1];
+              return classifyLiteral(ch);
+            }
+            if (alt.length === 1) return classifyLiteral(alt[0]);
+            return null;
+          };
+          const setsOverlap = (s1, s2) => {
+            if (!s1 || !s2) return false;
+            if (s1.kind === "any" || s2.kind === "any") return true;
+            if (s1.kind === "literal" && s2.kind === "literal") return s1.ch === s2.ch;
+            if (s1.kind === "class" && s2.kind === "literal") return s1.tags.has(s2.tag);
+            if (s1.kind === "literal" && s2.kind === "class") return s2.tags.has(s1.tag);
+            if (s1.kind === "class" && s2.kind === "class") {
+              for (const tag of s1.tags) if (s2.tags.has(tag)) return true;
+            }
+            return false;
+          };
           for (let a = 0; a < alts.length; a++) {
             for (let b = a + 1; b < alts.length; b++) {
-              if (alts[a] === alts[b] || alts[a].startsWith(alts[b]) || alts[b].startsWith(alts[a])) {
+              const overlapPlain = !/[()[\]\\]/.test(alts[a]) && !/[()[\]\\]/.test(alts[b]) &&
+                (alts[a] === alts[b] || alts[a].startsWith(alts[b]) || alts[b].startsWith(alts[a]));
+              const overlapExact = alts[a] === alts[b];
+              const singleToken = (x) => /^(?:\\.|\[[^\]]+\]|[^()|])$/.test(x);
+              const overlapClass = singleToken(alts[a]) && singleToken(alts[b]) && setsOverlap(firstCharSet(alts[a]), firstCharSet(alts[b]));
+              if (overlapExact || overlapPlain || overlapClass) {
                 throw new Error("Unsafe regex rejected: overlapping alternation under repetition can cause catastrophic backtracking (ReDoS). Simplify the pattern.");
               }
             }

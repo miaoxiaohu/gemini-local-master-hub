@@ -51,7 +51,16 @@ const HUB_DIR = path.resolve(
 const EXPLICIT_TASKS_DIR = Boolean(process.env.ASK_GEMINI_TASKS_DIR);
 const TASKS_DIR = path.resolve(process.env.ASK_GEMINI_TASKS_DIR || path.join(HUB_DIR, "receipts"));
 const LOCK_PATH = path.join(HUB_DIR, ".ask-gemini-mcp.lock");
-const HUB_URL = (process.env.GEMINI_HUB_URL || "http://127.0.0.1:28790").replace(/\/+$/, "");
+const INIT_HUB_CFG = readHubConfigSafe(HUB_DIR);
+function normalizeConnectHost(rawHost) {
+  const h = String(rawHost || "").trim();
+  if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") return "127.0.0.1";
+  if (h.includes(":") && !h.startsWith("[")) return `[${h}]`;
+  return h;
+}
+const DEFAULT_HUB_HOST = normalizeConnectHost(INIT_HUB_CFG?.host);
+const DEFAULT_HUB_PORT = Number(INIT_HUB_CFG?.port) || 28790;
+const HUB_URL = (process.env.GEMINI_HUB_URL || `http://${DEFAULT_HUB_HOST}:${DEFAULT_HUB_PORT}`).replace(/\/+$/, "");
 const MAX_RECEIPT_CHARS = safeBoundedInt(process.env.ASK_GEMINI_MAX_RECEIPT_CHARS, 6000, 1000, 100000);
 const DEFAULT_TIMEOUT_SEC = safeBoundedInt(process.env.ASK_GEMINI_TIMEOUT_SEC, 150, 15, 600);
 const DEFAULT_WAIT_IDLE_SEC = safeBoundedInt(process.env.ASK_GEMINI_WAIT_IDLE_SEC, 180, 15, 600);
@@ -209,13 +218,17 @@ export function checkHubHealth(hubUrl = HUB_URL) {
             } catch {}
             const okHttp = status >= 200 && status < 300;
             const readOnlyMode = Boolean(json?.readOnlyMode);
+            const isReadonlyProfile = String(json?.securityProfile || "").trim().toLowerCase() === "readonly";
             const pauseWrites = Boolean(json?.pauseWrites);
-            const writable = okHttp && !readOnlyMode && !pauseWrites;
+            const coreDisabled = Array.isArray(json?.enabledToolGroups) && !json.enabledToolGroups.includes("core");
+            const writable = okHttp && !readOnlyMode && !isReadonlyProfile && !pauseWrites && !coreDisabled;
             resolve({
               reachable: okHttp,
               status,
               writable,
-              readOnlyMode,
+              readOnlyMode: readOnlyMode || isReadonlyProfile,
+              coreEnabled: !coreDisabled,
+              securityProfile: json?.securityProfile || null,
               pauseWrites,
               version: json?.version || null,
               error: okHttp ? null : `HTTP ${status}`
@@ -392,11 +405,20 @@ export function acquireLock(taskId, timeoutSec = DEFAULT_TIMEOUT_SEC, lockPath =
       let holder = null;
       try {
         holder = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-      } catch {}
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if (now - st.mtimeMs < 2000) {
+            return { ok: false, reason: "another ask_gemini process is initializing the lock" };
+          }
+        } catch {}
+      }
 
       const holderTtl = Number(holder?.ttlMs) > 0 ? Number(holder.ttlMs) : 5 * 60 * 1000;
-      const expired = !holder?.ts || now - holder.ts >= holderTtl;
-      const detachedActive = Number(holder?.detachedUntil) > now;
+      const detachedUntil = Number(holder?.detachedUntil) || 0;
+      const detachedActive = detachedUntil > now;
+      const detachedExpired = detachedUntil > 0 && detachedUntil <= now;
+      const expired = detachedExpired || !holder?.ts || now - holder.ts >= holderTtl;
       const alive = holder?.pid ? isPidAlive(holder.pid) : false;
 
       if (detachedActive) {
@@ -419,7 +441,15 @@ export function markLockDetached(taskId, graceMs = 90_000, lockPath = LOCK_PATH)
     const info = JSON.parse(fs.readFileSync(lockPath, "utf8"));
     if (info?.taskId === taskId) {
       info.detachedUntil = Date.now() + graceMs;
-      fs.writeFileSync(lockPath, JSON.stringify(info), "utf8");
+      const body = JSON.stringify(info);
+      const tmp = `${lockPath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+      try {
+        fs.writeFileSync(tmp, body, "utf8");
+        fs.renameSync(tmp, lockPath);
+      } catch {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+        fs.writeFileSync(lockPath, body, "utf8");
+      }
     }
   } catch {}
 }
@@ -547,6 +577,21 @@ async function handleAskGemini(args, rpcRequestId = null) {
   const isCancelled = () => rpcRequestId !== null && cancelledRequestIds.has(rpcRequestId);
   const workspace = args?.workspace ? String(args.workspace).trim() : "";
   const effectiveTasksDir = resolveEffectiveTasksDir(workspace);
+  const hubCfg = readHubConfigSafe();
+  if (!isDirAllowedByHubConfig(effectiveTasksDir, hubCfg)) {
+    return {
+      isError: true,
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          stage: "tasks_dir_not_allowed",
+          effectiveTasksDir,
+          error: `Receipt directory "${effectiveTasksDir}" is outside Hub config.json allowedRoots; Gemini would not be able to write the receipt file. Set ASK_GEMINI_TASKS_DIR inside allowedRoots or pass a workspace inside allowedRoots.`
+        }, null, 2)
+      }]
+    };
+  }
 
   try {
     ensureTasksDir(effectiveTasksDir);
@@ -578,7 +623,9 @@ async function handleAskGemini(args, rpcRequestId = null) {
               stage: "hub_readonly_blocked",
               hubUrl: HUB_URL,
               hub,
-              error: "Hub is in readOnlyMode or pauseWrites; Gemini cannot write the receipt file."
+              error: hub.coreEnabled === false
+                ? "Hub 'core' tool group is disabled in enabledToolGroups; Gemini cannot write the receipt file."
+                : "Hub is in readOnlyMode, readonly securityProfile, or pauseWrites; Gemini cannot write the receipt file."
             },
             null,
             2
@@ -682,7 +729,7 @@ async function handleAskGemini(args, rpcRequestId = null) {
 
     while (Date.now() < deadline) {
       if (isCancelled()) {
-        keepDetachedLock = lastGenerating;
+        keepDetachedLock = true;
         return {
           isError: true,
           content: [{ type: "text", text: JSON.stringify({ ok: false, stage: "cancelled", taskId }, null, 2) }]
@@ -746,7 +793,7 @@ async function handleAskGemini(args, rpcRequestId = null) {
                 stillGenerating: Boolean(endState?.generating),
                 nudged,
                 elapsedMs: tDone - t0,
-                hint: "Gemini may still be running; call get_gemini_task_result(taskId) later to fetch the receipt."
+                hint: `Gemini may still be running; call get_gemini_task_result(taskId="${taskId}"${workspace ? `, workspace="${workspace}"` : ""}) later to fetch the receipt.`
               },
               null,
               2
@@ -985,6 +1032,10 @@ export async function handleRpc(msg) {
 
     if (method === "notifications/cancelled") {
       if (params?.requestId !== undefined && params?.requestId !== null) {
+        if (cancelledRequestIds.size >= 256) {
+          const oldest = cancelledRequestIds.values().next().value;
+          if (oldest !== undefined) cancelledRequestIds.delete(oldest);
+        }
         cancelledRequestIds.add(params.requestId);
       }
       return;
@@ -1016,7 +1067,11 @@ export async function handleRpc(msg) {
       else if (name === "ask_gemini") result = await handleAskGemini(args, id);
       else if (name === "get_gemini_task_result") result = await handleGetTaskResult(args, id);
       else {
-        return sendRpc({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } });
+        return sendRpc({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${name}` } });
+      }
+      if (cancelledRequestIds.has(id)) {
+        cancelledRequestIds.delete(id);
+        return;
       }
       return sendRpc({ jsonrpc: "2.0", id, result });
     }
@@ -1036,8 +1091,14 @@ async function runCli(argv) {
   try {
     if (cmd === "--status") {
       const r = await handleStatus();
-      console.log(r.content[0].text);
-      exitCode = 0;
+      const text = r.content[0].text;
+      console.log(text);
+      let okStatus = !r.isError;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && parsed.ok === false) okStatus = false;
+      } catch {}
+      exitCode = okStatus ? 0 : 1;
     } else if (cmd === "--ask") {
       const task = argv[1] || "";
       const opts = { task };

@@ -197,10 +197,30 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
 
   function saveState() {
     const tmp = `${statePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, statePath);
-    if (process.platform !== "win32") {
-      try { fs.chmodSync(statePath, 0o600); } catch {}
+    const serialized = JSON.stringify(state, null, 2);
+    try {
+      fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600 });
+      let renamed = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          fs.renameSync(tmp, statePath);
+          renamed = true;
+          break;
+        } catch (err) {
+          if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
+            const until = Date.now() + 30 * (attempt + 1);
+            while (Date.now() < until) {}
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (renamed && process.platform !== "win32") {
+        try { fs.chmodSync(statePath, 0o600); } catch {}
+      }
+    } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw err;
     }
   }
 
@@ -280,7 +300,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     const normDomain = cfg?.publicDomain
       ? String(cfg.publicDomain).trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "").replace(/:\d+$/, "")
       : "";
-    if (normDomain && hostname === normDomain) return true;
+    if (normDomain && normDomain !== "mcp.example.com" && hostname === normDomain) return true;
     if (
       hostname.endsWith(".ts.net") ||
       hostname.endsWith(".trycloudflare.com") ||
@@ -302,18 +322,22 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     const isDirectLocal = !fwdHost && !req.headers["cf-connecting-ip"] && /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(rawHost);
 
     const normPublicDomain = (d) => String(d || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    const effectivePublicDomain = normPublicDomain(cfg?.publicDomain);
+    const hasRealPublicDomain = Boolean(effectivePublicDomain && effectivePublicDomain.toLowerCase() !== "mcp.example.com");
+    const tunnelMode = String(cfg?.tunnelMode || "").trim().toLowerCase();
 
     // Prefer explicitly configured publicDomain for all proxied/external requests to prevent X-Forwarded-Host poisoning
-    if (cfg?.publicDomain && !isDirectLocal) {
-      return `https://${normPublicDomain(cfg.publicDomain)}`;
+    if (hasRealPublicDomain && !isDirectLocal) {
+      return `https://${effectivePublicDomain}`;
     }
-    const candidate = fwdHost || rawHost;
+    // Only honor X-Forwarded-Host when not explicitly locked to local-only tunnelMode="none"
+    const candidate = (tunnelMode === "none" ? "" : fwdHost) || rawHost;
     if (candidate && isTrustedPublicHost(candidate, cfg)) {
       const isLocal = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(candidate);
       const scheme = isLocal ? "http" : (protoHeader === "http" ? "http" : "https");
       return `${scheme}://${candidate}`;
     }
-    if (cfg?.publicDomain) return `https://${normPublicDomain(cfg.publicDomain)}`;
+    if (hasRealPublicDomain) return `https://${effectivePublicDomain}`;
     return `http://127.0.0.1:${cfg?.port || 28790}`;
   }
 
@@ -353,7 +377,7 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
 
   function revokeTokenByHash(prefixOrHash) {
     const needle = String(prefixOrHash || "").trim();
-    if (!needle) return false;
+    if (!needle || needle.length < 8) return false;
     const key = Object.keys(state.tokens).find((h) => h === needle || h.startsWith(needle));
     if (!key) return false;
     const target = state.tokens[key];
@@ -553,6 +577,11 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
           resource
         }
       });
+      onAudit("oauth_authorize_page", {
+        clientId,
+        clientName: client?.client_name || clientId,
+        redirectHost: vUri.url.hostname
+      });
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -564,7 +593,14 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
     }
 
     if (pathname === "/oauth/authorize" && req.method === "POST") {
-      const rawBody = await readBodyRaw(req);
+      let rawBody;
+      try {
+        rawBody = await readBodyRaw(req);
+      } catch (err) {
+        const tooLarge = /too large/i.test(err?.message || "");
+        writeJson(res, tooLarge ? 413 : 400, { error: "invalid_request", error_description: tooLarge ? "Request body too large" : "Invalid request body" });
+        return true;
+      }
       const form = new URLSearchParams(rawBody);
       const csrf = form.get("_csrf") || "";
       const decision = form.get("decision") || "deny";
@@ -692,7 +728,14 @@ export function createOAuth2Manager({ dataDir, getConfig, onAudit = () => {} } =
 
     // 5. OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
     if (pathname === "/oauth/token" && req.method === "POST") {
-      const rawBody = await readBodyRaw(req);
+      let rawBody;
+      try {
+        rawBody = await readBodyRaw(req);
+      } catch (err) {
+        const tooLarge = /too large/i.test(err?.message || "");
+        writeJson(res, tooLarge ? 413 : 400, { error: "invalid_request", error_description: tooLarge ? "Request body too large" : "Invalid request body" });
+        return true;
+      }
       const ct = String(req.headers["content-type"] || "").toLowerCase();
       let params;
       if (ct.includes("application/json")) {

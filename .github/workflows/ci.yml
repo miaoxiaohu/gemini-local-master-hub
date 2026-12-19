@@ -46,5 +46,22 @@ jobs:
             }
             console.log(`Syntax check passed (${files.length} .mjs files)`);
           '
+      - name: Script & packaging integrity check
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+            for (const f of fs.readdirSync("scripts")) {
+              const txt = fs.readFileSync(path.join("scripts", f), "utf8");
+              if (txt.includes("[REDACTED:")) {
+                throw new Error("Found accidental [REDACTED:] placeholder in scripts/" + f);
+              }
+            }
+            const packJson = JSON.parse(execFileSync(process.platform === "win32" ? "npm.cmd" : "npm", ["pack", "--dry-run", "--json"], { cwd: "hub", encoding: "utf8", shell: process.platform === "win32" }));
+            const packed = new Set((packJson[0]?.files || []).map((x) => x.path));
+            for (const req of ["README.md", "LICENSE", "server.mjs", "ask-gemini-mcp.mjs"]) {
+              if (!packed.has(req)) throw new Error("npm pack missing required file: " + req);
+            }
+            console.log(`Packaging check passed (${packed.size} files in tarball)`);
+          '
       - name: Run unit tests
         run: node --test tests/*.test.mjs

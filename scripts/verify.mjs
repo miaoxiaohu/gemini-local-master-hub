@@ -22,11 +22,16 @@ const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, "
 const baseArg = process.argv[2];
 const tunnelMode = String(cfg.tunnelMode || "").trim().toLowerCase();
 const useNamedPublicDomain = tunnelMode === "cloudflare-named" && cfg.publicDomain && cfg.publicDomain !== "mcp.example.com";
+const rawLocalHost = String(cfg.host || "").trim();
+const localConnectHost = (!rawLocalHost || rawLocalHost === "0.0.0.0" || rawLocalHost === "::" || rawLocalHost === "[::]")
+  ? "127.0.0.1"
+  : (rawLocalHost.includes(":") && !rawLocalHost.startsWith("[") ? `[${rawLocalHost}]` : rawLocalHost);
 const BASE = baseArg
   ? baseArg.replace(/\/+$/, "")
-  : (useNamedPublicDomain ? `https://${cfg.publicDomain}` : `http://${cfg.host || "127.0.0.1"}:${cfg.port || 28790}`);
-const authMode = String(cfg.authMode || "legacy").toLowerCase();
-const isOAuth = authMode === "oauth2" || authMode === "oauth";
+  : (useNamedPublicDomain ? `https://${cfg.publicDomain}` : `http://${localConnectHost}:${cfg.port || 28790}`);
+const authMode = String(cfg.authMode || "legacy").trim().toLowerCase();
+const oauthToken = process.env.GEMINI_HUB_ACCESS_TOKEN || "";
+const isOAuth = authMode === "oauth2" || authMode === "oauth" || (authMode === "dual" && Boolean(oauthToken));
 const MCP_URL = isOAuth ? `${BASE}/mcp` : `${BASE}${cfg.secretPath}`;
 
 async function mcpPost(body) {
@@ -34,7 +39,6 @@ async function mcpPost(body) {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream"
   };
-  const oauthToken = process.env.GEMINI_HUB_ACCESS_TOKEN || "";
   if (isOAuth) {
     if (!oauthToken) {
       throw new Error("authMode is 'oauth2' — set GEMINI_HUB_ACCESS_TOKEN before running verify.mjs.");

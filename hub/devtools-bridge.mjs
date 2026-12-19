@@ -6,12 +6,20 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { sanitizeChildEnv } from "./mcp-hub.mjs";
+import { killProcessTreeBestEffort } from "./lib/exec-utils.mjs";
 
 const HOME_DIR = process.env.USERPROFILE || process.env.HOME || "";
 const LOCAL_APPDATA = process.env.LOCALAPPDATA || (HOME_DIR ? path.join(HOME_DIR, "AppData", "Local") : "");
 const APPDATA_DIR = process.env.APPDATA || (HOME_DIR ? path.join(HOME_DIR, "AppData", "Roaming") : "");
 const HUB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
-const DEFAULT_USER_DATA_DIR = path.join(HOME_DIR || os.tmpdir(), ".cache", "gemini-hub-chrome-profile");
+const IS_NPM_PKG = /node_modules[\\/]/.test(HUB_DIR);
+const DEFAULT_USER_DATA_DIR =
+  String(process.env.GEMINI_HUB_CHROME_PROFILE_DIR || "").trim() ||
+  (String(process.env.GEMINI_HUB_DATA_DIR || "").trim()
+    ? path.join(String(process.env.GEMINI_HUB_DATA_DIR).trim(), "chrome-profile")
+    : (IS_NPM_PKG
+      ? path.join(HOME_DIR || os.tmpdir(), ".gemini-local-master-hub", "chrome-profile")
+      : path.join(HUB_DIR, "chrome-profile")));
 
 function getDevtoolsScriptCandidates() {
   const list = [];
@@ -22,16 +30,37 @@ function getDevtoolsScriptCandidates() {
     );
   }
   list.push(
-    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
-    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
+    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js"),
+    path.join(HUB_DIR, "node_modules", "chrome-devtools-mcp", "build", "src", "index.js")
   );
   if (APPDATA_DIR) {
     list.push(
-      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js"),
-      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js")
+      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "out", "Default", "gen", "src", "bin", "chrome-devtools-mcp.js"),
+      path.join(APPDATA_DIR, "npm", "node_modules", "chrome-devtools-mcp", "build", "src", "index.js")
     );
   }
   return list;
+}
+
+function scriptSupportsNoPageIdRouting(scriptPath) {
+  if (!scriptPath) return false;
+  let dir = path.dirname(path.resolve(scriptPath));
+  for (let i = 0; i < 8; i++) {
+    const pkgPath = path.join(dir, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (pkg?.name === "chrome-devtools-mcp" && typeof pkg?.version === "string") {
+          const major = Number.parseInt(pkg.version.split(".")[0], 10);
+          if (Number.isFinite(major)) return major >= 1;
+        }
+      } catch {}
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return /[\\/]out[\\/]Default[\\/]/i.test(scriptPath);
 }
 
 function findDefaultDevtoolsScript() {
@@ -76,11 +105,13 @@ let configuredFallbackToLaunch = true;
 let configuredUserDataDir = DEFAULT_USER_DATA_DIR;
 let configuredIsolated = false;
 let configuredPageIdRouting = false;
+let connectedUsesLegacyPageIdx = false;
 let activeAttachMode = "disconnected";
 let lastAttemptedAttachMode = "disconnected";
 let activeAttachedUrl = null;
 let recentStderr = "";
 const clientPageBindings = new Map();
+const pageOwners = new Map();
 let lastActiveDevtoolsClient = null;
 
 const PAGE_SCOPED_TOOLS = new Set([
@@ -97,8 +128,10 @@ function extractPageIdFromResult(res) {
   const txt = (res?.content || []).map((c) => c?.text || "").join("\n");
   const selMatch = txt.match(/(?:^|\n)\s*(\d+):\s+[^\n]*\[selected\]/i);
   if (selMatch) return Number(selMatch[1]);
-  const idMatch = txt.match(/pageId["']?\s*[:=]\s*(\d+)/i);
+  const idMatch = txt.match(/page(?:Id|Idx)["']?\s*[:=]\s*(\d+)/i);
   if (idMatch) return Number(idMatch[1]);
+  const firstListed = txt.match(/(?:^|\n)\s*(\d+):\s+https?:\/\/|(?:^|\n)\s*(\d+):\s+about:/i);
+  if (firstListed) return Number(firstListed[1] ?? firstListed[2]);
   return null;
 }
 
@@ -163,19 +196,31 @@ export function getDevtoolsStatus() {
   };
 }
 
+function closeTransportWithKillFallback(tr) {
+  if (!tr) return Promise.resolve();
+  const proc = tr?._process || null;
+  const childPid = proc?.pid || tr?.pid || null;
+  if (childPid) {
+    setTimeout(() => {
+      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) return;
+      killProcessTreeBestEffort(childPid, proc);
+    }, 350).unref();
+  }
+  return tr.close().catch(() => {});
+}
+
 function resetClient() {
   const oldTransport = transport;
   client = null;
   transport = null;
   connectedVersion = null;
+  connectedUsesLegacyPageIdx = false;
   activeAttachMode = "disconnected";
   activeAttachedUrl = null;
   clientPageBindings.clear();
+  pageOwners.clear();
   lastActiveDevtoolsClient = null;
-  if (oldTransport) {
-    return oldTransport.close().catch(() => {});
-  }
-  return Promise.resolve();
+  return closeTransportWithKillFallback(oldTransport);
 }
 
 async function probeChromeDebugUrl(browserUrl, timeoutMs = 500) {
@@ -248,15 +293,15 @@ async function probeAutoConnectReady(channel = "stable") {
   }
 }
 
-async function resolveDevtoolsArgs({ forceIsolated = false } = {}) {
+async function resolveDevtoolsArgs({ forceIsolated = false, omitNoPageIdRouting = false } = {}) {
   const args = [configuredScript, "--no-usage-statistics"];
-  if (!configuredPageIdRouting) {
+  if (!configuredPageIdRouting && !omitNoPageIdRouting && scriptSupportsNoPageIdRouting(configuredScript)) {
     args.push("--no-page-id-routing");
   }
 
   if (!forceIsolated && configuredWsEndpoint) {
     args.push("--wsEndpoint", configuredWsEndpoint);
-    return { args, attachMode: "wsEndpoint", attachedUrl: configuredWsEndpoint };
+    return { args, attachMode: "wsEndpoint", attachedUrl: "wsEndpoint (configured)" };
   }
 
   if (!forceIsolated && configuredBrowserUrl && configuredBrowserUrl.toLowerCase() !== "auto") {
@@ -328,59 +373,74 @@ async function ensureConnected({ forceIsolated = false } = {}) {
       );
     }
 
-    const { args, attachMode, attachedUrl } = await resolveDevtoolsArgs({ forceIsolated });
-    lastAttemptedAttachMode = attachMode;
-    recentStderr = "";
-    const nextTransport = new StdioClientTransport({
-      command: configuredNode,
-      args,
-      env: sanitizeChildEnv(),
-      stderr: "pipe"
-    });
-    if (nextTransport.stderr) {
-      nextTransport.stderr.on("data", (chunk) => {
-        recentStderr = (recentStderr + chunk.toString("utf8")).slice(-2048);
+    const connectWithArgs = async (omitNoPageIdRouting = false) => {
+      const { args, attachMode, attachedUrl } = await resolveDevtoolsArgs({ forceIsolated, omitNoPageIdRouting });
+      lastAttemptedAttachMode = attachMode;
+      recentStderr = "";
+      const nextTransport = new StdioClientTransport({
+        command: configuredNode,
+        args,
+        env: sanitizeChildEnv(),
+        stderr: "pipe"
       });
-    }
-
-    const nextClient = new Client(
-      { name: "gemini-local-master-hub-devtools-bridge", version: "1.1.0" },
-      { capabilities: {} }
-    );
-
-    nextTransport.onclose = () => {
-      if (transport === nextTransport) {
-        client = null;
-        transport = null;
-        connectedVersion = null;
-        activeAttachMode = "disconnected";
-        activeAttachedUrl = null;
-        clientPageBindings.clear();
-        lastActiveDevtoolsClient = null;
+      if (nextTransport.stderr) {
+        nextTransport.stderr.on("data", (chunk) => {
+          recentStderr = (recentStderr + chunk.toString("utf8")).slice(-2048);
+        });
       }
-    };
-    nextTransport.onerror = (err) => {
-      console.error("[devtools-bridge] transport error:", err?.message || err);
+
+      const nextClient = new Client(
+        { name: "gemini-local-master-hub-devtools-bridge", version: "1.1.0" },
+        { capabilities: {} }
+      );
+
+      nextTransport.onclose = () => {
+        if (transport === nextTransport) {
+          client = null;
+          transport = null;
+          connectedVersion = null;
+          activeAttachMode = "disconnected";
+          activeAttachedUrl = null;
+          clientPageBindings.clear();
+          pageOwners.clear();
+          lastActiveDevtoolsClient = null;
+        }
+      };
+      nextTransport.onerror = (err) => {
+        console.error("[devtools-bridge] transport error:", err?.message || err);
+      };
+
+      try {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error("chrome-devtools-mcp handshake timed out after 25000ms")), 25000);
+          if (typeof t.unref === "function") t.unref();
+          nextClient.connect(nextTransport).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+        });
+      } catch (connectErr) {
+        closeTransportWithKillFallback(nextTransport);
+        if (!omitNoPageIdRouting && args.includes("--no-page-id-routing") && !recentStderr.trim()) {
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        const stderrSnapshot = recentStderr.trim();
+        if (!omitNoPageIdRouting && args.includes("--no-page-id-routing") && /unknown (?:argument|option)|no-page-id-routing/i.test(`${connectErr?.message || ""}\n${stderrSnapshot}`)) {
+          console.error("[devtools-bridge] Legacy chrome-devtools-mcp rejected --no-page-id-routing; retrying without flag...");
+          return await connectWithArgs(true);
+        }
+        const stderrNote = stderrSnapshot ? ` | stderr: ${stderrSnapshot.slice(-600)}` : "";
+        throw new Error(`${connectErr?.message || connectErr}${stderrNote}`);
+      }
+      return { nextClient, nextTransport, attachMode, attachedUrl, usedLegacyFlagless: omitNoPageIdRouting || !scriptSupportsNoPageIdRouting(configuredScript) };
     };
 
-    try {
-      await new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("chrome-devtools-mcp handshake timed out after 25000ms")), 25000);
-        if (typeof t.unref === "function") t.unref();
-        nextClient.connect(nextTransport).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
-      });
-    } catch (connectErr) {
-      nextTransport.close().catch(() => {});
-      const stderrNote = recentStderr.trim() ? ` | stderr: ${recentStderr.trim().slice(-600)}` : "";
-      throw new Error(`${connectErr?.message || connectErr}${stderrNote}`);
-    }
+    const { nextClient, nextTransport, attachMode, attachedUrl, usedLegacyFlagless } = await connectWithArgs(false);
     if (myGen !== connectGeneration) {
-      nextTransport.close().catch(() => {});
+      closeTransportWithKillFallback(nextTransport);
       throw new Error("DevTools connection superseded by reconnect.");
     }
     client = nextClient;
     transport = nextTransport;
     connectedVersion = nextClient.getServerVersion?.()?.version || "unknown";
+    connectedUsesLegacyPageIdx = Boolean(usedLegacyFlagless);
     activeAttachMode = attachMode;
     activeAttachedUrl = attachedUrl;
     console.error(`[devtools-bridge] Connected to chrome-devtools-mcp ${connectedVersion} (mode=${attachMode}${attachedUrl ? `, url=${attachedUrl}` : ""})`);
@@ -437,8 +497,41 @@ function isProfileLockError(text) {
   );
 }
 
-export async function callDevtoolsTool(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "" } = {}) {
-  const runSerialized = async () => callDevtoolsToolInner(toolName, rawArgs, timeoutMs, { clientId });
+export async function callDevtoolsTool(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "", reconnect = false, browserUrl = "", persistBrowserUrl = true } = {}) {
+  const runSerialized = async () => {
+    const prevBrowserUrl = configuredBrowserUrl;
+    const prevWsEndpoint = configuredWsEndpoint;
+    const temporaryOverride = Boolean(browserUrl && !persistBrowserUrl);
+    if (reconnect || browserUrl) {
+      try {
+        if (browserUrl) configureDevtoolsBridge({ browserUrl });
+        connectGeneration += 1;
+        connectingPromise = null;
+        await resetClient();
+        await ensureConnected();
+      } catch (err) {
+        if (temporaryOverride) {
+          configuredBrowserUrl = prevBrowserUrl;
+          configuredWsEndpoint = prevWsEndpoint;
+        }
+        return {
+          content: [{ type: "text", text: `[browser_devtools reconnect error] ${err?.message || err}` }],
+          isError: true
+        };
+      }
+    }
+    try {
+      return await callDevtoolsToolInner(toolName, rawArgs, timeoutMs, { clientId });
+    } finally {
+      if (temporaryOverride) {
+        configuredBrowserUrl = prevBrowserUrl;
+        configuredWsEndpoint = prevWsEndpoint;
+        connectGeneration += 1;
+        connectingPromise = null;
+        await resetClient();
+      }
+    }
+  };
   const prev = devtoolsCallQueue;
   let release;
   devtoolsCallQueue = new Promise((r) => { release = r; });
@@ -450,32 +543,65 @@ export async function callDevtoolsTool(toolName, rawArgs = {}, timeoutMs = 60000
   }
 }
 
+function checkPageOwnershipError(who, rawPageId, toolName) {
+  if (!who || rawPageId === undefined || rawPageId === null) return null;
+  const pid = Number(rawPageId);
+  if (!Number.isFinite(pid)) return null;
+  const owner = pageOwners.get(pid);
+  if (owner && owner !== who) {
+    return {
+      content: [{ type: "text", text: `[browser_devtools] Page ${pid} is owned by another client ("${owner}"). Refusing ${toolName} from client "${who}" to prevent cross-client tab interference. Open your own tab with new_page or select an unowned tab.` }],
+      isError: true
+    };
+  }
+  return null;
+}
+
 async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "" } = {}) {
   const cleanArgs = stripUndefined(rawArgs);
   const who = String(clientId || "").trim();
   const invokeOnce = async (forceIsolated = false) => {
+    recentStderr = "";
     const c = await ensureConnected({ forceIsolated });
+    const rawExplicitPageId = cleanArgs.pageId !== undefined ? cleanArgs.pageId : cleanArgs.pageIdx;
+    const explicitPageId = (rawExplicitPageId !== undefined && rawExplicitPageId !== null && String(rawExplicitPageId).trim() !== "" && Number.isFinite(Number(rawExplicitPageId)))
+      ? Number(rawExplicitPageId)
+      : undefined;
+    if (who && (toolName === "select_page" || toolName === "close_page" || PAGE_SCOPED_TOOLS.has(toolName)) && explicitPageId !== undefined) {
+      const ownerErr = checkPageOwnershipError(who, explicitPageId, toolName);
+      if (ownerErr) return ownerErr;
+    }
     if (
       who &&
       PAGE_SCOPED_TOOLS.has(toolName) &&
       lastActiveDevtoolsClient &&
-      lastActiveDevtoolsClient !== who &&
-      clientPageBindings.has(who)
+      lastActiveDevtoolsClient !== who
     ) {
-      const boundPageId = clientPageBindings.get(who);
-      try {
-        const selRes = await c.callTool({ name: "select_page", arguments: { pageId: boundPageId } }, undefined, { timeout: 8000 });
-        if (selRes?.isError) {
+      if (clientPageBindings.has(who)) {
+        const boundPageId = clientPageBindings.get(who);
+        try {
+          const selArgs = connectedUsesLegacyPageIdx ? { pageIdx: boundPageId } : { pageId: boundPageId };
+          const selRes = await c.callTool({ name: "select_page", arguments: selArgs }, undefined, { timeout: 8000 });
+          if (selRes?.isError) {
+            clientPageBindings.delete(who);
+            if (pageOwners.get(boundPageId) === who) pageOwners.delete(boundPageId);
+            return {
+              content: [{ type: "text", text: `[browser_devtools] Bound pageId ${boundPageId} for client "${who}" could not be re-selected (tab may have closed). Call list_pages / select_page to choose a valid tab before retrying.` }],
+              isError: true
+            };
+          }
+          lastActiveDevtoolsClient = who;
+        } catch (err) {
           clientPageBindings.delete(who);
+          if (pageOwners.get(boundPageId) === who) pageOwners.delete(boundPageId);
           return {
-            content: [{ type: "text", text: `[browser_devtools] Bound pageId ${boundPageId} for client "${who}" could not be re-selected (tab may have closed). Call list_pages / select_page to choose a valid tab before retrying.` }],
+            content: [{ type: "text", text: `[browser_devtools] Failed to confirm bound pageId ${boundPageId} for client "${who}": ${err?.message || err}. Aborting to avoid acting on another client's tab.` }],
             isError: true
           };
         }
-      } catch (err) {
-        clientPageBindings.delete(who);
+      } else {
         return {
-          content: [{ type: "text", text: `[browser_devtools] Failed to confirm bound pageId ${boundPageId} for client "${who}": ${err?.message || err}. Aborting to avoid acting on another client's tab.` }],
+          content: [{ type: "text", text: `[browser_devtools] Active tab currently belongs to client "${lastActiveDevtoolsClient}". Client "${who}" must call new_page or select_page on an unowned tab before running ${toolName}.` }],
           isError: true
         };
       }
@@ -510,14 +636,38 @@ async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, 
       if (PAGE_SCOPED_TOOLS.has(toolName) || toolName === "select_page" || toolName === "new_page") {
         lastActiveDevtoolsClient = who;
       }
-      if (toolName === "select_page" && cleanArgs.pageId !== undefined) {
-        clientPageBindings.set(who, Number(cleanArgs.pageId));
+      if (toolName === "select_page" && explicitPageId !== undefined) {
+        const pid = Number(explicitPageId);
+        if (Number.isFinite(pid)) {
+          clientPageBindings.set(who, pid);
+          if (!pageOwners.has(pid)) pageOwners.set(pid, who);
+        }
       } else if (toolName === "new_page") {
         const pid = extractPageIdFromResult(wrapped);
-        if (pid !== null) clientPageBindings.set(who, pid);
-      } else if (toolName === "close_page" && cleanArgs.pageId !== undefined) {
-        for (const [k, v] of clientPageBindings.entries()) {
-          if (v === Number(cleanArgs.pageId)) clientPageBindings.delete(k);
+        if (pid !== null) {
+          clientPageBindings.set(who, pid);
+          pageOwners.set(pid, who);
+        }
+      } else if (toolName === "close_page" && explicitPageId !== undefined) {
+        const pid = Number(explicitPageId);
+        if (Number.isFinite(pid)) {
+          pageOwners.delete(pid);
+          for (const [k, v] of clientPageBindings.entries()) {
+            if (v === pid) clientPageBindings.delete(k);
+          }
+        }
+      } else if (PAGE_SCOPED_TOOLS.has(toolName) && !clientPageBindings.has(who)) {
+        let pid = explicitPageId !== undefined ? explicitPageId : null;
+        if (pid === null) {
+          // Query list_pages directly rather than parsing untrusted webpage DOM/console output
+          try {
+            const listRes = await c.callTool({ name: "list_pages", arguments: {} }, undefined, { timeout: 5000 });
+            pid = extractPageIdFromResult(listRes);
+          } catch {}
+        }
+        if (pid !== null && Number.isFinite(pid) && !pageOwners.has(pid)) {
+          clientPageBindings.set(who, pid);
+          pageOwners.set(pid, who);
         }
       }
     }
@@ -568,5 +718,7 @@ async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, 
 }
 
 export function closeDevtoolsBridge() {
+  connectGeneration += 1;
+  connectingPromise = null;
   return resetClient();
 }

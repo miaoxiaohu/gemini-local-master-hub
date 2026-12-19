@@ -2,6 +2,8 @@ import { z } from "zod";
 
 const FORBIDDEN_PATH_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const HUB_BATCH_TOOLS = new Set(["batch_read", "batch_search", "batch_outline"]);
+const TASK_STATUS_TOOLS = new Set(["wait_task", "get_task_status"]);
+const RAW_CONTENT_TOOLS = new Set(["read_file", "grep_search", "local_memory", "batch_read", "code_outline"]);
 
 function isStepTemplateExpr(expr) {
   return /^\s*steps(?:\.|$)/i.test(String(expr || ""));
@@ -198,7 +200,7 @@ export function registerPipelineTools(server, ctx) {
         const nonTextBlocks = rawBlocks.filter((b) => b && typeof b === "object" && b.type !== "text");
         const mediaTypes = nonTextBlocks.map((b) => b.mimeType || b.type || "unknown");
         const text = textBlocks.join("\n");
-        let parsedJson = null;
+        let parsedJson = undefined;
         if (textBlocks.length) {
           try { parsedJson = JSON.parse(textBlocks[0]); } catch {
             try { parsedJson = JSON.parse(text); } catch {}
@@ -220,6 +222,7 @@ export function registerPipelineTools(server, ctx) {
           parsedJson.handoffRequired === true
         );
         const taskStatusFailed = Boolean(
+          TASK_STATUS_TOOLS.has(st.tool) &&
           parsedJson &&
           typeof parsedJson === "object" &&
           !Array.isArray(parsedJson) &&
@@ -232,7 +235,8 @@ export function registerPipelineTools(server, ctx) {
           )
         );
         const semanticFail = Boolean(
-          (parsedJson &&
+          (!RAW_CONTENT_TOOLS.has(st.tool) &&
+            parsedJson &&
             typeof parsedJson === "object" &&
             !Array.isArray(parsedJson) &&
             (parsedJson.ok === false || parsedJson.allPassed === false)) ||
@@ -319,6 +323,7 @@ export function registerPipelineTools(server, ctx) {
       // Fit serialized JSON payload strictly within maxOutputChars
       let outputTruncated = false;
       const renderFit = (pretty) => {
+        outputTruncated = false;
         const serialize = (obj) => (pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj));
         const baseSteps = stepSummaries.map((s) => ({ ...s }));
         const skeletonLen = serialize(buildPayload(baseSteps, "", { outputTruncated: true })).length;
@@ -402,7 +407,6 @@ export function registerPipelineTools(server, ctx) {
 
       let payloadText = renderFit(true);
       if (payloadText === null) {
-        outputTruncated = true;
         payloadText = renderFit(false);
       }
       if (payloadText === null) {

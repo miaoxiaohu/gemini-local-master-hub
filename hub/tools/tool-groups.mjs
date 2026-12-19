@@ -89,11 +89,12 @@ export function normalizeToolGroups(groups) {
 export function getToolGroup(toolName) {
   const name = String(toolName || "");
   if (name.startsWith("mcp_ext_")) return "mcp_hub";
-  return TOOL_TO_GROUP.get(name) || "core";
+  return TOOL_TO_GROUP.get(name) || null;
 }
 
 export function isToolEnabledForGroups(toolName, enabledGroups) {
   const norm = normalizeToolGroups(enabledGroups);
   if (!norm) return true;
-  return norm.includes(getToolGroup(toolName));
+  const g = getToolGroup(toolName);
+  return g ? norm.includes(g) : false;
 }

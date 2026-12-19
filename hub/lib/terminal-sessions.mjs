@@ -45,7 +45,10 @@ function resolveShellSpawn(shellType = "default", pythonPath = "") {
     const args = exe.endsWith("bash") ? ["--norc", "--noprofile"] : [];
     return { exe, args, kind: "bash", initLines: [] };
   }
-  // Windows default / powershell: UTF-8 Base64-framed stdin loop + dot-sourced scriptblock merging all streams (*>&1) with -InputFormat Text (no CLIXML, no CP936 mojibake)
+  // PowerShell (Windows powershell.exe or cross-platform pwsh): UTF-8 Base64-framed stdin loop + do{}while($false) guard so user 'break' never kills host loop
+  const psExe = isWin
+    ? "powershell.exe"
+    : (["/usr/local/bin/pwsh", "/opt/homebrew/bin/pwsh", "/usr/bin/pwsh"].find((p) => fs.existsSync(p)) || "pwsh");
   const psLoop = [
     "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "$ProgressPreference = 'SilentlyContinue'",
@@ -54,23 +57,28 @@ function resolveShellSpawn(shellType = "default", pythonPath = "") {
     "  if ([string]::IsNullOrWhiteSpace($__line)) { continue }",
     "  if ($__line.Trim() -match '^exit(?:\\s+(\\d+))?$') { if ($Matches[1]) { exit [int]$Matches[1] } else { break } }",
     "  try {",
-    "    . ([scriptblock]::Create($__line)) *>&1 | ForEach-Object {",
-    "      if ($_ -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.ToString()) }",
-    "      elseif ($_ -is [System.Management.Automation.WarningRecord]) { [Console]::Error.WriteLine('WARNING: ' + $_.Message) }",
-    "      elseif ($_ -is [System.Management.Automation.InformationRecord]) { [Console]::Out.WriteLine($(if ($null -ne $_.MessageData) { $_.MessageData.ToString() } else { '' })) }",
-    "      elseif ($_ -is [System.Management.Automation.VerboseRecord]) { [Console]::Out.WriteLine('VERBOSE: ' + $_.Message) }",
-    "      elseif ($_ -is [string]) { [Console]::Out.WriteLine($_) }",
-    "      else { [Console]::Out.WriteLine(($_ | Out-String -Width 4096).TrimEnd()) }",
-    "    }",
+    "    do {",
+    "      . ([scriptblock]::Create($__line)) *>&1 | ForEach-Object {",
+    "        if ($_ -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($_.ToString()) }",
+    "        elseif ($_ -is [System.Management.Automation.WarningRecord]) { [Console]::Error.WriteLine('WARNING: ' + $_.Message) }",
+    "        elseif ($_ -is [System.Management.Automation.InformationRecord]) { [Console]::Out.WriteLine($(if ($null -ne $_.MessageData) { $_.MessageData.ToString() } else { '' })) }",
+    "        elseif ($_ -is [System.Management.Automation.VerboseRecord]) { [Console]::Out.WriteLine('VERBOSE: ' + $_.Message) }",
+    "        elseif ($_ -is [string]) { [Console]::Out.WriteLine($_) }",
+    "        else { [Console]::Out.WriteLine(($_ | Out-String -Width 4096).TrimEnd()) }",
+    "      }",
+    "    } while ($false)",
     "  } catch {",
     "    [Console]::Error.WriteLine($_.ToString())",
     "  }",
     "}"
   ].join("\n");
   const encodedLoop = Buffer.from(psLoop, "utf16le").toString("base64");
+  const psArgs = isWin
+    ? ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-InputFormat", "Text", "-OutputFormat", "Text", "-EncodedCommand", encodedLoop]
+    : ["-NoLogo", "-NoProfile", "-InputFormat", "Text", "-OutputFormat", "Text", "-EncodedCommand", encodedLoop];
   return {
-    exe: "powershell.exe",
-    args: ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-InputFormat", "Text", "-OutputFormat", "Text", "-EncodedCommand", encodedLoop],
+    exe: psExe,
+    args: psArgs,
     kind: "powershell",
     b64Protocol: true,
     initLines: []
@@ -114,12 +122,15 @@ export function createTerminalSessionManager({
     const prevCursor = sess.readCursor;
     const bufStart = Math.max(0, sess.totalChars - sess.buffer.length);
     const offset = Math.max(prevCursor, bufStart);
-    const available = sess.buffer.slice(Math.max(0, offset - bufStart));
-    const truncated = available.length > maxChars;
-    const chunk = truncated ? available.slice(0, maxChars) : available;
-    sess.readCursor = offset + chunk.length;
-    const out = redactText(chunk);
-    const remainingChars = Math.max(0, sess.totalChars - sess.readCursor);
+    const rawAvailable = sess.buffer.slice(Math.max(0, offset - bufStart));
+    // Redact the full unread tail before paginating so secrets straddling maxChars never leak their second half
+    const newlyRedacted = rawAvailable ? redactText(rawAvailable) : "";
+    sess.readCursor = offset + rawAvailable.length;
+    const fullUnread = (sess.pendingRedacted || "") + newlyRedacted;
+    const truncated = fullUnread.length > maxChars;
+    const out = truncated ? fullUnread.slice(0, maxChars) : fullUnread;
+    sess.pendingRedacted = truncated ? fullUnread.slice(maxChars, maxChars + MAX_BUFFER_CHARS) : "";
+    const remainingChars = sess.pendingRedacted.length;
     return {
       output: out,
       truncated,
@@ -136,6 +147,7 @@ export function createTerminalSessionManager({
     initCommand = "",
     idleTimeoutSec = defaultIdleTimeoutSec,
     pythonPath = "",
+    ownerClientId = "local",
     env = process.env
   } = {}) {
     if (sessions.size >= MAX_SESSIONS) {
@@ -174,6 +186,7 @@ export function createTerminalSessionManager({
 
     const sess = {
       id: sessionId,
+      ownerClientId: String(ownerClientId || "local"),
       shell: spec.kind,
       b64Protocol: Boolean(spec.b64Protocol),
       cwd,
@@ -189,7 +202,8 @@ export function createTerminalSessionManager({
       buffer: "",
       totalChars: 0,
       readCursor: 0,
-      listeners: new Set()
+      listeners: new Set(),
+      sendQueue: Promise.resolve()
     };
 
     if (child.stdin) {
@@ -200,6 +214,13 @@ export function createTerminalSessionManager({
     child.on("error", (err) => {
       appendBuf(sess, `\n[terminal spawn error: ${err?.message || err}]\n`);
       sess.alive = false;
+      if (sess.idleTimer) {
+        clearTimeout(sess.idleTimer);
+        sess.idleTimer = null;
+      }
+      for (const fn of [...sess.listeners]) {
+        try { fn(); } catch {}
+      }
     });
     child.on("close", (code) => {
       sess.alive = false;
@@ -224,13 +245,22 @@ export function createTerminalSessionManager({
     await new Promise((r) => setTimeout(r, 250));
     let initialOutput = sliceUnread(sess, 8000).output;
     if (!sess.alive && !sess.pid) {
+      if (sess.idleTimer) {
+        clearTimeout(sess.idleTimer);
+        sess.idleTimer = null;
+      }
       sessions.delete(sessionId);
       throw new Error(initialOutput.trim() || `Failed to spawn ${spec.kind} terminal (${spec.exe}).`);
     }
 
     if (initCommand) {
-      const initRes = await sendInput({ id: sessionId, input: initCommand, addNewline: true, idleReadyMs: 500, maxWaitMs: 8000 });
-      initialOutput = (initialOutput ? initialOutput + "\n" : "") + initRes.output;
+      try {
+        const initRes = await sendInput({ id: sessionId, input: initCommand, addNewline: true, idleReadyMs: 500, maxWaitMs: 8000 });
+        initialOutput = (initialOutput ? initialOutput + "\n" : "") + initRes.output;
+      } catch (initErr) {
+        await closeSession(sessionId).catch(() => {});
+        throw initErr;
+      }
     }
 
     return {
@@ -255,101 +285,107 @@ export function createTerminalSessionManager({
   } = {}) {
     const sess = sessions.get(id);
     if (!sess) throw new Error(`Terminal session not found: "${id}"`);
-    if (!sess.alive || !sess.child?.stdin || sess.child.stdin.destroyed) {
-      throw new Error(`Terminal session "${id}" has already exited (exitCode=${sess.exitCode}).`);
-    }
-
-    touchIdle(sess);
-    const startCursor = sess.totalChars;
-    if (expectRegex && String(expectRegex).length > 200) {
-      throw new Error("expectRegex exceeds maximum length (200 chars).");
-    }
-    let expectRe = null;
-    if (expectRegex) {
-      assertSafeRegex(expectRegex, { maxLength: 200 });
-      try {
-        expectRe = new RegExp(expectRegex, "m");
-      } catch (e) {
-        throw new Error(`Invalid expectRegex: ${e?.message || e}`);
+    const runSerialized = async () => {
+      if (!sess.alive || !sess.child?.stdin || sess.child.stdin.destroyed) {
+        throw new Error(`Terminal session "${id}" has already exited (exitCode=${sess.exitCode}).`);
       }
-    }
-    const quietMs = Math.max(150, Math.min(5000, Number(idleReadyMs) || 600));
-    const timeoutMs = Math.max(500, Math.min(45000, Number(maxWaitMs) || 15000));
-    const rawStr = String(input ?? "");
-    const payload = sess.b64Protocol
-      ? `__HUB_B64__:${Buffer.from(rawStr, "utf8").toString("base64")}\n`
-      : (rawStr + (addNewline ? "\n" : ""));
-    sess.child.stdin.write(payload, "utf8");
 
-    const startTime = Date.now();
-    let waitOutcome = "idle";
-    await new Promise((resolve) => {
-      let done = false;
-      let quietTimer = null;
-      let hardTimer = null;
-      const finish = (reason = "idle") => {
-        if (done) return;
-        done = true;
-        waitOutcome = reason;
-        if (quietTimer) clearTimeout(quietTimer);
-        if (hardTimer) clearTimeout(hardTimer);
-        sess.listeners.delete(onActivity);
-        resolve();
-      };
-      const checkOutput = () => {
-        const bufStart = Math.max(0, sess.totalChars - sess.buffer.length);
-        const curDelta = sess.buffer.slice(Math.max(0, startCursor - bufStart));
-        if (expectRe) {
-          if (expectRe.test(curDelta.slice(-16384))) return finish("matched");
-          if (!sess.alive) return finish("exited");
-          return;
+      touchIdle(sess);
+      const startCursor = sess.totalChars;
+      if (expectRegex && String(expectRegex).length > 200) {
+        throw new Error("expectRegex exceeds maximum length (200 chars).");
+      }
+      let expectRe = null;
+      if (expectRegex) {
+        assertSafeRegex(expectRegex, { maxLength: 200 });
+        try {
+          expectRe = new RegExp(expectRegex, "m");
+        } catch (e) {
+          throw new Error(`Invalid expectRegex: ${e?.message || e}`);
         }
-        if (!sess.alive) return finish("exited");
-        if (sess.totalChars > startCursor) {
+      }
+      const quietMs = Math.max(150, Math.min(5000, Number(idleReadyMs) || 600));
+      const timeoutMs = Math.max(500, Math.min(45000, Number(maxWaitMs) || 15000));
+      const rawStr = String(input ?? "");
+      // When addNewline===false on PowerShell b64Protocol, pass raw bytes so interactive child prompts receive stdin directly
+      const payload = (sess.b64Protocol && addNewline !== false)
+        ? `__HUB_B64__:${Buffer.from(rawStr, "utf8").toString("base64")}\n`
+        : (rawStr + (addNewline ? "\n" : ""));
+      sess.child.stdin.write(payload, "utf8");
+
+      const startTime = Date.now();
+      let waitOutcome = "idle";
+      await new Promise((resolve) => {
+        let done = false;
+        let quietTimer = null;
+        let hardTimer = null;
+        const finish = (reason = "idle") => {
+          if (done) return;
+          done = true;
+          waitOutcome = reason;
           if (quietTimer) clearTimeout(quietTimer);
-          quietTimer = setTimeout(() => finish("idle"), quietMs);
-        }
-      };
-      const onActivity = () => checkOutput();
-      sess.listeners.add(onActivity);
-      hardTimer = setTimeout(() => finish("timeout"), timeoutMs);
-      // If no output arrives at all, settle cleanly after idle window when expectRegex isn't set
-      if (!expectRe) {
-        const settleMs = Math.min(timeoutMs, Math.max(quietMs * 2, 1200));
-        quietTimer = setTimeout(() => {
-          if (sess.totalChars === startCursor) {
-            finish("idle");
+          if (hardTimer) clearTimeout(hardTimer);
+          sess.listeners.delete(onActivity);
+          resolve();
+        };
+        const checkOutput = () => {
+          const bufStart = Math.max(0, sess.totalChars - sess.buffer.length);
+          const curDelta = sess.buffer.slice(Math.max(0, startCursor - bufStart));
+          if (expectRe) {
+            if (expectRe.test(redactText(curDelta.slice(-16384)))) return finish("matched");
+            if (!sess.alive) return finish("exited");
+            return;
           }
-        }, settleMs);
-      }
-      checkOutput();
-    });
+          if (!sess.alive) return finish("exited");
+          if (sess.totalChars > startCursor) {
+            if (quietTimer) clearTimeout(quietTimer);
+            quietTimer = setTimeout(() => finish("idle"), quietMs);
+          }
+        };
+        const onActivity = () => checkOutput();
+        sess.listeners.add(onActivity);
+        hardTimer = setTimeout(() => finish("timeout"), timeoutMs);
+        if (!expectRe) {
+          const settleMs = Math.min(timeoutMs, Math.max(quietMs * 2, 1200));
+          quietTimer = setTimeout(() => {
+            if (sess.totalChars === startCursor) {
+              finish("idle");
+            }
+          }, settleMs);
+        }
+        checkOutput();
+      });
 
-    const { output, truncated, hasMoreUnread, remainingChars } = sliceUnread(sess, maxChars);
-    const timedOut = waitOutcome === "timeout";
-    const matched = expectRe ? waitOutcome === "matched" : undefined;
-    const ok = expectRe ? waitOutcome === "matched" : !timedOut;
-    return {
-      ok,
-      id: sess.id,
-      alive: sess.alive,
-      exitCode: sess.exitCode,
-      elapsedMs: Date.now() - startTime,
-      ...(expectRe ? { matched } : {}),
-      timedOut,
-      waitReason: waitOutcome,
-      truncated,
-      hasMoreUnread,
-      remainingChars,
-      output
+      const { output, truncated, hasMoreUnread, remainingChars, droppedBeforeRead } = sliceUnread(sess, maxChars);
+      const timedOut = waitOutcome === "timeout";
+      const matched = expectRe ? waitOutcome === "matched" : undefined;
+      const ok = expectRe ? waitOutcome === "matched" : !timedOut;
+      return {
+        ok,
+        id: sess.id,
+        alive: sess.alive,
+        exitCode: sess.exitCode,
+        elapsedMs: Date.now() - startTime,
+        ...(expectRe ? { matched } : {}),
+        timedOut,
+        waitReason: waitOutcome,
+        truncated,
+        hasMoreUnread,
+        remainingChars,
+        ...(droppedBeforeRead ? { droppedBeforeRead: true } : {}),
+        output
+      };
     };
+    const next = sess.sendQueue.then(runSerialized, runSerialized);
+    sess.sendQueue = next.catch(() => {});
+    return next;
   }
 
   function readOutput({ id, maxChars = 16000 } = {}) {
     const sess = sessions.get(id);
     if (!sess) throw new Error(`Terminal session not found: "${id}"`);
     touchIdle(sess);
-    const { output, truncated, hasMoreUnread, remainingChars } = sliceUnread(sess, maxChars);
+    const { output, truncated, hasMoreUnread, remainingChars, droppedBeforeRead } = sliceUnread(sess, maxChars);
     return {
       ok: true,
       id: sess.id,
@@ -358,22 +394,35 @@ export function createTerminalSessionManager({
       truncated,
       hasMoreUnread,
       remainingChars,
+      ...(droppedBeforeRead ? { droppedBeforeRead: true } : {}),
       output
     };
   }
 
-  function listSessions() {
-    return [...sessions.values()].map((s) => ({
-      id: s.id,
-      shell: s.shell,
-      cwd: s.cwd,
-      pid: s.pid,
-      alive: s.alive,
-      exitCode: s.exitCode,
-      startedAt: s.startedAt,
-      lastUsedAt: new Date(s.lastUsedAt).toISOString(),
-      unreadChars: Math.max(0, s.totalChars - s.readCursor)
-    }));
+  function getSessionMeta(id) {
+    const s = sessions.get(id);
+    if (!s) return null;
+    return { id: s.id, ownerClientId: s.ownerClientId, cwd: s.cwd, shell: s.shell, pid: s.pid, alive: s.alive };
+  }
+
+  function listSessions(ownerClientId = null) {
+    const out = [];
+    for (const s of sessions.values()) {
+      if (ownerClientId && s.ownerClientId !== ownerClientId) continue;
+      out.push({
+        id: s.id,
+        ownerClientId: s.ownerClientId,
+        shell: s.shell,
+        cwd: s.cwd,
+        pid: s.pid,
+        alive: s.alive,
+        exitCode: s.exitCode,
+        startedAt: s.startedAt,
+        lastUsedAt: new Date(s.lastUsedAt).toISOString(),
+        unreadChars: Math.max(0, s.totalChars - s.readCursor) + (s.pendingRedacted ? s.pendingRedacted.length : 0)
+      });
+    }
+    return out;
   }
 
   async function closeSession(id) {
@@ -385,6 +434,9 @@ export function createTerminalSessionManager({
     }
     const wasAlive = sess.alive;
     sess.alive = false;
+    for (const fn of [...sess.listeners]) {
+      try { fn(); } catch {}
+    }
     try { sess.child?.stdin?.end(); } catch {}
     if (wasAlive && sess.pid) {
       await killTree(sess.pid, sess.child);
@@ -397,5 +449,5 @@ export function createTerminalSessionManager({
     return Promise.allSettled([...sessions.keys()].map((id) => closeSession(id).catch(() => {})));
   }
 
-  return { startSession, sendInput, readOutput, listSessions, closeSession, closeAll };
+  return { startSession, sendInput, readOutput, getSessionMeta, listSessions, closeSession, closeAll };
 }

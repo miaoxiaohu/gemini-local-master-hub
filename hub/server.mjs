@@ -52,6 +52,7 @@ import {
   redactSecrets,
   redactMcpToolResult,
   checkSensitivePath,
+  compileSensitivePathMatcher,
   checkContainsSensitivePath,
   resolvePathWithSecurity,
   evaluateToolPolicy,
@@ -70,7 +71,7 @@ import { registerSystemTools } from "./tools/system-tools.mjs";
 import { registerAgentTaskTools } from "./tools/agent-task-tools.mjs";
 import { registerPipelineTools } from "./tools/pipeline-tools.mjs";
 import { registerTerminalTools } from "./tools/terminal-tools.mjs";
-import { execPowershellAsync, atomicWriteFilePreserveMode, readAndVerifyEditBackup, stripPowershellClixml } from "./lib/exec-utils.mjs";
+import { execPowershellAsync, atomicWriteFilePreserveMode, readAndVerifyEditBackup, stripPowershellClixml, killProcessTreeBestEffort } from "./lib/exec-utils.mjs";
 import { createTerminalSessionManager } from "./lib/terminal-sessions.mjs";
 import {
   suggestClosestTools,
@@ -141,7 +142,159 @@ function canUseWin32DesktopFallback() {
   return IS_WIN && fs.existsSync(WIN32_DESKTOP_SCRIPT);
 }
 
-async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
+const WIN32_NUMERIC_FLAGS = new Set([
+  "TargetPid", "WindowId", "OnScreenOnly", "MaxDimension",
+  "X", "Y", "ToX", "ToY", "DurationMs", "Steps", "HasPoint",
+  "Count", "Amount", "IncludeText"
+]);
+
+function psArgsToWorkerPayload(psArgs) {
+  const payload = {};
+  for (let i = 0; i < psArgs.length; i++) {
+    const flag = String(psArgs[i] || "");
+    if (!flag.startsWith("-")) continue;
+    const key = flag.slice(1);
+    const val = i + 1 < psArgs.length ? psArgs[++i] : "";
+    payload[key] = WIN32_NUMERIC_FLAGS.has(key) ? Number(val) : String(val);
+  }
+  return payload;
+}
+
+const WIN32_WORKER_IDLE_MS = 180_000;
+let win32Worker = null;
+let win32WorkerQueue = Promise.resolve();
+let win32WorkerReqSeq = 0;
+
+function closeWin32DesktopWorker() {
+  const w = win32Worker;
+  win32Worker = null;
+  if (!w) return;
+  if (w.idleTimer) {
+    clearTimeout(w.idleTimer);
+    w.idleTimer = null;
+  }
+  for (const [, pending] of w.pending.entries()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error("win32-desktop worker closed"));
+  }
+  w.pending.clear();
+  try {
+    if (w.child.stdin && !w.child.stdin.destroyed && w.child.stdin.writable) {
+      w.child.stdin.write(JSON.stringify({ id: 0, Action: "quit" }) + "\n");
+      w.child.stdin.end();
+    }
+  } catch {}
+  const proc = w.child;
+  const pid = proc?.pid;
+  setTimeout(() => {
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      killProcessTreeBestEffort(pid, proc);
+    }
+  }, 400).unref();
+}
+
+function resetWin32WorkerIdleTimer(w) {
+  if (!w || w !== win32Worker) return;
+  if (w.idleTimer) clearTimeout(w.idleTimer);
+  w.idleTimer = setTimeout(() => {
+    if (win32Worker === w && w.pending.size === 0) {
+      closeWin32DesktopWorker();
+    }
+  }, WIN32_WORKER_IDLE_MS);
+  if (typeof w.idleTimer.unref === "function") w.idleTimer.unref();
+}
+
+function ensureWin32DesktopWorker() {
+  if (win32Worker && win32Worker.ready && !win32Worker.closed) {
+    return Promise.resolve(win32Worker);
+  }
+  if (win32Worker && win32Worker.readyPromise && !win32Worker.closed) {
+    return win32Worker.readyPromise;
+  }
+  closeWin32DesktopWorker();
+  const child = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WIN32_DESKTOP_SCRIPT, "-Action", "worker"],
+    { stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
+  );
+  const w = {
+    child,
+    ready: false,
+    closed: false,
+    buffer: "",
+    stderrTail: "",
+    pending: new Map(),
+    idleTimer: null,
+    readyPromise: null
+  };
+  win32Worker = w;
+
+  w.readyPromise = new Promise((resolve, reject) => {
+    let settled = false;
+    const readyTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (win32Worker === w) closeWin32DesktopWorker();
+      reject(new Error("win32-desktop worker startup timed out"));
+    }, 15000);
+    if (typeof readyTimer.unref === "function") readyTimer.unref();
+
+    const failAll = (errMsg) => {
+      w.closed = true;
+      if (win32Worker === w) win32Worker = null;
+      if (w.idleTimer) { clearTimeout(w.idleTimer); w.idleTimer = null; }
+      if (!settled) {
+        settled = true;
+        clearTimeout(readyTimer);
+        reject(new Error(errMsg));
+      }
+      for (const [, p] of w.pending.entries()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(errMsg));
+      }
+      w.pending.clear();
+    };
+
+    child.stdin.on("error", (err) => failAll(`win32-desktop worker stdin error: ${err?.message || err}`));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      w.stderrTail = (w.stderrTail + chunk).slice(-1024);
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      w.buffer += chunk;
+      let nlIdx;
+      while ((nlIdx = w.buffer.indexOf("\n")) >= 0) {
+        const line = w.buffer.slice(0, nlIdx).trim();
+        w.buffer = w.buffer.slice(nlIdx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (!w.ready && msg.ready) {
+          w.ready = true;
+          if (!settled) {
+            settled = true;
+            clearTimeout(readyTimer);
+            resetWin32WorkerIdleTimer(w);
+            resolve(w);
+          }
+          continue;
+        }
+        if (msg.id !== undefined && w.pending.has(msg.id)) {
+          const p = w.pending.get(msg.id);
+          w.pending.delete(msg.id);
+          clearTimeout(p.timer);
+          resetWin32WorkerIdleTimer(w);
+          if (msg.ok) p.resolve(msg.result);
+          else p.reject(new Error(msg.error || "win32-desktop worker action failed"));
+        }
+      }
+    });
+    child.on("error", (err) => failAll(`win32-desktop worker spawn error: ${err?.message || err}`));
+    child.on("exit", (code) => failAll(`win32-desktop worker exited (code=${code})${w.stderrTail.trim() ? `: ${w.stderrTail.trim().slice(-300)}` : ""}`));
+  });
+  return w.readyPromise;
+}
+
+async function runWin32DesktopFallbackOneShot(psArgs, timeoutMs = 20000) {
   const { stdout } = await execPowershellAsync(
     ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WIN32_DESKTOP_SCRIPT, ...psArgs],
     { timeout: timeoutMs }
@@ -151,17 +304,60 @@ async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
   return JSON.parse(trimmed);
 }
 
+async function runWin32DesktopFallback(psArgs, timeoutMs = 20000) {
+  const prev = win32WorkerQueue;
+  let release;
+  win32WorkerQueue = new Promise((r) => { release = r; });
+  await prev;
+  try {
+    const payload = psArgsToWorkerPayload(psArgs);
+    try {
+      const w = await ensureWin32DesktopWorker();
+      const id = ++win32WorkerReqSeq;
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          w.pending.delete(id);
+          closeWin32DesktopWorker();
+          reject(new Error(`win32-desktop worker timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+        w.pending.set(id, { resolve, reject, timer });
+        try {
+          w.child.stdin.write(JSON.stringify({ id, ...payload }) + "\n");
+        } catch (writeErr) {
+          w.pending.delete(id);
+          clearTimeout(timer);
+          closeWin32DesktopWorker();
+          reject(writeErr);
+        }
+      });
+    } catch (workerErr) {
+      // Only fall back to one-shot on worker startup/pipe failure; surface real action errors directly
+      if (/worker (?:startup|spawn|exited|closed|timed out)|EPIPE|ERR_STREAM/i.test(String(workerErr?.message || ""))) {
+        return await runWin32DesktopFallbackOneShot(psArgs, timeoutMs);
+      }
+      throw workerErr;
+    }
+  } finally {
+    release();
+  }
+}
+
 async function captureToTempPng({ pid, window_id }) {
   const file = path.join(TMP_CAPTURES_DIR, `cap_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
   if (!getCuaStatus().binaryExists && canUseWin32DesktopFallback()) {
     const psArgs = ["-Action", "capture", "-OutPath", file];
     if (pid) psArgs.push("-TargetPid", String(pid));
     if (window_id) psArgs.push("-WindowId", String(window_id));
-    await runWin32DesktopFallback(psArgs, 20000);
+    const info = await runWin32DesktopFallback(psArgs, 20000);
     if (!fs.existsSync(file)) {
       throw new Error("Win32 native screenshot capture completed without producing output image");
     }
-    return file;
+    return {
+      file,
+      originX: Number.isFinite(Number(info?.originX)) ? Number(info.originX) : 0,
+      originY: Number.isFinite(Number(info?.originY)) ? Number(info.originY) : 0
+    };
   }
   let res;
   if (pid && window_id) {
@@ -183,7 +379,7 @@ async function captureToTempPng({ pid, window_id }) {
     const errText = res.content?.map((c) => c.text).filter(Boolean).join(" ") || "Screenshot capture failed";
     throw new Error(errText);
   }
-  return file;
+  return { file, originX: 0, originY: 0 };
 }
 
 async function clickWithFallback({ pid, window_id, x, y, delivery_mode }) {
@@ -263,14 +459,99 @@ function loadOrCreateConfig() {
     disableUpdateCheck: false,
     maxOutputChars: 32000
   };
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), "utf8");
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { encoding: "utf8", mode: 0o600 });
   return cfg;
+}
+
+function atomicWriteJsonWithRetry(destPath, dataObj, mode = 0o600) {
+  const content = JSON.stringify(dataObj, null, 2);
+  const tmp = `${destPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmp, destPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!err || (err.code !== "EPERM" && err.code !== "EBUSY" && err.code !== "EACCES") || attempt === 3) {
+          break;
+        }
+        const until = Date.now() + 25 * (attempt + 1);
+        while (Date.now() < until) { /* brief Windows file-lock backoff */ }
+      }
+    }
+    if (lastErr && (lastErr.code === "EPERM" || lastErr.code === "EBUSY" || lastErr.code === "EACCES")) {
+      fs.copyFileSync(tmp, destPath);
+      try { fs.chmodSync(destPath, mode); } catch {}
+      try { fs.unlinkSync(tmp); } catch {}
+      return;
+    }
+    throw lastErr;
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
 let config = loadOrCreateConfig();
 let lastConfigMtimeMs = 0;
 let lastConfigStatCheckMs = 0;
 try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
+
+const BRIDGE_CONFIG_KEYS = [
+  "cuaDriverPath",
+  "cuaSocketPath",
+  "chromeDevtoolsScript",
+  "chromeDevtoolsBrowserUrl",
+  "chromeDevtoolsWsEndpoint",
+  "chromeDevtoolsAutoConnect",
+  "chromeDevtoolsChannel",
+  "chromeDevtoolsExecutablePath",
+  "chromeDevtoolsFallbackToLaunch",
+  "chromeDevtoolsUserDataDir",
+  "chromeDevtoolsIsolated",
+  "chromeDevtoolsPageIdRouting",
+  "externalMcpServers"
+];
+
+function reconfigureBridgesFromConfig(cfg, prevCfg = null) {
+  const cuaChanged = !prevCfg || prevCfg.cuaDriverPath !== cfg.cuaDriverPath || prevCfg.cuaSocketPath !== cfg.cuaSocketPath;
+  if (cuaChanged) {
+    configureCuaBridge(cfg.cuaDriverPath, cfg.cuaSocketPath);
+  }
+  const devtoolsKeys = [
+    "chromeDevtoolsScript",
+    "chromeDevtoolsBrowserUrl",
+    "chromeDevtoolsWsEndpoint",
+    "chromeDevtoolsAutoConnect",
+    "chromeDevtoolsChannel",
+    "chromeDevtoolsExecutablePath",
+    "chromeDevtoolsFallbackToLaunch",
+    "chromeDevtoolsUserDataDir",
+    "chromeDevtoolsIsolated",
+    "chromeDevtoolsPageIdRouting"
+  ];
+  if (!prevCfg || devtoolsKeys.some((k) => prevCfg[k] !== cfg[k])) {
+    configureDevtoolsBridge({
+      scriptPath: cfg.chromeDevtoolsScript || "",
+      browserUrl: cfg.chromeDevtoolsBrowserUrl ?? "auto",
+      wsEndpoint: cfg.chromeDevtoolsWsEndpoint || "",
+      autoConnect: Boolean(cfg.chromeDevtoolsAutoConnect),
+      channel: cfg.chromeDevtoolsChannel || "",
+      executablePath: cfg.chromeDevtoolsExecutablePath || "",
+      fallbackToLaunch: cfg.chromeDevtoolsFallbackToLaunch !== false,
+      userDataDir: cfg.chromeDevtoolsUserDataDir || "",
+      isolated: Boolean(cfg.chromeDevtoolsIsolated),
+      pageIdRouting: Boolean(cfg.chromeDevtoolsPageIdRouting)
+    });
+  }
+  if (!prevCfg || JSON.stringify(prevCfg.externalMcpServers || {}) !== JSON.stringify(cfg.externalMcpServers || {})) {
+    mcpHub.syncConfig();
+    if (prevCfg) mcpHub.warmDirectServers().catch(() => {});
+  }
+}
 
 function syncConfigFromDiskIfChanged() {
   const now = Date.now();
@@ -281,8 +562,10 @@ function syncConfigFromDiskIfChanged() {
     if (st.mtimeMs !== lastConfigMtimeMs) {
       const fresh = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8").replace(/^\uFEFF/, ""));
       if (!fresh || typeof fresh !== "object" || Array.isArray(fresh)) return config;
+      const prevCfg = config;
       config = fresh;
       lastConfigMtimeMs = st.mtimeMs;
+      reconfigureBridgesFromConfig(config, prevCfg);
     }
   } catch {}
   return config;
@@ -330,42 +613,23 @@ const oauth2 = createOAuth2Manager({
 });
 
 function updateConfigLive(patch = {}) {
+  const prevCfg = config;
   const prevPause = Boolean(config.pauseWrites);
   const currentOnDisk = readFreshConfigSafe();
   const merged = { ...currentOnDisk, ...patch };
-  const tmp = `${CONFIG_PATH}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(merged, null, 2), "utf8");
-    fs.renameSync(tmp, CONFIG_PATH);
-  } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
+  atomicWriteJsonWithRetry(CONFIG_PATH, merged, 0o600);
   config = merged;
   try { lastConfigMtimeMs = fs.statSync(CONFIG_PATH).mtimeMs; } catch {}
   if (!prevPause && Boolean(config.pauseWrites) && !IS_STDIO_MODE && config.desktopNotifications !== false) {
     notifyDesktop("Gemini Hub — Writes Paused (423)", "Emergency pauseWrites enabled; remote mutations are blocked.");
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "externalMcpServers")) {
-    mcpHub.syncConfig();
-    mcpHub.warmDirectServers().catch(() => {});
+  if (BRIDGE_CONFIG_KEYS.some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
+    reconfigureBridgesFromConfig(config, prevCfg);
   }
   return config;
 }
 
-configureCuaBridge(config.cuaDriverPath, config.cuaSocketPath);
-configureDevtoolsBridge({
-  scriptPath: config.chromeDevtoolsScript || "",
-  browserUrl: config.chromeDevtoolsBrowserUrl ?? "auto",
-  wsEndpoint: config.chromeDevtoolsWsEndpoint || "",
-  autoConnect: Boolean(config.chromeDevtoolsAutoConnect),
-  channel: config.chromeDevtoolsChannel || "",
-  executablePath: config.chromeDevtoolsExecutablePath || "",
-  fallbackToLaunch: config.chromeDevtoolsFallbackToLaunch !== false,
-  userDataDir: config.chromeDevtoolsUserDataDir || "",
-  isolated: Boolean(config.chromeDevtoolsIsolated),
-  pageIdRouting: Boolean(config.chromeDevtoolsPageIdRouting)
-});
+reconfigureBridgesFromConfig(config, null);
 function getDefaultWorkspace() {
   return config.defaultWorkspaceDir || (config.allowedRoots?.[0]) || USER_HOME || process.cwd();
 }
@@ -411,11 +675,22 @@ let updateState = {
 };
 
 function compareSemver(a, b) {
-  const pa = String(a || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const parse = (raw) => {
+    const clean = String(raw || "").trim().replace(/^v/i, "").split("+")[0];
+    const dashIdx = clean.indexOf("-");
+    const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+    const pre = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+    const core = coreStr.split(".").map((n) => parseInt(n, 10) || 0);
+    return { core, pre };
+  };
+  const va = parse(a);
+  const vb = parse(b);
   for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+    if ((va.core[i] || 0) !== (vb.core[i] || 0)) return (va.core[i] || 0) - (vb.core[i] || 0);
   }
+  if (!va.pre && vb.pre) return 1;
+  if (va.pre && !vb.pre) return -1;
+  if (va.pre && vb.pre) return va.pre.localeCompare(vb.pre, undefined, { numeric: true });
   return 0;
 }
 
@@ -658,19 +933,35 @@ function resolvePathSafe(targetPath) {
   });
 }
 
+let cachedSensitiveCfgRef = null;
+let cachedSensitiveMatcher = null;
+
 function isSensitivePathSafe(targetPath) {
   if (config.sensitivePathGuard === false) return false;
-  return checkSensitivePath(targetPath, {
-    userHome: USER_HOME,
-    dataDir: DATA_DIR,
-    blockedPaths: Array.isArray(config.blockedPaths) ? config.blockedPaths : [],
-    allowedSensitivePaths: Array.isArray(config.allowedSensitivePaths) ? config.allowedSensitivePaths : []
-  }).blocked;
+  if (cachedSensitiveCfgRef !== config || !cachedSensitiveMatcher) {
+    cachedSensitiveCfgRef = config;
+    cachedSensitiveMatcher = compileSensitivePathMatcher({
+      userHome: USER_HOME,
+      dataDir: DATA_DIR,
+      blockedPaths: Array.isArray(config.blockedPaths) ? config.blockedPaths : [],
+      allowedSensitivePaths: Array.isArray(config.allowedSensitivePaths) ? config.allowedSensitivePaths : []
+    });
+  }
+  return cachedSensitiveMatcher(targetPath).blocked;
 }
 
-function hasRestrictedClientRoots() {
+function hasRestrictedClientRoots({ sensitiveScan = false, workspacePath = false } = {}) {
+  syncConfigFromDiskIfChanged();
   const cs = mcpCallContext.getStore();
-  return Array.isArray(cs?.allowedRoots) && cs.allowedRoots.length > 0;
+  if (Array.isArray(cs?.allowedRoots) && cs.allowedRoots.length > 0) return true;
+  if (config.allowAllPaths) return false;
+  if (workspacePath || config.strictBuiltInPaths === true) return true;
+  const cid = String(cs?.clientId || "");
+  const princ = String(cs?.principal || "");
+  if (cid.startsWith("oauth_") || princ.startsWith("oauth:")) return true;
+  if (cid && cid !== "legacy" && cid !== "local" && cid !== "stdio") return true;
+  if (sensitiveScan) return config.allowBuiltInMcpScan !== true;
+  return false;
 }
 
 function getEffectiveDefaultWorkspace() {
@@ -800,6 +1091,15 @@ function readFileLineRangeSafe(filePath, startLine, endLine, maxFullReadBytes = 
   if (!hitScanLimit && s > lineNo - 1) {
     throw new Error(`Line range out of bounds: startLine (${s}) exceeds file length (${lineNo - 1} lines).`);
   }
+  if (hitScanLimit && collected.length === 0) {
+    return {
+      startLine: s,
+      endLine: 0,
+      totalLines: `>${lineNo - 1} (file ${(st.size / (1024 * 1024)).toFixed(1)}MB; startLine ${s} lies beyond 16MB scan cap — use grep_search or run_shell)`,
+      totalLinesExact: false,
+      lines: []
+    };
+  }
   return {
     startLine: s,
     endLine: Math.min(e, s + Math.max(0, collected.length - 1)),
@@ -902,11 +1202,24 @@ function recordClientPresence(clientId, principal, event, toolName = null) {
   if (event === "tool_start") prev.totalCalls += 1;
   if (event === "tool_error") prev.errorCalls += 1;
   clientActivity.set(id, prev);
+  if (clientActivity.size > 256) {
+    let oldestKey = null;
+    let oldestTs = Infinity;
+    for (const [k, v] of clientActivity.entries()) {
+      if (k !== id && (v.lastSeenMs || 0) < oldestTs) {
+        oldestTs = v.lastSeenMs || 0;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== null) clientActivity.delete(oldestKey);
+  }
   emitLiveEvent("client_presence", { clientId: id, event, toolName });
   if (event === "connect" || event === "tool_start") {
     try { adminConsoleHandle?.notifyClientActivity?.(id, event, toolName); } catch {}
   }
 }
+
+const taskDiskMetaCache = new Map();
 
 function listLiveTasks(limit = 30) {
   const byId = new Map();
@@ -920,16 +1233,36 @@ function listLiveTasks(limit = 30) {
         .map((f) => {
           const full = path.join(TASKS_DIR, f);
           let mtimeMs = 0;
-          try { mtimeMs = fs.statSync(full).mtimeMs; } catch {}
-          return { f, full, mtimeMs };
+          let size = 0;
+          try {
+            const st = fs.statSync(full);
+            mtimeMs = st.mtimeMs;
+            size = st.size;
+          } catch {}
+          return { f, full, mtimeMs, size };
         })
         .sort((a, b) => b.mtimeMs - a.mtimeMs)
         .slice(0, Math.max(limit * 2, 40));
+      const activeNames = new Set(files.map((x) => x.f));
+      if (taskDiskMetaCache.size > 200) {
+        for (const k of taskDiskMetaCache.keys()) {
+          if (!activeNames.has(k)) taskDiskMetaCache.delete(k);
+        }
+      }
       for (const item of files) {
         const id = item.f.slice(0, -5);
         if (byId.has(id)) continue;
         try {
-          const parsed = JSON.parse(fs.readFileSync(item.full, "utf8"));
+          const cached = taskDiskMetaCache.get(item.f);
+          let parsed;
+          if (cached && cached.mtimeMs === item.mtimeMs && cached.size === item.size) {
+            parsed = cached.task;
+          } else {
+            parsed = JSON.parse(fs.readFileSync(item.full, "utf8"));
+            if (parsed && parsed.id) {
+              taskDiskMetaCache.set(item.f, { mtimeMs: item.mtimeMs, size: item.size, task: parsed });
+            }
+          }
           if (parsed && parsed.id) byId.set(parsed.id, reconcileTaskIfDead(parsed));
         } catch {}
       }
@@ -1252,7 +1585,7 @@ function isValidTaskId(taskId) {
 function saveTask(task) {
   tasks.set(task.id, task);
   pruneTaskCache();
-  fs.writeFileSync(path.join(TASKS_DIR, `${task.id}.json`), JSON.stringify(task, null, 2), "utf8");
+  atomicWriteJsonWithRetry(path.join(TASKS_DIR, `${task.id}.json`), task, 0o600);
 }
 
 function reconcileTaskIfDead(task) {
@@ -2338,7 +2671,7 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
         stdout += s;
       }
       if (stdoutHead.length + stdout.length > maxOutputChars) {
-        if (!spillStream) {
+        if (!spillStream && !spillWriteError) {
           try {
             fs.mkdirSync(SPILL_DIR, { recursive: true });
             spillPath = path.join(SPILL_DIR, `spill_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.log`);
@@ -2363,6 +2696,7 @@ async function runManagedSyncProcess({ exe, args, cwd, env, timeoutMs, maxOutput
     });
     child.on("error", (err) => finish(1, err));
     child.on("close", (code, signal) => {
+      if (timedOut) return;
       if (signal) {
         finish(128, new Error(`Process terminated by signal ${signal}`));
       } else {
@@ -2810,9 +3144,9 @@ function createMcpServer(requestContext = {}) {
   const requestPolicyOverrides = requestContext.policyOverrides || {};
   const globalGroups = normalizeToolGroups(config.enabledToolGroups);
   let effectiveToolGroups = globalGroups;
-  let emptyToolGroupsIntersection = false;
+  let emptyToolGroupsIntersection = Array.isArray(globalGroups) && globalGroups.length === 0;
   if (requestPolicyOverrides.enabledToolGroups !== undefined) {
-    const baseGroups = globalGroups || ALL_TOOL_GROUP_NAMES;
+    const baseGroups = globalGroups !== null ? globalGroups : ALL_TOOL_GROUP_NAMES;
     const overrideGroups = normalizeToolGroups(requestPolicyOverrides.enabledToolGroups);
     const inter = overrideGroups ? overrideGroups.filter((g) => baseGroups.includes(g)) : [];
     effectiveToolGroups = inter;
@@ -2855,6 +3189,7 @@ function createMcpServer(requestContext = {}) {
     resolvePathSafe,
     isSensitivePathSafe,
     hasRestrictedClientRoots,
+    redactText: (s) => redactSecrets(s, { enabled: config.secretShield !== false }).text,
     getEffectiveDefaultCwd,
     getEffectiveDefaultWorkspace,
     notifyDesktop,
@@ -2987,9 +3322,38 @@ function createMcpServer(requestContext = {}) {
           };
         }
         const res = readFileLineRangeSafe(resolved, startLine, effectiveEndLine);
-        const slice = res.lines.map((l, i) => `${res.startLine + i}: ${l}`).join("\n");
-        const out = slice.length > config.maxOutputChars ? slice.slice(0, config.maxOutputChars) + "\n...[truncated]" : slice;
-        return { content: [{ type: "text", text: `File: ${resolved} (lines ${res.startLine}-${res.endLine}/${res.totalLines})\n\n${out}` }] };
+        const maxOut = Number(config.maxOutputChars) > 0 ? Number(config.maxOutputChars) : 32000;
+        const outLines = [];
+        let accLen = 0;
+        let actualEndLine = res.startLine - 1;
+        let truncated = false;
+        for (let i = 0; i < res.lines.length; i++) {
+          const lineNum = res.startLine + i;
+          const formatted = `${lineNum}: ${res.lines[i]}`;
+          const sepLen = outLines.length > 0 ? 1 : 0;
+          if (accLen + sepLen + formatted.length > maxOut) {
+            truncated = true;
+            if (outLines.length === 0) {
+              outLines.push(formatted.slice(0, maxOut));
+              actualEndLine = lineNum;
+            }
+            break;
+          }
+          outLines.push(formatted);
+          accLen += sepLen + formatted.length;
+          actualEndLine = lineNum;
+        }
+        const effectiveEnd = res.lines.length === 0 ? res.endLine : actualEndLine;
+        const singleLineTruncated = truncated && outLines.length === 1 && effectiveEnd === res.startLine;
+        const rawNextLine = singleLineTruncated ? effectiveEnd + 1 : effectiveEnd + 1;
+        const nextLine = typeof res.totalLines === "number" ? Math.min(res.totalLines, rawNextLine) : rawNextLine;
+        const out = truncated
+          ? `${outLines.join("\n")}\n...[truncated at ${maxOut} chars; next startLine=${nextLine}]`
+          : outLines.join("\n");
+        const rangeNote = truncated
+          ? `lines ${res.startLine}-${effectiveEnd}/${res.totalLines} [truncated; requested up to ${res.endLine}]`
+          : `lines ${res.startLine}-${res.endLine}/${res.totalLines}`;
+        return { content: [{ type: "text", text: `File: ${resolved} (${rangeNote})\n\n${out}` }] };
       } catch (err) {
         return { content: [{ type: "text", text: `[read_file error] ${err?.message || err}` }], isError: true };
       }
@@ -3387,14 +3751,16 @@ function createMcpServer(requestContext = {}) {
         }
       } else if (mode === "diff" && !filePath && checkSensitiveParentSafe(resolved).blocked) {
         try {
-          const { stdout: dirtyList } = await execFileAsync("git", ["-C", resolved, "diff", "--name-only"], { timeout: 8000 });
-          for (const rel of (dirtyList || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) {
+          const { stdout: dirtyList } = await execFileAsync("git", ["-c", "core.quotepath=false", "-C", resolved, "diff", "--name-only", "-z"], { timeout: 8000 });
+          for (const rel of (dirtyList || "").split("\0").filter(Boolean)) {
             const fullDirty = path.resolve(resolved, rel);
             if (isSensitivePathSafe(fullDirty)) {
               return { content: [{ type: "text", text: `[git_inspect error] Access denied (SensitivePathGuard): dirty diff includes sensitive file "${rel}". Pass a non-sensitive filePath explicitly.` }], isError: true };
             }
           }
-        } catch {}
+        } catch (err) {
+          return { content: [{ type: "text", text: `[git_inspect error] Failed to pre-check dirty files under sensitive parent dir: ${err?.stderr || err?.message || err}` }], isError: true };
+        }
       }
       audit("git_inspect", { resolved, mode, filePath, limit });
       let args;
@@ -3484,9 +3850,26 @@ function createMcpServer(requestContext = {}) {
     async ({ edits, dryRun, rollbackOnFail, verify }) => {
       audit("batch_edit", { count: edits.length, dryRun, hasVerify: Boolean(verify), rollbackOnFail });
       try {
+        const preValidatedVerifyCwd = (!dryRun && verify?.command && verify.cwd) ? resolvePathSafe(verify.cwd) : null;
         const res = batchEditSafe(edits, resolvePathSafe, { dryRun });
+        if (!dryRun && Array.isArray(res.files) && res.files.length) {
+          for (const f of res.files) {
+            try {
+              fileReceipts.record({
+                op: "batch_edit",
+                filePath: f.filePath,
+                sha256Before: f.sha256Before || null,
+                sha256After: f.sha256After || null,
+                bytesBefore: f.bytesBefore ?? 0,
+                bytesAfter: f.bytesAfter ?? 0,
+                backupPath: f.backupPath || null,
+                principal: requestPrincipal
+              });
+            } catch {}
+          }
+        }
         if (!dryRun && verify?.command) {
-          const vCwd = verify.cwd ? resolvePathSafe(verify.cwd) : path.dirname(resolvePathSafe(edits[0].filePath));
+          const vCwd = preValidatedVerifyCwd || path.dirname(resolvePathSafe(edits[0].filePath));
           const checkRes = await runChecksSafe(
             [{ name: "verify", command: verify.command, cwd: vCwd, timeoutSec: verify.timeoutSec || 30 }],
             resolvePathSafe,
@@ -3656,6 +4039,23 @@ function createMcpServer(requestContext = {}) {
         }
         return null;
       };
+      const collectPorcelainPaths = async (untrackedFlag) => {
+        const { stdout: stOut } = await execFileAsync("git", ["-c", "core.quotepath=false", "-C", resolved, "status", "--porcelain", "-z", untrackedFlag], { timeout: 10000 });
+        const entries = (stOut || "").split("\0");
+        const candidateRels = [];
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (entry.length < 4) continue;
+          const xy = entry.slice(0, 2);
+          const rel = entry.slice(3);
+          if (rel) candidateRels.push(rel);
+          if ((xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") && i + 1 < entries.length) {
+            const origRel = entries[++i];
+            if (origRel) candidateRels.push(origRel);
+          }
+        }
+        return candidateRels;
+      };
       const gitArgs = ["-C", resolved];
       if (action === "add") {
         if (paths && paths.length) {
@@ -3663,23 +4063,21 @@ function createMcpServer(requestContext = {}) {
           if (pathErr) return { content: [{ type: "text", text: `git add error: ${pathErr}` }], isError: true };
           gitArgs.push("add", ...extraArgs, "--", ...paths);
         } else {
+          const extraPathArgs = (extraArgs || []).filter((a) => typeof a === "string" && a.length > 0 && !a.startsWith("-"));
+          if (extraPathArgs.length) {
+            const extraPathErr = validateRepoPaths(extraPathArgs);
+            if (extraPathErr) return { content: [{ type: "text", text: `git add error: ${extraPathErr}` }], isError: true };
+          }
           if (checkSensitiveParentSafe(resolved).blocked) {
             try {
-              const { stdout: stOut } = await execFileAsync("git", ["-C", resolved, "status", "--porcelain", "-uall"], { timeout: 10000 });
-              const candidateRels = [];
-              for (const line of (stOut || "").split(/\r?\n/)) {
-                if (line.length < 4) continue;
-                let rel = line.slice(3).trim();
-                const arrowIdx = rel.indexOf(" -> ");
-                if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4).trim();
-                rel = rel.replace(/^"(.*)"$/, "$1");
-                if (rel) candidateRels.push(rel);
-              }
+              const candidateRels = await collectPorcelainPaths("-uall");
               const bulkErr = validateRepoPaths(candidateRels);
               if (bulkErr) {
                 return { content: [{ type: "text", text: `git add blocked: ${bulkErr}` }], isError: true };
               }
-            } catch {}
+            } catch (err) {
+              return { content: [{ type: "text", text: `git add blocked: failed to pre-check sensitive paths (${err?.stderr || err?.message || err})` }], isError: true };
+            }
           }
           if (extraArgs && extraArgs.length) {
             gitArgs.push("add", ...extraArgs);
@@ -3691,21 +4089,14 @@ function createMcpServer(requestContext = {}) {
         if (!message) return { content: [{ type: "text", text: "message is required for git_action commit" }], isError: true };
         if ((extraArgs || []).includes("-a") && checkSensitiveParentSafe(resolved).blocked) {
           try {
-            const { stdout: stOut } = await execFileAsync("git", ["-C", resolved, "status", "--porcelain", "-uno"], { timeout: 10000 });
-            const candidateRels = [];
-            for (const line of (stOut || "").split(/\r?\n/)) {
-              if (line.length < 4) continue;
-              let rel = line.slice(3).trim();
-              const arrowIdx = rel.indexOf(" -> ");
-              if (arrowIdx >= 0) rel = rel.slice(arrowIdx + 4).trim();
-              rel = rel.replace(/^"(.*)"$/, "$1");
-              if (rel) candidateRels.push(rel);
-            }
+            const candidateRels = await collectPorcelainPaths("-uno");
             const bulkErr = validateRepoPaths(candidateRels);
             if (bulkErr) {
               return { content: [{ type: "text", text: `git commit -a blocked: ${bulkErr}` }], isError: true };
             }
-          } catch {}
+          } catch (err) {
+            return { content: [{ type: "text", text: `git commit -a blocked: failed to pre-check sensitive paths (${err?.stderr || err?.message || err})` }], isError: true };
+          }
         }
         gitArgs.push("commit", "-m", message, ...extraArgs);
       } else if (action === "push") {
@@ -3723,6 +4114,18 @@ function createMcpServer(requestContext = {}) {
           }
           gitArgs.push("stash", subCmds[0]);
         } else {
+          if ((!paths || !paths.length) && checkSensitiveParentSafe(resolved).blocked) {
+            try {
+              const includeUntracked = (extraArgs || []).includes("-u");
+              const candidateRels = await collectPorcelainPaths(includeUntracked ? "-uall" : "-uno");
+              const bulkErr = validateRepoPaths(candidateRels);
+              if (bulkErr) {
+                return { content: [{ type: "text", text: `git stash blocked: ${bulkErr}` }], isError: true };
+              }
+            } catch (err) {
+              return { content: [{ type: "text", text: `git stash blocked: failed to pre-check sensitive paths (${err?.stderr || err?.message || err})` }], isError: true };
+            }
+          }
           gitArgs.push("stash", "push", ...(extraArgs || []), ...(message ? ["-m", message] : []));
           if (paths && paths.length) {
             const pathErr = validateRepoPaths(paths);
@@ -3907,14 +4310,14 @@ function createMcpServer(requestContext = {}) {
     "batch_read", "batch_outline", "batch_search", "project_bootstrap", "git_inspect",
     "system_inspect",
     "list_antigravity_conversations", "read_conversation_transcript",
-    "get_task_status", "list_tasks", "wait_task",
-    "desktop_list_windows", "desktop_get_window_state", "desktop_get_desktop_state",
-    "desktop_ocr_find", "desktop_find_image", "vision_inspect"
+    "get_task_status", "list_tasks",
+    "desktop_list_windows", "desktop_get_window_state", "desktop_get_desktop_state"
   ]);
   const NON_DESTRUCTIVE_MIXED_TOOLS = new Set([
     "run_checks", "project_diagnostics", "local_memory", "mcp_hub",
     "run_pipeline", "terminal_session", "browser_ask_user",
-    "desktop_bring_to_front", "desktop_clipboard"
+    "desktop_bring_to_front", "desktop_clipboard",
+    "wait_task", "desktop_ocr_find", "desktop_find_image", "vision_inspect"
   ]);
   const handlers = server.server?._requestHandlers;
   if (!(handlers instanceof Map)) {
@@ -4164,6 +4567,10 @@ function createMcpServer(requestContext = {}) {
           try {
             const lastNotif = clientUpdateNotifiedAt.get(requestClientId) || 0;
             if (Date.now() - lastNotif > 6 * 60 * 60 * 1000) {
+              if (clientUpdateNotifiedAt.size >= 256 && !clientUpdateNotifiedAt.has(requestClientId)) {
+                const oldest = clientUpdateNotifiedAt.keys().next().value;
+                if (oldest !== undefined) clientUpdateNotifiedAt.delete(oldest);
+              }
               clientUpdateNotifiedAt.set(requestClientId, Date.now());
               const st = getUpdateStatus();
               try { adminConsoleHandle?.notifyUpdateAvailable?.(st, requestClientId); } catch {}
@@ -4184,6 +4591,8 @@ function createMcpServer(requestContext = {}) {
                     } catch {
                       result.content = result.content.map((b, idx) => (idx === firstIdx ? { ...b, text: `${txt}\n\n${updNote}` } : b));
                     }
+                  } else if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                    result.content = [...result.content, { type: "text", text: updNote }];
                   } else {
                     result.content = result.content.map((b, idx) => (idx === firstIdx ? { ...b, text: `${txt}\n\n${updNote}` } : b));
                   }
@@ -4219,8 +4628,10 @@ const authFailMap = new Map();
 function getClientIp(req) {
   const remote = req.socket?.remoteAddress || "unknown";
   const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-  if (isLoopback && config.trustProxyHeaders !== false) {
-    // Only trust Cloudflare Tunnel's cf-connecting-ip from loopback; ignore spoofable bare x-forwarded-for
+  const tunnelModeLower = String(config.tunnelMode || "").trim().toLowerCase();
+  const behindCloudflare = config.trustCloudflareHeaders === true || tunnelModeLower.startsWith("cloudflare");
+  if (isLoopback && config.trustProxyHeaders !== false && behindCloudflare) {
+    // Only trust Cloudflare Tunnel's cf-connecting-ip when running behind Cloudflare Tunnel; ignore spoofable headers otherwise
     const cfIp = req.headers["cf-connecting-ip"];
     if (typeof cfIp === "string" && cfIp.trim()) return `cf:${cfIp.trim().slice(0, 64)}`;
   }
@@ -4269,19 +4680,21 @@ function summarizeToolHandoff(toolName, args = {}) {
     return files.length ? `${files.slice(0, 4).join(", ")}${files.length > 4 ? ` (+${files.length - 4})` : ""}` : "multi-file edit";
   }
   if (toolName === "fs_manage" && ["mkdir", "copy", "move", "delete", "restore_backup", "restore_checkpoint"].includes(action)) {
-    return `${action} ${args?.checkpointId || args?.targetPath || args?.sourcePath || args?.path || ""}`.trim();
+    const srcPart = args?.checkpointId || args?.targetPath || args?.sourcePath || args?.path || "";
+    const dstPart = (action === "copy" || action === "move") && args?.destPath ? ` -> ${args.destPath}` : "";
+    return `${action} ${srcPart}${dstPart}`.trim();
   }
   if (toolName === "git_action") {
     return `${action || "op"} in ${args?.repoDir || args?.cwd || DEFAULT_CWD}${args?.message ? ` ("${String(args.message).slice(0, 60)}")` : ""}`;
   }
   if (toolName === "cocos_build") {
-    return `platform=${args?.platform || "default"} project=${args?.projectPath || ""}`.trim();
+    return `platform=${args?.platform || "default"} project=${args?.projectDir || args?.projectPath || ""}`.trim();
   }
   if (toolName === "dispatch_agent" && action === "run") {
-    return `agent=${args?.agent || "auto"} cwd=${args?.cwd || DEFAULT_CWD}`;
+    return `agent=${args?.agent || "auto"} cwd=${args?.workspaceDir || args?.cwd || DEFAULT_CWD}`;
   }
   if (toolName === "dispatch_antigravity" || toolName === "dispatch_gemini_cli") {
-    return `cwd=${args?.cwd || DEFAULT_CWD} prompt="${String(args?.prompt || "").slice(0, 70)}"`;
+    return `cwd=${args?.workspaceDir || args?.cwd || DEFAULT_CWD} prompt="${String(args?.prompt || "").slice(0, 70)}"`;
   }
   if (toolName === "local_memory" && action === "append") {
     return `appended shared note (${String(args?.entry || "").slice(0, 80)})`;
@@ -4459,8 +4872,10 @@ const httpServer = http.createServer(async (req, res) => {
   } else {
     const restIdx = effectivePathname.lastIndexOf("/rest/");
     if (restIdx > 0) {
-      const restTool = effectivePathname.slice(restIdx + "/rest/".length).trim();
-      if (restTool && /^[a-zA-Z0-9_-]{1,80}$/.test(restTool)) {
+      const rawTool = effectivePathname.slice(restIdx + "/rest/".length).trim();
+      let restTool = "";
+      try { restTool = decodeURIComponent(rawTool); } catch { restTool = ""; }
+      if (restTool && /^[a-zA-Z0-9._-]{1,80}$/.test(restTool)) {
         effectivePathname = effectivePathname.slice(0, restIdx);
         openApiSubRoute = { kind: "call", toolName: restTool };
       }
@@ -4478,7 +4893,8 @@ const httpServer = http.createServer(async (req, res) => {
         oauth2.sendWwwAuthenticate401(req, res, oauthCheck.expired ? "Access token expired" : "Bearer access token required");
         return;
       }
-      requestClientId = String(oauthCheck.client_name || oauthCheck.client_id || "oauth").toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 32);
+      const oauthIdHash = crypto.createHash("sha256").update(String(oauthCheck.client_id || "oauth")).digest("hex").slice(0, 12);
+      requestClientId = `oauth_${oauthIdHash}`;
       requestPrincipal = `oauth:${oauthCheck.client_name || oauthCheck.client_id}`;
       if (config.oauthReadOnly) {
         requestPolicyOverrides = { readOnlyMode: true, disableShell: true };
@@ -4513,13 +4929,21 @@ const httpServer = http.createServer(async (req, res) => {
   if (openApiSubRoute?.kind === "spec" && req.method === "GET") {
     const reqGroupsRaw = url.searchParams.get("groups");
     let specOverrides = { ...requestPolicyOverrides };
-    let emptyIntersection = false;
-    if (reqGroupsRaw && reqGroupsRaw.trim()) {
+    const globalSpecGroups = normalizeToolGroups(config.enabledToolGroups);
+    const clientSpecGroups = requestPolicyOverrides.enabledToolGroups !== undefined
+      ? normalizeToolGroups(requestPolicyOverrides.enabledToolGroups)
+      : null;
+    let baseAllowed = globalSpecGroups;
+    if (requestPolicyOverrides.enabledToolGroups !== undefined) {
+      const gBase = globalSpecGroups !== null ? globalSpecGroups : ALL_TOOL_GROUP_NAMES;
+      baseAllowed = clientSpecGroups ? clientSpecGroups.filter((g) => gBase.includes(g)) : [];
+    }
+    let emptyIntersection = Array.isArray(baseAllowed) && baseAllowed.length === 0;
+    if (!emptyIntersection && reqGroupsRaw && reqGroupsRaw.trim()) {
       const requested = normalizeToolGroups(reqGroupsRaw.split(","));
-      const baseAllowed = normalizeToolGroups(requestPolicyOverrides.enabledToolGroups ?? config.enabledToolGroups);
-      if (!requested) {
+      if (!requested || requested.length === 0) {
         emptyIntersection = true;
-      } else if (baseAllowed) {
+      } else if (baseAllowed !== null) {
         const inter = requested.filter((g) => baseAllowed.includes(g));
         if (!inter.length) emptyIntersection = true;
         else specOverrides.enabledToolGroups = inter;
@@ -4538,11 +4962,28 @@ const httpServer = http.createServer(async (req, res) => {
         ? { tools: [] }
         : (typeof listHandler === "function" ? await listHandler({ method: "tools/list", params: {} }, {}) : { tools: [] });
       const rawHost = String(req.headers.host || "").split(",")[0].trim();
-      const safeHost = rawHost && !/[\s/\\@]/.test(rawHost) && /^[a-z0-9.:\[\]-]+$/i.test(rawHost)
+      const configuredPublicDomain = String(config.publicDomain || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+      const validPublicDomain = configuredPublicDomain && configuredPublicDomain.toLowerCase() !== "mcp.example.com" ? configuredPublicDomain : "";
+      const isValidHostSyntax = rawHost && !/[\s/\\@]/.test(rawHost) && /^(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?$/i.test(rawHost);
+      const extraAllowedSpecHosts = Array.isArray(config.oauthAllowedPublicHosts)
+        ? config.oauthAllowedPublicHosts.map((h) => String(h || "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      const rawHostLower = rawHost.toLowerCase();
+      const rawHostNoPort = rawHostLower.replace(/:\d+$/, "");
+      const validDomainLower = validPublicDomain ? validPublicDomain.toLowerCase() : "";
+      const isTrustedSpecHost = isValidHostSyntax && (
+        /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(rawHost) ||
+        (validDomainLower && (rawHostLower === validDomainLower || rawHostNoPort === validDomainLower)) ||
+        extraAllowedSpecHosts.includes(rawHostLower) ||
+        extraAllowedSpecHosts.includes(rawHostNoPort) ||
+        /\.(?:trycloudflare\.com|ngrok-free\.app|ngrok-free\.dev|ngrok\.app|ngrok\.dev|ngrok\.io|ts\.net)(?::\d+)?$/i.test(rawHost)
+      );
+      const safeHost = isTrustedSpecHost
         ? rawHost
-        : (config.publicDomain || `127.0.0.1:${config.port || 28790}`);
+        : (validPublicDomain || `127.0.0.1:${config.port || 28790}`);
       const isLoopbackReq = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(safeHost);
-      const rawProto = String(req.headers["x-forwarded-proto"] || (isLoopbackReq ? "http" : (config.publicDomain ? "https" : "http"))).split(",")[0].trim().toLowerCase();
+      const trustedForwardedProto = (!isLoopbackReq && isTrustedSpecHost) ? req.headers["x-forwarded-proto"] : "";
+      const rawProto = String(trustedForwardedProto || (isLoopbackReq ? "http" : "https")).split(",")[0].trim().toLowerCase();
       const proto = (rawProto === "https" || rawProto === "http") ? rawProto : "https";
       const maxOps = Number(url.searchParams.get("maxOps") || 30);
       const clientEntryForSpec = config.clientPaths?.[requestClientId];
@@ -4701,11 +5142,23 @@ process.on("uncaughtException", (err) => {
   try { audit("uncaught_exception", err?.message || String(err)); } catch {}
   if (fatalExiting) return;
   fatalExiting = true;
-  try { mcpHub.closeAll(); } catch {}
-  try { terminalSessions.closeAll(); } catch {}
-  try { closeCuaBridge(); } catch {}
-  try { closeDevtoolsBridge(); } catch {}
-  process.exit(1);
+  for (const [taskId, child] of taskProcesses.entries()) {
+    try { killProcessTreeBestEffort(child?.pid, child); } catch {}
+    taskProcesses.delete(taskId);
+  }
+  const cleanup = Promise.allSettled([
+    Promise.resolve().then(() => mcpHub.closeAll()),
+    Promise.resolve().then(() => terminalSessions.closeAll()),
+    Promise.resolve().then(() => closeWin32DesktopWorker()),
+    Promise.resolve().then(() => closeCuaBridge()),
+    Promise.resolve().then(() => closeDevtoolsBridge())
+  ]);
+  const exitTimer = setTimeout(() => process.exit(1), 450);
+  if (typeof exitTimer.unref === "function") exitTimer.unref();
+  cleanup.finally(() => {
+    clearTimeout(exitTimer);
+    process.exit(1);
+  });
 });
 
 process.on("unhandledRejection", (reason) => {
@@ -4717,11 +5170,13 @@ process.on("unhandledRejection", (reason) => {
 let adminConsoleHandle = null;
 
 if (IS_STDIO_MODE) {
-  const stdioServer = createMcpServer({ principal: "stdio" });
-  const stdioTransport = new StdioServerTransport();
-  stdioServer.connect(stdioTransport).then(() => {
+  (async () => {
+    await mcpHub.warmDirectServers().catch(() => {});
+    const stdioServer = createMcpServer({ principal: "stdio" });
+    const stdioTransport = new StdioServerTransport();
+    await stdioServer.connect(stdioTransport);
     console.error(`[gemini-local-master-hub] Running in stdio MCP mode (v${HUB_VERSION}, ${process.platform})`);
-  }).catch((err) => {
+  })().catch((err) => {
     console.error("[gemini-local-master-hub] Failed to start stdio MCP transport:", err?.stack || err);
     process.exit(1);
   });
@@ -4741,6 +5196,9 @@ if (IS_STDIO_MODE) {
     const mode = resolveEffectiveAuthMode(config);
     if (mode === "oauth2") {
       console.log(`[gemini-local-master-hub] Listening on http://${listenHost}:${listenPort}/mcp (OAuth 2.1 + PIN)`);
+      console.log(`[gemini-local-master-hub] OAuth 2.1 One-Time Approval PIN: ${oauth2.getPin()}`);
+    } else if (mode === "dual") {
+      console.log(`[gemini-local-master-hub] Listening on http://${listenHost}:${listenPort}${maskSecretPath(config.secretPath)} (SecretPath) & /mcp (OAuth 2.1 + PIN)`);
       console.log(`[gemini-local-master-hub] OAuth 2.1 One-Time Approval PIN: ${oauth2.getPin()}`);
     } else {
       console.log(`[gemini-local-master-hub] Listening on http://${listenHost}:${listenPort}${maskSecretPath(config.secretPath)} (SecretPath direct mode)`);
@@ -4849,7 +5307,8 @@ if (IS_STDIO_MODE) {
             securityProfile: config.securityProfile || "power",
             allowAllPaths: Boolean(config.allowAllPaths),
             allowedRoots: Array.isArray(config.allowedRoots) ? config.allowedRoots : [],
-            pauseWrites: Boolean(config.pauseWrites)
+            pauseWrites: Boolean(config.pauseWrites),
+            enabledToolGroups: normalizeToolGroups(config.enabledToolGroups) || ALL_TOOL_GROUP_NAMES
           }
         };
       },
@@ -4862,26 +5321,28 @@ if (IS_STDIO_MODE) {
         }
         const cur = raw[id];
         const baseObj = typeof cur === "string" ? { path: cur } : { ...(cur || {}) };
+        const wasReadonly = baseObj.securityProfile === "readonly";
+        if (patch.pauseWrites !== undefined) baseObj.pauseWrites = Boolean(patch.pauseWrites);
+        if (patch.readOnlyMode !== undefined) baseObj.readOnlyMode = Boolean(patch.readOnlyMode);
+        if (patch.disableShell !== undefined) baseObj.disableShell = Boolean(patch.disableShell);
         if (patch.securityProfile !== undefined) {
           const sp = String(patch.securityProfile || "power").trim().toLowerCase();
           if (!["power", "standard", "readonly"].includes(sp)) {
             return { ok: false, error: `Invalid securityProfile "${sp}"` };
           }
-          const wasReadonly = baseObj.securityProfile === "readonly";
           baseObj.securityProfile = sp;
           if (sp === "readonly") {
             baseObj.readOnlyMode = true;
             baseObj.disableShell = true;
           } else {
-            baseObj.readOnlyMode = false;
+            if (wasReadonly && patch.readOnlyMode === undefined) {
+              baseObj.readOnlyMode = false;
+            }
             if (wasReadonly && patch.disableShell === undefined) {
               baseObj.disableShell = false;
             }
           }
         }
-        if (patch.pauseWrites !== undefined) baseObj.pauseWrites = Boolean(patch.pauseWrites);
-        if (patch.readOnlyMode !== undefined) baseObj.readOnlyMode = Boolean(patch.readOnlyMode);
-        if (patch.disableShell !== undefined) baseObj.disableShell = Boolean(patch.disableShell);
         if (patch.enabledToolGroups !== undefined) {
           if (patch.enabledToolGroups === null) delete baseObj.enabledToolGroups;
           else if (Array.isArray(patch.enabledToolGroups)) {
@@ -4937,6 +5398,59 @@ if (IS_STDIO_MODE) {
         emitLiveEvent("client_permission_updated", { clientId: id, policyEpoch: baseObj.policyEpoch });
         return { ok: true, clientId: id, policyEpoch: baseObj.policyEpoch };
       },
+      createClientPath: (clientId, opts = {}) => {
+        syncConfigFromDiskIfChanged();
+        const id = String(clientId || "").trim();
+        const reserved = new Set(["__proto__", "prototype", "constructor", "local", "stdio", "legacy"]);
+        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(id) || reserved.has(id.toLowerCase())) {
+          return { ok: false, error: "Invalid clientId (use 1-32 letters, digits, '-' or '_')" };
+        }
+        const raw = (config.clientPaths && typeof config.clientPaths === "object") ? { ...config.clientPaths } : {};
+        if (Object.prototype.hasOwnProperty.call(raw, id)) {
+          return { ok: false, error: `Client "${id}" already exists` };
+        }
+        const sp = String(opts.securityProfile || "standard").trim().toLowerCase();
+        if (!["power", "standard", "readonly"].includes(sp)) {
+          return { ok: false, error: `Invalid securityProfile "${sp}"` };
+        }
+        const secretPath = `/mcp-${id.toLowerCase()}-${crypto.randomBytes(12).toString("hex")}`;
+        const entry = {
+          path: secretPath,
+          securityProfile: sp,
+          readOnlyMode: sp === "readonly" ? true : Boolean(opts.readOnlyMode),
+          disableShell: sp === "readonly" ? true : (sp === "standard" ? true : Boolean(opts.disableShell)),
+          pauseWrites: Boolean(opts.pauseWrites),
+          policyEpoch: 1
+        };
+        if (Array.isArray(opts.allowedRoots) && opts.allowedRoots.length > 0) {
+          const cleaned = [];
+          for (const r of opts.allowedRoots) {
+            const s = String(r || "").trim();
+            if (!s) continue;
+            if (!path.isAbsolute(s)) return { ok: false, error: `allowedRoots entry must be an absolute path: "${s}"` };
+            if (!cleaned.includes(s)) cleaned.push(s);
+          }
+          if (cleaned.length) entry.allowedRoots = cleaned;
+        }
+        raw[id] = entry;
+        updateConfigLive({ clientPaths: raw });
+        auditLogger.log("client_path_created", { clientId: id, securityProfile: sp, masked: maskSecretPath(secretPath) });
+        emitLiveEvent("client_permission_updated", { clientId: id, policyEpoch: 1 });
+        return { ok: true, clientId: id, secretPath, masked: maskSecretPath(secretPath) };
+      },
+      deleteClientPath: (clientId) => {
+        syncConfigFromDiskIfChanged();
+        const id = String(clientId || "").trim();
+        const raw = (config.clientPaths && typeof config.clientPaths === "object") ? { ...config.clientPaths } : {};
+        if (!id || !Object.prototype.hasOwnProperty.call(raw, id)) {
+          return { ok: false, error: `Unknown client "${id}"` };
+        }
+        delete raw[id];
+        updateConfigLive({ clientPaths: raw });
+        auditLogger.log("client_path_deleted", { clientId: id });
+        emitLiveEvent("client_permission_updated", { clientId: id, deleted: true });
+        return { ok: true, clientId: id };
+      },
       getLiveSnapshot,
       onClientNoteUpdated: (clientId, note) => {
         auditLogger.log("client_note_updated", { clientId, hasNote: Boolean(note) });
@@ -4969,9 +5483,14 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     shuttingDown = true;
     try { adminConsoleHandle?.close(); } catch {}
     try { httpServer?.close(); } catch {}
+    for (const [taskId, child] of taskProcesses.entries()) {
+      try { killProcessTreeBestEffort(child?.pid, child); } catch {}
+      taskProcesses.delete(taskId);
+    }
     const cleanup = Promise.allSettled([
       Promise.resolve().then(() => mcpHub.closeAll()),
       Promise.resolve().then(() => terminalSessions.closeAll()),
+      Promise.resolve().then(() => closeWin32DesktopWorker()),
       Promise.resolve().then(() => closeCuaBridge()),
       Promise.resolve().then(() => closeDevtoolsBridge())
     ]);

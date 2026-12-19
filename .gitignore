@@ -3,14 +3,16 @@ node_modules/
 
 # Local secrets & runtime configs (NEVER commit)
 hub/config.json
-hub/config.json.tmp
+hub/config.json.tmp*
 hub/oauth-state.json
-hub/oauth-state.json.tmp
+hub/oauth-state.json*.tmp
 hub/tunnel-config.yml
 hub/current-public-url.txt
 hub/start-hub-daemon.cmd
 hub/start-hub-daemon.vbs
 hub/hub-daemon.lock
+hub/.ask-gemini-mcp.lock
+hub/.studio-auto-open.json
 *.secret
 *.env
 .env*
@@ -24,8 +26,15 @@ hub/*.log
 hub/tasks/
 hub/tmp_captures/
 hub/edit_backups/
+hub/checkpoints/
+hub/receipts/
 hub/trash/
+hub/chrome-profile/
 hub/agents-detected.json
+
+# Generated npm pack copies (copied from repo root during prepack)
+hub/README.md
+hub/LICENSE
 
 # Downloaded binaries (install via setup script, do not commit)
 hub/bin/

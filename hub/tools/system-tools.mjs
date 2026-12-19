@@ -2,6 +2,58 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { z } from "zod";
+import { sanitizeChildEnv } from "../mcp-hub.mjs";
+
+function jsonSchemaToZod(propDef, depth = 0) {
+  if (!propDef || typeof propDef !== "object" || depth > 4) return z.any();
+  let schema;
+  if (Array.isArray(propDef.enum) && propDef.enum.length > 0 && propDef.enum.every((v) => typeof v === "string")) {
+    schema = propDef.enum.length === 1 ? z.literal(propDef.enum[0]) : z.enum(propDef.enum);
+  } else {
+    const rawType = Array.isArray(propDef.type)
+      ? (propDef.type.find((t) => t !== "null") || "any")
+      : propDef.type;
+    switch (rawType) {
+      case "string":
+        schema = z.string();
+        break;
+      case "integer":
+        schema = z.number().int();
+        break;
+      case "number":
+        schema = z.number();
+        break;
+      case "boolean":
+        schema = z.boolean();
+        break;
+      case "array":
+        schema = z.array(propDef.items ? jsonSchemaToZod(propDef.items, depth + 1) : z.any());
+        break;
+      case "object": {
+        const subProps = propDef.properties && typeof propDef.properties === "object" ? propDef.properties : null;
+        if (subProps && Object.keys(subProps).length > 0) {
+          const req = new Set(Array.isArray(propDef.required) ? propDef.required : []);
+          const shape = {};
+          for (const [k, v] of Object.entries(subProps)) {
+            let f = jsonSchemaToZod(v, depth + 1);
+            if (!req.has(k)) f = f.optional();
+            shape[k] = f;
+          }
+          schema = propDef.additionalProperties === false ? z.object(shape) : z.object(shape).passthrough();
+        } else {
+          schema = z.record(z.string(), z.any());
+        }
+        break;
+      }
+      default:
+        schema = z.any();
+    }
+  }
+  if (Array.isArray(propDef.type) && propDef.type.includes("null")) {
+    schema = schema.nullable();
+  }
+  return schema;
+}
 
 export function registerSystemTools(server, ctx) {
   const {
@@ -37,14 +89,17 @@ export function registerSystemTools(server, ctx) {
     "Run a headless Cocos Creator CLI build asynchronously for wechatgame or web-mobile with per-project mutex lock, cleaned env (strips proxy & ELECTRON_RUN_AS_NODE), post-'Finished in' hung-process reaping, output disk-settle wait, and strictly serial tools/postbuild_wechat.py execution (postbuild exit code determines final task status).",
     {
       platform: z.enum(["wechatgame", "web-mobile", "web-desktop", "bytedance-mini-game"]).optional().default("wechatgame"),
-      projectDir: z.string().optional().default(DEFAULT_WORKSPACE).describe("Cocos project root directory"),
+      projectDir: z.string().optional().describe("Cocos project root directory (defaults to effective workspace)"),
       configPath: z.string().optional().describe("Build config JSON (default tools/build-wechat.json | build-web.json | build-web-desktop.json | build-bytedance.json)"),
       runPostbuild: z.boolean().optional().default(true).describe("Run tools/postbuild_wechat.py after wechatgame build finishes and settles on disk (default true)"),
       timeoutSec: z.number().int().min(30).max(1800).optional().default(600).describe("Max Cocos build duration before terminating process tree (default 600s)"),
       finishGraceSec: z.number().int().min(2).max(60).optional().default(12).describe("Seconds to wait for Cocos to exit cleanly after logging 'Finished in' before reaping process tree (default 12s)")
     },
     async ({ platform, projectDir, configPath, runPostbuild, timeoutSec, finishGraceSec }) => {
-      const resolvedProject = resolvePathSafe(projectDir);
+      const fallbackWorkspace = typeof ctx.getEffectiveDefaultWorkspace === "function"
+        ? ctx.getEffectiveDefaultWorkspace()
+        : DEFAULT_WORKSPACE;
+      const resolvedProject = resolvePathSafe(projectDir || fallbackWorkspace);
       const cocosExe = config.cocosCreatorPath || "";
       const cfgFile = configPath
         ? resolvePathSafe(configPath)
@@ -136,11 +191,13 @@ export function registerSystemTools(server, ctx) {
         if (action === "list_ports") {
           if (!IS_WIN) {
             let stdout = "";
+            let hasHeader = true;
             if (process.platform === "darwin") {
               ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 15000 }));
             } else {
               try {
-                ({ stdout } = await execFileAsync("ss", ["-tulpn"], { timeout: 15000 }));
+                ({ stdout } = await execFileAsync("ss", ["-tlpnH"], { timeout: 15000 }));
+                hasHeader = false;
               } catch {
                 ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 15000 }));
               }
@@ -148,7 +205,7 @@ export function registerSystemTools(server, ctx) {
             let lines = stdout.split(/\r?\n/).filter((l) => l.trim());
             if (Array.isArray(ports) && ports.length > 0) {
               const portRes = ports.map((p) => new RegExp(`[:.]${Number(p)}(?:\\b|\\s|$)`));
-              lines = lines.filter((l, idx) => idx === 0 || portRes.some((re) => re.test(l)));
+              lines = lines.filter((l, idx) => (hasHeader && idx === 0) || portRes.some((re) => re.test(l)));
             }
             const out = lines.slice(0, 45).join("\n").trim();
             return { content: [{ type: "text", text: out || "[]" }] };
@@ -167,15 +224,16 @@ export function registerSystemTools(server, ctx) {
         }
         if (action === "start_detached") {
           if (!commandLine) return { content: [{ type: "text", text: "commandLine is required for start_detached" }], isError: true };
-          const workDir = resolvePathSafe(cwd || DEFAULT_CWD);
+          const fallbackCwd = typeof ctx.getEffectiveDefaultCwd === "function" ? ctx.getEffectiveDefaultCwd() : DEFAULT_CWD;
+          const workDir = resolvePathSafe(cwd || fallbackCwd);
+          if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
+            return { content: [{ type: "text", text: `[manage_process] Working directory not found or not a directory: ${workDir}` }], isError: true };
+          }
           if (!IS_WIN) {
-            if (!fs.existsSync(workDir)) {
-              return { content: [{ type: "text", text: `[manage_process] Working directory not found: ${workDir}` }], isError: true };
-            }
             const shellExe = fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
             const spawnResult = await new Promise((resolve) => {
               let settled = false;
-              const child = spawn(shellExe, ["-c", commandLine], { cwd: workDir, detached: true, stdio: "ignore" });
+              const child = spawn(shellExe, ["-c", commandLine], { cwd: workDir, env: sanitizeChildEnv(), detached: true, stdio: "ignore" });
               child.once("error", (err) => {
                 if (settled) return;
                 settled = true;
@@ -198,7 +256,7 @@ export function registerSystemTools(server, ctx) {
           try {
             const { stdout } = await execPowershellAsync(inv.args, {
               timeout: 15000,
-              env: { ...process.env, HUB_DETACH_CMD: commandLine, HUB_DETACH_CWD: workDir }
+              env: sanitizeChildEnv({ HUB_DETACH_CMD: commandLine, HUB_DETACH_CWD: workDir })
             });
             const rawText = stdout.trim();
             let parsed = null;
@@ -262,7 +320,22 @@ export function registerSystemTools(server, ctx) {
       audit("fs_manage", { action, sourcePath, destPath, checkpointId, overwrite, backupOnDelete });
       try {
         if (action === "list_checkpoints") {
-          return { content: [{ type: "text", text: JSON.stringify({ checkpoints: checkpointStore.listCheckpoints({ limit: 20 }) }, null, 2) }] };
+          const allCps = checkpointStore.listCheckpoints({ limit: 50 });
+          const visible = allCps.filter((cp) => {
+            const files = Array.isArray(cp?.files) ? cp.files : [];
+            if (!files.length) return true;
+            return files.every((f) => {
+              const fp = f?.filePath || f?.path;
+              if (!fp) return true;
+              try {
+                resolvePathSafe(fp);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+          }).slice(0, 20);
+          return { content: [{ type: "text", text: JSON.stringify({ checkpoints: visible }, null, 2) }] };
         }
         if (action === "restore_checkpoint") {
           const cpRes = checkpointStore.restoreCheckpoint(checkpointId, { resolvePathSafe });
@@ -304,7 +377,18 @@ export function registerSystemTools(server, ctx) {
           return { content: [{ type: "text", text: JSON.stringify({ servers: mcpHub.listServers() }, null, 2) }] };
         }
         if (action === "scan") {
-          return { content: [{ type: "text", text: JSON.stringify({ discovered: scanLocalMcpConfigs() }, null, 2) }] };
+          if (ctx.hasRestrictedClientRoots?.({ sensitiveScan: true })) {
+            return {
+              content: [{ type: "text", text: "[mcp_hub security] Refused action='scan' because allowedRoots sandbox is active (scanning local IDE configs reads files outside allowedRoots). Enable allowAllPaths or allowBuiltInMcpScan=true in config.json, or use the local Studio Admin Console scan button." }],
+              isError: true
+            };
+          }
+          const redact = typeof ctx.redactText === "function" ? ctx.redactText : (s) => s;
+          const discovered = scanLocalMcpConfigs().map((entry) => ({
+            ...entry,
+            args: Array.isArray(entry.args) ? entry.args.map((a) => redact(String(a))) : []
+          }));
+          return { content: [{ type: "text", text: JSON.stringify({ discovered }, null, 2) }] };
         }
         if (action === "search") {
           const res = await mcpHub.searchTools({ query, server: srvId, limit });
@@ -360,6 +444,7 @@ export function registerSystemTools(server, ctx) {
           includeSha256,
           resolvePathSafe,
           isSensitivePath: ctx.isSensitivePathSafe || null,
+          redactText: typeof ctx.redactText === "function" ? ctx.redactText : null,
           rgPath: resolveRipgrepPath(config.rgPath || ""),
           hubDir: ROOT_DIR
         });
@@ -377,7 +462,7 @@ export function registerSystemTools(server, ctx) {
     const zodShape = {};
     for (const [k, propDef] of Object.entries(props)) {
       const desc = propDef && typeof propDef.description === "string" ? propDef.description.slice(0, 200) : undefined;
-      let field = z.any();
+      let field = jsonSchemaToZod(propDef, 0);
       if (desc) field = field.describe(desc);
       if (!requiredSet.has(k)) field = field.optional();
       zodShape[k] = field;

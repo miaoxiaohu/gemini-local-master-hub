@@ -13,6 +13,11 @@ if ! command -v node >/dev/null 2>&1; then
   echo "[ERROR] Node.js 20+ not found. Please install Node.js 20+ first."
   exit 1
 fi
+NODE_MAJOR="$(node -p "parseInt(process.versions.node.split('.')[0], 10)")"
+if [ "${NODE_MAJOR}" -lt 20 ]; then
+  echo "[ERROR] Node.js 20+ is required (detected $(node -v)). Please upgrade Node.js."
+  exit 1
+fi
 echo "[OK] Node.js: $(node -v)"
 
 echo "[1/3] Installing npm dependencies..."
@@ -56,25 +61,40 @@ node -e '
 const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const presets = ["agy","gemini","claude","codex","cline","opencode","aider","dsh"];
+const presets = [
+  { id: "agy", cmds: ["agy"] },
+  { id: "gemini", cmds: ["gemini"] },
+  { id: "claude", cmds: ["claude"] },
+  { id: "codex", cmds: ["codex"] },
+  { id: "cline", cmds: ["cline-cli", "cline"] },
+  { id: "opencode", cmds: ["opencode"] },
+  { id: "aider", cmds: ["aider"] },
+  { id: "dsh", cmds: ["dsh"] }
+];
 const extraDirs = ["/opt/homebrew/bin","/usr/local/bin","/usr/bin", path.join(process.env.HOME||"",".local","bin"), path.join(process.env.HOME||"",".npm-global","bin")];
-for (const id of presets) {
+for (const { id, cmds } of presets) {
   let found = "";
-  const r = spawnSync("which", [id], { encoding: "utf8" });
-  if (r.status === 0 && r.stdout.trim()) found = r.stdout.trim().split("\n")[0];
-  if (!found) {
+  for (const cmd of cmds) {
+    const r = spawnSync("which", [cmd], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim()) { found = r.stdout.trim().split("\n")[0]; break; }
     for (const d of extraDirs) {
-      const p = path.join(d, id);
+      const p = path.join(d, cmd);
       if (fs.existsSync(p)) { found = p; break; }
     }
+    if (found) break;
   }
   console.log(`  - ${id.padEnd(10)} : ${found ? "INSTALLED (" + found + ")" : "not installed"}`);
 }
 '
 
 echo "[3/3] Checking tunnel tools..."
-command -v tailscale >/dev/null 2>&1 && echo "  [OK] tailscale found (recommended for free permanent HTTPS via Tailscale Funnel)" || echo "  [INFO] tailscale not found (install from https://tailscale.com for free permanent HTTPS)"
+if command -v tailscale >/dev/null 2>&1 || [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
+  echo "  [OK] tailscale found (recommended for free permanent HTTPS via Tailscale Funnel)"
+else
+  echo "  [INFO] tailscale not found (install from https://tailscale.com for free permanent HTTPS)"
+fi
 command -v cloudflared >/dev/null 2>&1 && echo "  [OK] cloudflared found" || echo "  [INFO] cloudflared not found (optional)"
+command -v ngrok >/dev/null 2>&1 && echo "  [OK] ngrok found" || echo "  [INFO] ngrok not found (optional)"
 
 echo ""
 echo "Setup complete! Start with:"

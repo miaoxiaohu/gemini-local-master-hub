@@ -1,19 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-
-function killChildTreeBestEffort(pid) {
-  if (!pid || !Number.isFinite(Number(pid))) return;
-  if (process.platform === "win32") {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, () => {});
-  } else {
-    try { process.kill(-Number(pid), "SIGKILL"); } catch {}
-    try { process.kill(Number(pid), "SIGKILL"); } catch {}
-  }
-}
+import { killProcessTreeBestEffort } from "./lib/exec-utils.mjs";
 
 function isSelfRecursiveCommand(command, args = []) {
   const joined = `${String(command || "")} ${(args || []).join(" ")}`.toLowerCase();
@@ -22,6 +12,8 @@ function isSelfRecursiveCommand(command, args = []) {
 
 const STRIP_ENV_PREFIXES = [
   "GEMINI_HUB_",
+  "GEMINI_CLI_API_KEY",
+  "VISION_GEMINI_API_KEY",
   "OPENAI_",
   "ANTHROPIC_",
   "GEMINI_API_KEY",
@@ -36,13 +28,23 @@ const STRIP_ENV_PREFIXES = [
 
 export function sanitizeChildEnv(extraEnv = {}) {
   const out = {};
+  const isWin = process.platform === "win32";
   for (const [k, v] of Object.entries(process.env)) {
     const upper = k.toUpperCase();
     if (STRIP_ENV_PREFIXES.some((p) => upper.startsWith(p))) continue;
     if (v !== undefined) out[k] = v;
   }
   for (const [k, v] of Object.entries(extraEnv || {})) {
-    if (v !== undefined && v !== null) out[k] = String(v);
+    if (v === undefined || v === null) continue;
+    if (isWin) {
+      const targetUpper = k.toUpperCase();
+      for (const existing of Object.keys(out)) {
+        if (existing !== k && existing.toUpperCase() === targetUpper) {
+          delete out[existing];
+        }
+      }
+    }
+    out[k] = String(v);
   }
   const nextDepth = (Number(process.env.GEMINI_HUB_DEPTH) || 0) + 1;
   out.GEMINI_HUB_DEPTH = String(nextDepth);
@@ -112,6 +114,16 @@ export function createMcpHubManager({
     return out;
   }
 
+  function computeConfigHash(cfg) {
+    return JSON.stringify({
+      command: cfg.command,
+      args: cfg.args,
+      cwd: cfg.cwd || "",
+      env: cfg.env || {},
+      keepAlive: Boolean(cfg.keepAlive)
+    });
+  }
+
   function getOrCreateRuntime(id) {
     if (!runtimes.has(id)) {
       runtimes.set(id, {
@@ -119,6 +131,9 @@ export function createMcpHubManager({
         transport: null,
         tools: [],
         connecting: null,
+        connectingTransport: null,
+        configHash: null,
+        recentStderr: "",
         lastUsedAt: 0,
         crashes: [],
         circuitUntil: 0,
@@ -126,6 +141,19 @@ export function createMcpHubManager({
       });
     }
     return runtimes.get(id);
+  }
+
+  async function runWithConcurrency(items, concurrency, fn) {
+    const out = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        out[idx] = await fn(items[idx], idx);
+      }
+    });
+    await Promise.all(workers);
+    return out;
   }
 
   function recordCrash(rt) {
@@ -159,7 +187,7 @@ export function createMcpHubManager({
       if (childPid) {
         setTimeout(() => {
           if (proc && (proc.exitCode !== null || proc.signalCode !== null)) return;
-          killChildTreeBestEffort(childPid);
+          killProcessTreeBestEffort(childPid, proc);
         }, 350).unref();
       }
     }
@@ -169,9 +197,15 @@ export function createMcpHubManager({
   function syncConfig() {
     const all = getNormalizedConfig();
     for (const id of Array.from(runtimes.keys())) {
-      if (!all[id] || !all[id].enabled) {
+      const cfg = all[id];
+      const rt = runtimes.get(id);
+      if (!cfg || !cfg.enabled) {
         closeRuntime(id);
         runtimes.delete(id);
+      } else if (rt?.configHash && rt.configHash !== computeConfigHash(cfg)) {
+        closeRuntime(id);
+        rt.configHash = null;
+        rt.tools = [];
       }
     }
   }
@@ -218,6 +252,7 @@ export function createMcpHubManager({
     });
 
     const connectPromise = (async () => {
+      rt.recentStderr = "";
       const transport = new StdioClientTransport({
         command: cfg.command,
         args: cfg.args,
@@ -226,7 +261,9 @@ export function createMcpHubManager({
         stderr: "pipe"
       });
       if (transport.stderr) {
-        transport.stderr.on("data", () => {});
+        transport.stderr.on("data", (chunk) => {
+          rt.recentStderr = (rt.recentStderr + chunk.toString("utf8")).slice(-2048);
+        });
         if (typeof transport.stderr.resume === "function") transport.stderr.resume();
       }
       rt.connectingTransport = transport;
@@ -241,28 +278,46 @@ export function createMcpHubManager({
       };
       transport.onerror = () => {};
 
+      let superseded = false;
       try {
         await withTimeout(client.connect(transport), `connect("${id}")`);
         const listRes = await withTimeout(client.listTools(), `listTools("${id}")`);
         if (rt.connecting !== connectPromise) {
-          const orphanPid = transport?._process?.pid || transport?.pid || null;
+          superseded = true;
+          const orphanProc = transport?._process || null;
+          const orphanPid = orphanProc?.pid || transport?.pid || null;
           transport.close().catch(() => {});
-          if (orphanPid) setTimeout(() => killChildTreeBestEffort(orphanPid), 200).unref();
+          if (orphanPid) {
+            setTimeout(() => {
+              if (orphanProc && (orphanProc.exitCode !== null || orphanProc.signalCode !== null)) return;
+              killProcessTreeBestEffort(orphanPid, orphanProc);
+            }, 200).unref();
+          }
           throw new Error(`External MCP "${id}" connection superseded by reconnect/close.`);
         }
         rt.client = client;
         rt.transport = transport;
         rt.connectingTransport = null;
+        rt.configHash = computeConfigHash(cfg);
         rt.tools = Array.isArray(listRes?.tools) ? listRes.tools : [];
         touchIdleTimer(id, cfg);
         return rt;
       } catch (err) {
         if (rt.connectingTransport === transport) rt.connectingTransport = null;
-        const failedPid = transport?._process?.pid || transport?.pid || null;
+        const failedProc = transport?._process || null;
+        const failedPid = failedProc?.pid || transport?.pid || null;
         transport.close().catch(() => {});
-        if (failedPid) setTimeout(() => killChildTreeBestEffort(failedPid), 200).unref();
-        recordCrash(rt);
-        throw new Error(`Failed to connect external MCP "${id}": ${err?.message || err}`);
+        if (failedPid) {
+          setTimeout(() => {
+            if (failedProc && (failedProc.exitCode !== null || failedProc.signalCode !== null)) return;
+            killProcessTreeBestEffort(failedPid, failedProc);
+          }, 200).unref();
+        }
+        if (!superseded) recordCrash(rt);
+        const stderrNote = rt.recentStderr.trim()
+          ? ` | stderr: ${redactText(rt.recentStderr.trim().slice(-400))}`
+          : "";
+        throw new Error(`Failed to connect external MCP "${id}": ${err?.message || err}${stderrNote}`);
       }
     })();
     rt.connecting = connectPromise;
@@ -284,26 +339,34 @@ export function createMcpHubManager({
     const matches = [];
     const errors = [];
 
-    for (const id of targetIds) {
+    const perServer = await runWithConcurrency(targetIds, 4, async (id) => {
       try {
         const rt = await ensureConnected(id);
-        for (const t of rt.tools) {
-          const hay = `${id} ${t.name || ""} ${t.description || ""}`.toLowerCase();
-          if (!q || hay.includes(q)) {
-            matches.push({
-              server: id,
-              mode: all[id].mode,
-              tool: t.name,
-              description: String(t.description || "").slice(0, 300),
-              inputSchema: t.inputSchema || { type: "object", properties: {} }
-            });
-            if (matches.length >= limit) break;
-          }
-        }
+        return { id, ok: true, tools: rt.tools };
       } catch (err) {
-        errors.push({ server: id, error: err?.message || String(err) });
+        return { id, ok: false, error: err?.message || String(err) };
       }
-      if (matches.length >= limit) break;
+    });
+
+    for (const item of perServer) {
+      if (!item.ok) {
+        errors.push({ server: item.id, error: item.error });
+        continue;
+      }
+      if (matches.length >= limit) continue;
+      for (const t of item.tools) {
+        const hay = `${item.id} ${t.name || ""} ${t.description || ""}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          matches.push({
+            server: item.id,
+            mode: all[item.id].mode,
+            tool: t.name,
+            description: String(t.description || "").slice(0, 300),
+            inputSchema: t.inputSchema || { type: "object", properties: {} }
+          });
+          if (matches.length >= limit) break;
+        }
+      }
     }
 
     return { count: matches.length, matches, ...(errors.length ? { errors } : {}) };
@@ -312,37 +375,78 @@ export function createMcpHubManager({
   async function callTool({ server, tool, arguments: toolArgs = {}, timeoutMs = 60_000 } = {}) {
     if (!server || !tool) throw new Error("Both server and tool are required.");
     const rt = await ensureConnected(server);
-    const res = await rt.client.callTool(
-      { name: tool, arguments: toolArgs || {} },
-      undefined,
-      { timeout: timeoutMs }
-    );
+    let res;
+    try {
+      res = await rt.client.callTool(
+        { name: tool, arguments: toolArgs || {} },
+        undefined,
+        { timeout: timeoutMs }
+      );
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/closed|EPIPE|EOF|not connected|transport|timed?\s*out|timeout/i.test(msg)) {
+        await closeRuntime(server);
+        recordCrash(rt);
+      }
+      throw err;
+    }
     const latestCfg = getNormalizedConfig()[server];
     if (latestCfg) touchIdleTimer(server, latestCfg);
 
     const content = Array.isArray(res?.content) ? res.content : [];
     let totalChars = 0;
-    const safeContent = content.map((block) => {
+    let truncatedBannerEmitted = false;
+    const safeContent = [];
+    for (const block of content) {
       if (block?.type === "text" && typeof block.text === "string") {
+        const rem = Math.max(0, maxOutputChars - totalChars);
+        if (rem === 0) {
+          if (!truncatedBannerEmitted) {
+            truncatedBannerEmitted = true;
+            safeContent.push({ type: "text", text: `\n... [truncated at ${maxOutputChars} chars by mcp_hub]` });
+          }
+          continue;
+        }
         let txt = redactText(block.text);
-        const rem = Math.max(0, maxOutputChars - totalChars);
         if (txt.length > rem) {
+          truncatedBannerEmitted = true;
           txt = txt.slice(0, rem) + `\n... [truncated at ${maxOutputChars} chars by mcp_hub]`;
+          totalChars = maxOutputChars;
+        } else {
+          totalChars += txt.length;
         }
-        totalChars += txt.length;
-        return { ...block, text: txt };
+        safeContent.push({ ...block, text: txt });
+        continue;
       }
-      if (block?.type === "resource" && block.resource && typeof block.resource.text === "string") {
-        let rTxt = redactText(block.resource.text);
-        const rem = Math.max(0, maxOutputChars - totalChars);
-        if (rTxt.length > rem) {
-          rTxt = rTxt.slice(0, rem) + `\n... [truncated at ${maxOutputChars} chars by mcp_hub]`;
+      if (block?.type === "resource" && block.resource) {
+        const safeResource = { ...block.resource };
+        if (typeof safeResource.uri === "string") {
+          safeResource.uri = redactText(safeResource.uri);
         }
-        totalChars += rTxt.length;
-        return { ...block, resource: { ...block.resource, text: rTxt } };
+        if (typeof safeResource.text === "string") {
+          const rem = Math.max(0, maxOutputChars - totalChars);
+          if (rem === 0) {
+            if (!truncatedBannerEmitted) {
+              truncatedBannerEmitted = true;
+              safeContent.push({ type: "text", text: `\n... [truncated at ${maxOutputChars} chars by mcp_hub]` });
+            }
+            continue;
+          }
+          let rTxt = redactText(safeResource.text);
+          if (rTxt.length > rem) {
+            truncatedBannerEmitted = true;
+            rTxt = rTxt.slice(0, rem) + `\n... [truncated at ${maxOutputChars} chars by mcp_hub]`;
+            totalChars = maxOutputChars;
+          } else {
+            totalChars += rTxt.length;
+          }
+          safeResource.text = rTxt;
+        }
+        safeContent.push({ ...block, resource: safeResource });
+        continue;
       }
-      return block;
-    });
+      safeContent.push(block);
+    }
 
     if (!safeContent.length) {
       let fallbackTxt = redactText(JSON.stringify(res ?? {}));
@@ -378,7 +482,7 @@ export function createMcpHubManager({
 
   async function reconnect(server) {
     if (server) {
-      closeRuntime(server);
+      await closeRuntime(server);
       const rt = runtimes.get(server);
       if (rt) {
         rt.crashes = [];
@@ -387,13 +491,15 @@ export function createMcpHubManager({
       const r = await ensureConnected(server);
       return { id: server, connected: true, toolCount: r.tools.length };
     }
-    for (const [id, rt] of runtimes.entries()) {
-      closeRuntime(id);
-      if (rt) {
-        rt.crashes = [];
-        rt.circuitUntil = 0;
-      }
-    }
+    await Promise.allSettled(
+      [...runtimes.entries()].map(async ([id, rt]) => {
+        await closeRuntime(id);
+        if (rt) {
+          rt.crashes = [];
+          rt.circuitUntil = 0;
+        }
+      })
+    );
     const direct = await warmDirectServers();
     return { reconnected: true, direct };
   }
@@ -434,16 +540,14 @@ export function createMcpHubManager({
   async function warmDirectServers() {
     const all = getNormalizedConfig();
     const directIds = Object.values(all).filter((s) => s.enabled && s.mode === "direct").map((s) => s.id);
-    const results = [];
-    for (const id of directIds) {
+    return await runWithConcurrency(directIds, 4, async (id) => {
       try {
         const rt = await ensureConnected(id);
-        results.push({ id, ok: true, toolCount: rt.tools.length });
+        return { id, ok: true, toolCount: rt.tools.length };
       } catch (err) {
-        results.push({ id, ok: false, error: err?.message || String(err) });
+        return { id, ok: false, error: err?.message || String(err) };
       }
-    }
-    return results;
+    });
   }
 
   function closeAll() {

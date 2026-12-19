@@ -13,7 +13,11 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
     try {
       const files = fs.readdirSync(cpDir)
         .filter((f) => f.endsWith(".json"))
-        .map((f) => ({ name: f, full: path.join(cpDir, f), mtime: fs.statSync(path.join(cpDir, f)).mtimeMs }))
+        .map((f) => {
+          const full = path.join(cpDir, f);
+          try { return { name: f, full, mtime: fs.statSync(full).mtimeMs }; } catch { return null; }
+        })
+        .filter(Boolean)
         .sort((a, b) => b.mtime - a.mtime);
       for (const old of files.slice(maxCheckpoints)) {
         try { fs.rmSync(old.full, { force: true }); } catch {}
@@ -36,7 +40,15 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
         bytesAfter: f.bytesAfter ?? 0
       }))
     };
-    fs.writeFileSync(path.join(cpDir, `${id}.json`), JSON.stringify(entry, null, 2), "utf8");
+    const dest = path.join(cpDir, `${id}.json`);
+    const tmp = `${dest}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(entry, null, 2), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, dest);
+    } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+      throw err;
+    }
     pruneOld();
     return entry;
   }
@@ -45,7 +57,11 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
     const cap = Math.max(1, Math.min(50, Number(limit) || 20));
     const files = fs.readdirSync(cpDir)
       .filter((f) => f.endsWith(".json"))
-      .map((f) => ({ full: path.join(cpDir, f), mtime: fs.statSync(path.join(cpDir, f)).mtimeMs }))
+      .map((f) => {
+        const full = path.join(cpDir, f);
+        try { return { full, mtime: fs.statSync(full).mtimeMs }; } catch { return null; }
+      })
+      .filter(Boolean)
       .sort((a, b) => b.mtime - a.mtime)
       .slice(0, cap);
     const out = [];
@@ -64,6 +80,25 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
     const cp = JSON.parse(fs.readFileSync(cpFile, "utf8"));
     const plan = [];
     const resolvedEntries = [];
+    const isCaseInsens = process.platform === "win32" || process.platform === "darwin";
+    const normCmp = (p) => (isCaseInsens ? p.toLowerCase() : p);
+    const canonPath = (p) => {
+      const abs = path.resolve(p);
+      try {
+        if (!fs.existsSync(abs)) return abs;
+        return (process.platform === "win32" && typeof fs.realpathSync?.native === "function")
+          ? fs.realpathSync.native(abs)
+          : fs.realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    };
+    const allowedBackupPrefixes = [getEditBackupDir(), dataDir]
+      .filter(Boolean)
+      .map((d) => {
+        const c = normCmp(canonPath(d));
+        return c.endsWith(path.sep) ? c : c + path.sep;
+      });
     for (const f of cp.files || []) {
       if (!f?.filePath) {
         throw new Error(`Invalid file entry in checkpoint ${checkpointId}`);
@@ -72,7 +107,12 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
       if (!f.backupPath || !fs.existsSync(f.backupPath)) {
         throw new Error(`Backup missing for ${targetPath}; cannot restore checkpoint ${checkpointId}`);
       }
-      resolvedEntries.push({ ...f, filePath: targetPath });
+      const realBak = canonPath(f.backupPath);
+      const normBak = normCmp(realBak);
+      if (!allowedBackupPrefixes.some((pref) => normBak.startsWith(pref))) {
+        throw new Error(`Refusing checkpoint restore: backupPath "${f.backupPath}" is outside edit_backups directory.`);
+      }
+      resolvedEntries.push({ ...f, filePath: targetPath, backupPath: realBak });
     }
     for (const f of resolvedEntries) {
       const verified = readAndVerifyEditBackup(f.backupPath, { expectedSha256: f.sha256Before || null });
@@ -96,6 +136,7 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
         restored.push(item.filePath);
       }
     } catch (writeErr) {
+      const rollbackFailed = [];
       for (let i = applied.length - 1; i >= 0; i--) {
         const prev = applied[i];
         try {
@@ -104,9 +145,12 @@ export function createCheckpointStore({ dataDir, maxCheckpoints = 50 } = {}) {
           } else {
             fs.rmSync(prev.filePath, { force: true });
           }
-        } catch {}
+        } catch (rbErr) {
+          rollbackFailed.push(`${prev.filePath}: ${rbErr?.message || rbErr}`);
+        }
       }
-      throw new Error(`Checkpoint restore failed and rolled back: ${writeErr?.message || writeErr}`);
+      const rbNote = rollbackFailed.length ? ` (rollback partially failed: ${rollbackFailed.join("; ")})` : " and rolled back";
+      throw new Error(`Checkpoint restore failed${rbNote}: ${writeErr?.message || writeErr}`);
     }
     return { ok: true, id: checkpointId, restoredCount: restored.length, restoredFiles: restored };
   }
@@ -196,13 +240,13 @@ export function localMemorySafe({ action = "read", query = "", entry = "", memor
     const sideText = readIfExists(sidecarPath);
     const handoffText = readIfExists(resolvedHandoffPath);
     const cap = Math.max(1000, Math.min(48000, Number(maxChars) || 12000));
-    const handoffBudget = handoffText ? Math.min(handoffText.length, Math.max(800, Math.floor(cap * 0.2))) : 0;
-    const remCap = Math.max(1000, cap - handoffBudget);
-    const sideBudget = sideText ? Math.min(sideText.length, Math.max(1500, Math.floor(remCap * 0.35))) : 0;
-    const mainBudget = Math.max(1000, remCap - sideBudget);
+    const handoffBudget = handoffText ? Math.min(handoffText.length, Math.floor(cap * 0.2)) : 0;
+    const remCap = Math.max(200, cap - handoffBudget);
+    const sideBudget = sideText ? Math.min(sideText.length, Math.floor(remCap * 0.35)) : 0;
+    const mainBudget = Math.max(200, remCap - sideBudget);
     const mainBounded = boundMemoryTail(mainText, { maxChars: mainBudget, tailLines });
     const sideBounded = boundMemoryTail(sideText, { maxChars: sideBudget || remCap, tailLines });
-    const handoffBounded = boundMemoryTail(handoffText, { maxChars: handoffBudget || 2000, tailLines });
+    const handoffBounded = boundMemoryTail(handoffText, { maxChars: handoffBudget || Math.floor(cap * 0.2), tailLines });
     const truncated = Boolean(mainBounded.truncated || sideBounded.truncated || handoffBounded.truncated);
     return {
       ok: true,
@@ -246,6 +290,9 @@ export function localMemorySafe({ action = "read", query = "", entry = "", memor
     if (entryLines.length > 10) {
       throw new Error(`Append rejected: entry has ${entryLines.length} lines (max 10 lines per append to keep memory concise).`);
     }
+    if (cleaned.length > 4000) {
+      throw new Error(`Append rejected: entry has ${cleaned.length} chars (max 4000 chars per append).`);
+    }
     const today = formatLocalDate();
     const tag = authorLabel ? ` [${authorLabel}]` : "";
     const formatted = cleaned.startsWith("## ") || cleaned.startsWith("- ")
@@ -265,7 +312,11 @@ export function localMemorySafe({ action = "read", query = "", entry = "", memor
       const header = useSidecar
         ? `# MEMORY (Gemini Shared Sidecar)\n\n> Overflow / Gemini-authored notes (main MEMORY.md stays within ${maxMainLines} lines).\n`
         : `# MEMORY\n`;
-      fs.writeFileSync(targetPath, header, "utf8");
+      try {
+        fs.writeFileSync(targetPath, header, { encoding: "utf8", flag: "wx" });
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+      }
     }
     fs.appendFileSync(targetPath, formatted, "utf8");
     return {
@@ -286,12 +337,26 @@ export function pruneHubStorage({ auditLog, auditJsonl = "", tasksDir, trashDir,
     if (!filePath || !fs.existsSync(filePath)) return false;
     const st = fs.statSync(filePath);
     if (st.size <= maxAuditBytes) return false;
-    const keepBytes = Math.floor(maxAuditBytes * 0.4);
-    const buf = fs.readFileSync(filePath);
-    let slice = buf.subarray(buf.length - keepBytes);
+    const keepBytes = Math.max(1024, Math.floor(maxAuditBytes * 0.4));
+    const readLen = Math.min(st.size, keepBytes);
+    const startPos = Math.max(0, st.size - readLen);
+    const buf = Buffer.alloc(readLen);
+    const fd = fs.openSync(filePath, "r");
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, buf, 0, readLen, startPos);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let slice = buf.subarray(0, bytesRead);
     const nlIdx = slice.indexOf(0x0a);
     if (nlIdx >= 0 && nlIdx + 1 < slice.length) {
       slice = slice.subarray(nlIdx + 1);
+    } else if (startPos > 0) {
+      // Advance past any UTF-8 continuation bytes (10xxxxxx) if no newline exists in window
+      let utf8Start = 0;
+      while (utf8Start < slice.length && (slice[utf8Start] & 0xc0) === 0x80) utf8Start++;
+      slice = slice.subarray(utf8Start);
     }
     const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
     try {
@@ -326,8 +391,15 @@ export function pruneHubStorage({ auditLog, auditJsonl = "", tasksDir, trashDir,
         .sort((a, b) => b.mtime - a.mtime);
       for (const f of files.slice(maxTasks)) {
         try {
-          const t = JSON.parse(fs.readFileSync(f.full, "utf8"));
-          if (t.status === "running") continue;
+          let isRunning = false;
+          try {
+            const t = JSON.parse(fs.readFileSync(f.full, "utf8"));
+            isRunning = t?.status === "running";
+          } catch {
+            // Unparseable/corrupt old task JSON past maxTasks is safe to prune
+            isRunning = false;
+          }
+          if (isRunning) continue;
           fs.rmSync(f.full, { force: true });
           report.tasksRemoved++;
         } catch {}
@@ -342,7 +414,7 @@ export function pruneHubStorage({ auditLog, auditJsonl = "", tasksDir, trashDir,
         const full = path.join(trashDir, name);
         try {
           const tsMatch = /^(\d{13})_[0-9a-f]{6}_/i.exec(name);
-          const trashedAtMs = tsMatch ? Number(tsMatch[1]) : fs.statSync(full).mtimeMs;
+          const trashedAtMs = tsMatch ? Number(tsMatch[1]) : fs.lstatSync(full).mtimeMs;
           if (Number.isFinite(trashedAtMs) && trashedAtMs < cutoff) {
             fs.rmSync(full, { recursive: true, force: true });
             report.trashRemoved++;
@@ -381,7 +453,7 @@ export function pruneHubStorage({ auditLog, auditJsonl = "", tasksDir, trashDir,
         const full = path.join(dir, name);
         if (protectedSet && protectedSet.has(path.resolve(full).toLowerCase())) continue;
         try {
-          if (fs.statSync(full).mtimeMs < cutoff) {
+          if (fs.lstatSync(full).mtimeMs < cutoff) {
             fs.rmSync(full, { recursive: true, force: true });
             report[key]++;
           }
@@ -392,7 +464,13 @@ export function pruneHubStorage({ auditLog, auditJsonl = "", tasksDir, trashDir,
   pruneOld(getEditBackupDir(), 7, "editBackupsRemoved", protectedBackups);
   pruneOld(spillDir, 2, "spillsRemoved");
 
-  const effectiveTmpCaptures = tmpCapturesDir || (spillDir && path.basename(spillDir).toLowerCase() === "spills" ? path.dirname(spillDir) : "");
+  const effectiveTmpCaptures = tmpCapturesDir || (
+    spillDir &&
+    path.basename(spillDir).toLowerCase() === "spills" &&
+    path.basename(path.dirname(spillDir)).toLowerCase() === "tmp_captures"
+      ? path.dirname(spillDir)
+      : ""
+  );
   try {
     if (effectiveTmpCaptures && fs.existsSync(effectiveTmpCaptures)) {
       const capCutoff = Date.now() - maxTmpCaptureAgeDays * 86400 * 1000;
@@ -424,26 +502,43 @@ export function createSharedMemorySync({
   maxSyncChars = 1600
 } = {}) {
   const statePath = path.join(dataDir, "client-sync-state.json");
-  let state = { version: 1, clients: {} };
+  const MAX_TRACKED_CLIENTS = 64;
+  let state = { version: 1, clients: Object.create(null) };
 
   function loadState() {
     try {
       if (fs.existsSync(statePath)) {
         const parsed = JSON.parse(fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, ""));
         if (parsed && typeof parsed === "object" && parsed.clients && typeof parsed.clients === "object") {
-          state = parsed;
+          const cleanClients = Object.create(null);
+          for (const [k, v] of Object.entries(parsed.clients)) {
+            if (v && typeof v === "object") cleanClients[k] = v;
+          }
+          state = { version: parsed.version || 1, clients: cleanClients };
         }
       }
     } catch {}
   }
 
+  function pruneTrackedClients() {
+    const keys = Object.keys(state.clients);
+    if (keys.length <= MAX_TRACKED_CLIENTS) return;
+    keys.sort((a, b) => String(state.clients[a]?.updatedAt || "").localeCompare(String(state.clients[b]?.updatedAt || "")));
+    for (const k of keys.slice(0, keys.length - MAX_TRACKED_CLIENTS)) {
+      delete state.clients[k];
+    }
+  }
+
   function saveState() {
+    pruneTrackedClients();
+    const tmp = `${statePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
     try {
       fs.mkdirSync(dataDir, { recursive: true });
-      const tmp = `${statePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+      fs.writeFileSync(tmp, JSON.stringify({ version: state.version, clients: { ...state.clients } }, null, 2), "utf8");
       fs.renameSync(tmp, statePath);
-    } catch {}
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
   }
 
   loadState();
@@ -477,13 +572,14 @@ export function createSharedMemorySync({
       sideSha: snap.side.sha,
       sideLineCount: snap.side.lines.length,
       sideTail: snap.side.lines.slice(-30).map((l) => l.trim()).filter(Boolean),
+      handoffSha: snap.handoff.sha,
       handoffSeen: snap.handoffBullets.slice(-Math.max(30, maxHandoffEntries + 10))
     };
   }
 
   function ensureClient(clientId, snap) {
     const id = String(clientId || "default");
-    if (!state.clients[id]) {
+    if (!Object.prototype.hasOwnProperty.call(state.clients, id)) {
       state.clients[id] = buildWatermark(snap);
       return { isNew: true, rec: state.clients[id] };
     }
@@ -531,7 +627,8 @@ export function createSharedMemorySync({
     if (!snap.handoffPath) return null;
 
     const bullet = `- [${formatLocalTimestamp()}][${id}] ${toolName}: ${clean}`;
-    const existing = snap.handoffBullets.slice(-(maxHandoffEntries - 1));
+    const keepPrior = Math.max(0, maxHandoffEntries - 1);
+    const existing = keepPrior > 0 ? snap.handoffBullets.slice(-keepPrior) : [];
     existing.push(bullet);
     const doc = [
       "# MEMORY Handoff (Auto Rolling Log)",
@@ -542,18 +639,20 @@ export function createSharedMemorySync({
       ""
     ].join("\n");
 
+    const tmp = `${snap.handoffPath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
     try {
       fs.mkdirSync(path.dirname(snap.handoffPath), { recursive: true });
-      const tmp = `${snap.handoffPath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, doc, "utf8");
       fs.renameSync(tmp, snap.handoffPath);
     } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
       return null;
     }
 
     const { rec } = ensureClient(id, snap);
     const seen = Array.isArray(rec.handoffSeen) ? rec.handoffSeen.slice() : [];
     seen.push(bullet);
+    rec.handoffSha = hashTextShort(doc);
     rec.handoffSeen = seen.slice(-Math.max(40, maxHandoffEntries + 15));
     rec.updatedAt = new Date().toISOString();
     saveState();
@@ -577,7 +676,7 @@ export function createSharedMemorySync({
   function consumeDeltaForClient(clientId) {
     const id = String(clientId || "default");
     const snap = getSnapshot();
-    const prev = state.clients[id];
+    const prev = Object.prototype.hasOwnProperty.call(state.clients, id) ? state.clients[id] : null;
 
     if (!prev) {
       state.clients[id] = buildWatermark(snap);
@@ -613,15 +712,15 @@ export function createSharedMemorySync({
       }
     }
 
-    const prevSeenSet = new Set(Array.isArray(prev.handoffSeen) ? prev.handoffSeen : []);
-    const newHandoffs = snap.handoffBullets.filter(
-      (l) => !prevSeenSet.has(l) && !l.includes(`][${id}] `)
-    );
-    if (newHandoffs.length > 0) {
+    if (snap.handoff.sha !== prev.handoffSha) {
       dirty = true;
-      sections.push("【其他端最新操作交接】\n" + newHandoffs.slice(-6).join("\n").slice(0, 600));
-    } else if (snap.handoffBullets.length !== prevSeenSet.size) {
-      dirty = true;
+      const prevSeenSet = new Set(Array.isArray(prev.handoffSeen) ? prev.handoffSeen : []);
+      const newHandoffs = snap.handoffBullets.filter(
+        (l) => !prevSeenSet.has(l) && !l.includes(`][${id}] `)
+      );
+      if (newHandoffs.length > 0) {
+        sections.push("【其他端最新操作交接】\n" + newHandoffs.slice(-6).join("\n").slice(0, 600));
+      }
     }
 
     if (dirty) {

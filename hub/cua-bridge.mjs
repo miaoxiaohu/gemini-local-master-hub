@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { sanitizeChildEnv } from "./mcp-hub.mjs";
+import { execFileAsync, killProcessTreeBestEffort } from "./lib/exec-utils.mjs";
 
 function defaultCuaPath() {
   if (process.env.CUA_DRIVER_PATH) return process.env.CUA_DRIVER_PATH;
@@ -24,21 +24,40 @@ let configuredPath = defaultCuaPath();
 let configuredSocket = "auto";
 let attachedSocket = null;
 let recentStderr = "";
+let connectGeneration = 0;
+let cuaCallQueue = Promise.resolve();
 
 export function configureCuaBridge(cuaDriverPath, cuaSocketPath) {
+  let changed = false;
   if (cuaDriverPath && typeof cuaDriverPath === "string" && cuaDriverPath.trim()) {
-    configuredPath = cuaDriverPath.trim();
+    const nextPath = cuaDriverPath.trim();
+    if (nextPath !== configuredPath) {
+      configuredPath = nextPath;
+      changed = true;
+    }
   }
   if (cuaSocketPath && typeof cuaSocketPath === "string" && cuaSocketPath.trim()) {
-    configuredSocket = cuaSocketPath.trim();
+    const nextSocket = cuaSocketPath.trim();
+    if (nextSocket !== configuredSocket) {
+      configuredSocket = nextSocket;
+      changed = true;
+    }
+  }
+  if (changed && (client || connectingPromise)) {
+    connectGeneration += 1;
+    connectingPromise = null;
+    resetClient();
   }
 }
 
-function detectRunningCuaSocket(binPath) {
+async function detectRunningCuaSocket(binPath) {
   try {
-    const r = spawnSync(binPath, ["status"], { encoding: "utf8", timeout: 2500, windowsHide: true });
-    if (r.status === 0 && r.stdout) {
-      const m = r.stdout.match(/^\s*socket:\s*(.+)$/im);
+    const { stdout } = await execFileAsync(binPath, ["status"], {
+      timeout: 2500,
+      env: sanitizeChildEnv()
+    });
+    if (stdout) {
+      const m = stdout.match(/^\s*socket:\s*(.+)$/im);
       if (m && m[1] && m[1].trim()) return m[1].trim();
     }
   } catch {}
@@ -55,23 +74,34 @@ export function getCuaStatus() {
   };
 }
 
+function closeTransportWithKillFallback(tr) {
+  if (!tr) return Promise.resolve();
+  const proc = tr?._process || null;
+  const childPid = proc?.pid || tr?.pid || null;
+  if (childPid) {
+    setTimeout(() => {
+      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) return;
+      killProcessTreeBestEffort(childPid, proc);
+    }, 350).unref();
+  }
+  return tr.close().catch(() => {});
+}
+
 function resetClient() {
   const oldTransport = transport;
   client = null;
   transport = null;
   connectedVersion = null;
   attachedSocket = null;
-  if (oldTransport) {
-    return oldTransport.close().catch(() => {});
-  }
-  return Promise.resolve();
+  return closeTransportWithKillFallback(oldTransport);
 }
 
 async function ensureConnected() {
   if (client) return client;
   if (connectingPromise) return connectingPromise;
 
-  connectingPromise = (async () => {
+  const myGen = ++connectGeneration;
+  const p = (async () => {
     if (!configuredPath || !fs.existsSync(configuredPath)) {
       throw new Error(`cua-driver binary not found at: ${configuredPath}`);
     }
@@ -79,9 +109,12 @@ async function ensureConnected() {
     recentStderr = "";
     let socketToUse = null;
     if (configuredSocket === "auto") {
-      socketToUse = detectRunningCuaSocket(configuredPath);
+      socketToUse = await detectRunningCuaSocket(configuredPath);
     } else if (configuredSocket && configuredSocket !== "direct" && configuredSocket !== "none") {
       socketToUse = configuredSocket;
+    }
+    if (myGen !== connectGeneration) {
+      throw new Error("CUA connection superseded by reconfigure/close.");
     }
     const mcpArgs = socketToUse ? ["mcp", "--socket", socketToUse] : ["mcp"];
     const nextTransport = new StdioClientTransport({
@@ -121,7 +154,10 @@ async function ensureConnected() {
     try {
       await connectWithTimeout(nextClient, nextTransport, 15000);
     } catch (connectErr) {
-      nextTransport.close().catch(() => {});
+      closeTransportWithKillFallback(nextTransport);
+      if (myGen !== connectGeneration) {
+        throw new Error("CUA connection superseded by reconfigure/close.");
+      }
       if (socketToUse && configuredSocket === "auto") {
         // Auto-detected socket may be stale; retry once in direct mode
         recentStderr = "";
@@ -148,6 +184,10 @@ async function ensureConnected() {
         directTransport.onerror = (err) => console.error("[cua-bridge] transport error:", err?.message || err);
         try {
           await connectWithTimeout(directClient, directTransport, 15000);
+          if (myGen !== connectGeneration) {
+            closeTransportWithKillFallback(directTransport);
+            throw new Error("CUA connection superseded by reconfigure/close.");
+          }
           client = directClient;
           transport = directTransport;
           connectedVersion = directClient.getServerVersion?.()?.version || "unknown";
@@ -155,13 +195,17 @@ async function ensureConnected() {
           console.error(`[cua-bridge] Connected to cua-driver ${connectedVersion} (direct runtime fallback after stale socket)`);
           return client;
         } catch (directErr) {
-          directTransport.close().catch(() => {});
+          closeTransportWithKillFallback(directTransport);
           const stderrNote = recentStderr.trim() ? ` | stderr: ${recentStderr.trim().slice(-600)}` : "";
           throw new Error(`${directErr?.message || directErr}${stderrNote}`);
         }
       }
       const stderrNote = recentStderr.trim() ? ` | stderr: ${recentStderr.trim().slice(-600)}` : "";
       throw new Error(`${connectErr?.message || connectErr}${stderrNote}`);
+    }
+    if (myGen !== connectGeneration) {
+      closeTransportWithKillFallback(nextTransport);
+      throw new Error("CUA connection superseded by reconfigure/close.");
     }
     client = nextClient;
     transport = nextTransport;
@@ -170,14 +214,15 @@ async function ensureConnected() {
     console.error(`[cua-bridge] Connected to cua-driver ${connectedVersion}${socketToUse ? ` (shared socket: ${socketToUse})` : " (direct runtime)"}`);
     return client;
   })();
+  connectingPromise = p;
 
   try {
-    return await connectingPromise;
+    return await p;
   } catch (err) {
-    resetClient();
+    if (myGen === connectGeneration) resetClient();
     throw err;
   } finally {
-    connectingPromise = null;
+    if (connectingPromise === p) connectingPromise = null;
   }
 }
 
@@ -216,8 +261,21 @@ const STRUCTURED_TEXT_TOOLS = new Set([
 ]);
 
 export async function callCuaTool(toolName, rawArgs = {}, timeoutMs = 60000) {
+  const prev = cuaCallQueue;
+  let release;
+  cuaCallQueue = new Promise((r) => { release = r; });
+  await prev;
+  try {
+    return await callCuaToolInner(toolName, rawArgs, timeoutMs);
+  } finally {
+    release();
+  }
+}
+
+async function callCuaToolInner(toolName, rawArgs = {}, timeoutMs = 60000) {
   const cleanArgs = stripUndefined(rawArgs);
   try {
+    recentStderr = "";
     const c = await ensureConnected();
     const res = await c.callTool(
       { name: toolName, arguments: cleanArgs },
@@ -263,7 +321,7 @@ export async function callCuaTool(toolName, rawArgs = {}, timeoutMs = 60000) {
     const msg = err?.message || String(err);
     const stderrNote = recentStderr.trim() ? ` | stderr: ${recentStderr.trim().slice(-400)}` : "";
     if (/closed|EPIPE|EOF|not connected|transport|timed?\s*out|timeout/i.test(msg)) {
-      resetClient();
+      await resetClient();
     }
     return {
       content: [{ type: "text", text: `[cua-bridge error calling ${toolName}] ${msg}${stderrNote}` }],
@@ -273,5 +331,7 @@ export async function callCuaTool(toolName, rawArgs = {}, timeoutMs = 60000) {
 }
 
 export function closeCuaBridge() {
+  connectGeneration += 1;
+  connectingPromise = null;
   return resetClient();
 }

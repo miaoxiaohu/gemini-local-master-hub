@@ -179,15 +179,18 @@ test("OAuth2 safely handles __proto__ client_id and includes form-action 'self' 
   }
 });
 
-test("devtools-bridge.mjs does not use Node 20.11+ import.meta.dirname and readOnlyHint covers OCR/vision/wait_task", () => {
+test("devtools-bridge.mjs does not use Node 20.11+ import.meta.dirname and mixed-action OCR/vision/wait_task are not marked readOnlyHint=true", () => {
   const devtoolsSrc = fs.readFileSync(path.join(REPO_ROOT, "hub", "devtools-bridge.mjs"), "utf8");
   assert.ok(!devtoolsSrc.includes("import.meta.dirname"), "devtools-bridge.mjs must stay compatible with Node 20.0+");
 
   const serverSrc = fs.readFileSync(path.join(REPO_ROOT, "hub", "server.mjs"), "utf8");
   const roBlock = serverSrc.match(/const READ_ONLY_ANNOTATION_TOOLS = new Set\(\[([\s\S]*?)\]\);/);
+  const mixedBlock = serverSrc.match(/const NON_DESTRUCTIVE_MIXED_TOOLS = new Set\(\[([\s\S]*?)\]\);/);
   assert.ok(roBlock, "READ_ONLY_ANNOTATION_TOOLS block must exist");
+  assert.ok(mixedBlock, "NON_DESTRUCTIVE_MIXED_TOOLS block must exist");
   for (const tool of ["desktop_ocr_find", "desktop_find_image", "vision_inspect", "wait_task"]) {
-    assert.ok(roBlock[1].includes(`"${tool}"`), `expected ${tool} in READ_ONLY_ANNOTATION_TOOLS`);
+    assert.ok(!roBlock[1].includes(`"${tool}"`), `${tool} has side-effect params (click/sendInput) and must not advertise readOnlyHint=true`);
+    assert.ok(mixedBlock[1].includes(`"${tool}"`), `expected ${tool} in NON_DESTRUCTIVE_MIXED_TOOLS`);
   }
 });
 

@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet("list-windows", "capture", "bring-to-front", "click", "drag", "type-text", "hotkey", "scroll", "clipboard-read", "clipboard-write")]
+  [ValidateSet("list-windows", "capture", "bring-to-front", "click", "drag", "type-text", "hotkey", "scroll", "clipboard-read", "clipboard-write", "worker")]
   [string]$Action,
   [string]$App = "",
   [int]$TargetPid = 0,
@@ -20,6 +20,7 @@ param(
   [int]$Count = 1,
   [string]$TextB64 = "",
   [string]$Keys = "",
+  [string]$KeysB64 = "",
   [ValidateSet("up", "down", "left", "right")]
   [string]$Direction = "down",
   [int]$Amount = 3,
@@ -582,16 +583,22 @@ public static class HubWin32Desktop
         SetCursorPos(sx0, sy0);
         Thread.Sleep(25);
         mouse_event(downFlag, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(20);
-        for (int i = 1; i <= nSteps; i++)
+        try
         {
-            double t = (double)i / (double)nSteps;
-            int cx = (int)Math.Round(sx0 + (sx1 - sx0) * t);
-            int cy = (int)Math.Round(sy0 + (sy1 - sy0) * t);
-            SetCursorPos(cx, cy);
-            Thread.Sleep(sleepPerStep);
+            Thread.Sleep(20);
+            for (int i = 1; i <= nSteps; i++)
+            {
+                double t = (double)i / (double)nSteps;
+                int cx = (int)Math.Round(sx0 + (sx1 - sx0) * t);
+                int cy = (int)Math.Round(sy0 + (sy1 - sy0) * t);
+                SetCursorPos(cx, cy);
+                Thread.Sleep(sleepPerStep);
+            }
         }
-        mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
+        finally
+        {
+            mouse_event(upFlag, 0, 0, 0, UIntPtr.Zero);
+        }
         return new int[] { sx0, sy0, sx1, sy1 };
     }
 
@@ -652,7 +659,11 @@ public static class HubWin32Desktop
         {
             int take = Math.Min(chunk, batch.Count - offset);
             INPUT[] slice = batch.GetRange(offset, take).ToArray();
-            SendInput((uint)slice.Length, slice, cbSize);
+            uint sent = SendInput((uint)slice.Length, slice, cbSize);
+            if (sent == 0 && slice.Length > 0)
+            {
+                throw new Exception("SendInput blocked by Windows UIPI or desktop lock (target window may be running elevated/Administrator).");
+            }
             offset += take;
             if (offset < batch.Count) Thread.Sleep(10);
         }
@@ -662,6 +673,7 @@ public static class HubWin32Desktop
     private static ushort MapVirtualKey(string raw, out bool isExtended)
     {
         isExtended = false;
+        if (raw == " ") return 0x20;
         string k = (raw ?? "").Trim().ToLowerInvariant();
         if (k.Length == 1)
         {
@@ -720,20 +732,25 @@ public static class HubWin32Desktop
 
     public static string[] SendHotkey(int pid, long windowId, string keysCsv)
     {
+        string[] parts = (keysCsv ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+        return SendHotkeyArray(pid, windowId, parts);
+    }
+
+    public static string[] SendHotkeyArray(int pid, long windowId, string[] parts)
+    {
         if (pid > 0 || windowId > 0)
         {
             BringToFront(pid, windowId);
             Thread.Sleep(60);
         }
-        string[] parts = (keysCsv ?? "").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) throw new Exception("No keys provided for hotkey action");
+        if (parts == null || parts.Length == 0) throw new Exception("No keys provided for hotkey action");
 
         List<ushort> vks = new List<ushort>();
         List<bool> exts = new List<bool>();
         List<string> cleaned = new List<string>();
         foreach (string p in parts)
         {
-            string t = p.Trim();
+            string t = (p == " ") ? "space" : (p ?? "").Trim();
             if (t.Length == 0) continue;
             bool ext;
             ushort vk = MapVirtualKey(t, out ext);
@@ -741,6 +758,7 @@ public static class HubWin32Desktop
             exts.Add(ext);
             cleaned.Add(t);
         }
+        if (vks.Count == 0) throw new Exception("No keys provided for hotkey action");
 
         int cbSize = Marshal.SizeOf(typeof(INPUT));
         INPUT[] downs = new INPUT[vks.Count];
@@ -748,16 +766,26 @@ public static class HubWin32Desktop
         {
             downs[i] = MakeKeyInput(vks[i], 0, exts[i] ? KEYEVENTF_EXTENDEDKEY : 0);
         }
-        SendInput((uint)downs.Length, downs, cbSize);
-        Thread.Sleep(25);
-
         INPUT[] ups = new INPUT[vks.Count];
         for (int i = 0; i < vks.Count; i++)
         {
             int rev = vks.Count - 1 - i;
             ups[i] = MakeKeyInput(vks[rev], 0, KEYEVENTF_KEYUP | (exts[rev] ? KEYEVENTF_EXTENDEDKEY : 0));
         }
-        SendInput((uint)ups.Length, ups, cbSize);
+        uint sentDown = 0;
+        try
+        {
+            sentDown = SendInput((uint)downs.Length, downs, cbSize);
+            if (sentDown == 0 && downs.Length > 0)
+            {
+                throw new Exception("SendInput blocked by Windows UIPI or desktop lock (target window may be running elevated/Administrator).");
+            }
+            Thread.Sleep(25);
+        }
+        finally
+        {
+            SendInput((uint)ups.Length, ups, cbSize);
+        }
         return cleaned.ToArray();
     }
 
@@ -907,160 +935,282 @@ public static class HubWin32Desktop
 
 Add-Type -TypeDefinition $cs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
 
-switch ($Action) {
-  "list-windows" {
-    $wins = [HubWin32Desktop]::ListWindows($App, $TargetPid, ($OnScreenOnly -ne 0))
-    $items = @()
-    foreach ($w in $wins) {
-      $items += [ordered]@{
-        pid = $w.pid
-        window_id = $w.window_id
-        app_name = $w.app_name
-        title = $w.title
-        bounds = [ordered]@{
-          x = $w.x
-          y = $w.y
-          width = $w.width
-          height = $w.height
+function Invoke-DesktopAction {
+  param(
+    [string]$Act,
+    [string]$AppArg = "",
+    [int]$PidArg = 0,
+    [long]$WinIdArg = 0,
+    [int]$OnScreenArg = 1,
+    [string]$OutPathArg = "",
+    [int]$MaxDimArg = 0,
+    [double]$XArg = 0,
+    [double]$YArg = 0,
+    [double]$ToXArg = 0,
+    [double]$ToYArg = 0,
+    [int]$DurArg = 500,
+    [int]$StepsArg = 20,
+    [int]$HasPtArg = 0,
+    [string]$BtnArg = "left",
+    [int]$CntArg = 1,
+    [string]$TxtB64Arg = "",
+    [string]$KeysArg = "",
+    [string]$KeysB64Arg = "",
+    [string]$DirArg = "down",
+    [int]$AmtArg = 3,
+    [string]$ByArg = "line",
+    [int]$IncTxtArg = 1,
+    [string]$ImgPathArg = "",
+    [string]$FilePathArg = ""
+  )
+
+  switch ($Act) {
+    "list-windows" {
+      $wins = [HubWin32Desktop]::ListWindows($AppArg, $PidArg, ($OnScreenArg -ne 0))
+      $items = @()
+      foreach ($w in $wins) {
+        $items += [ordered]@{
+          pid = $w.pid
+          window_id = $w.window_id
+          app_name = $w.app_name
+          title = $w.title
+          bounds = [ordered]@{
+            x = $w.x
+            y = $w.y
+            width = $w.width
+            height = $w.height
+          }
+          visible = $w.visible
+          minimized = $w.minimized
         }
-        visible = $w.visible
-        minimized = $w.minimized
+      }
+      $payload = [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        count = $items.Count
+        windows = $items
+      }
+      if ($items.Count -eq 0) {
+        $payload["warning"] = "No visible top-level windows detected (interactive Windows desktop session may be locked or RDP-disconnected)."
+      }
+      return $payload
+    }
+    "capture" {
+      if (-not $OutPathArg) { throw "Missing -OutPath for capture action" }
+      $fullOut = [System.IO.Path]::GetFullPath($OutPathArg)
+      $parentDir = [System.IO.Path]::GetDirectoryName($fullOut)
+      if ($parentDir -and -not (Test-Path $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+      }
+      $dims = [HubWin32Desktop]::CaptureToPng($PidArg, $WinIdArg, $fullOut, $MaxDimArg)
+      $sx = if ($dims[0] -gt 0) { [Math]::Round([double]$dims[2] / [double]$dims[0], 4) } else { 1.0 }
+      $sy = if ($dims[1] -gt 0) { [Math]::Round([double]$dims[3] / [double]$dims[1], 4) } else { 1.0 }
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        outPath = $fullOut
+        width = $dims[0]
+        height = $dims[1]
+        originalWidth = $dims[2]
+        originalHeight = $dims[3]
+        originX = $dims[4]
+        originY = $dims[5]
+        scaleX = $sx
+        scaleY = $sy
       }
     }
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      count = $items.Count
-      windows = $items
+    "bring-to-front" {
+      $hwnd = [HubWin32Desktop]::BringToFront($PidArg, $WinIdArg)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        pid = $PidArg
+        window_id = $hwnd
+      }
     }
-    if ($items.Count -eq 0) {
-      $payload["warning"] = "No visible top-level windows detected (interactive Windows desktop session may be locked or RDP-disconnected)."
+    "click" {
+      $pos = [HubWin32Desktop]::Click($PidArg, $WinIdArg, $XArg, $YArg, $BtnArg, $CntArg)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        screenX = $pos[0]
+        screenY = $pos[1]
+        button = $BtnArg
+        count = $CntArg
+      }
     }
-    $payload | ConvertTo-Json -Depth 5 -Compress
-  }
-  "capture" {
-    if (-not $OutPath) { throw "Missing -OutPath for capture action" }
-    $fullOut = [System.IO.Path]::GetFullPath($OutPath)
-    $parentDir = [System.IO.Path]::GetDirectoryName($fullOut)
-    if ($parentDir -and -not (Test-Path $parentDir)) {
-      New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    "drag" {
+      $pos = [HubWin32Desktop]::Drag($PidArg, $WinIdArg, $XArg, $YArg, $ToXArg, $ToYArg, $BtnArg, $DurArg, $StepsArg)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        fromScreenX = $pos[0]
+        fromScreenY = $pos[1]
+        toScreenX = $pos[2]
+        toScreenY = $pos[3]
+        button = $BtnArg
+        durationMs = $DurArg
+        steps = $StepsArg
+      }
     }
-    $dims = [HubWin32Desktop]::CaptureToPng($TargetPid, $WindowId, $fullOut, $MaxDimension)
-    $sx = if ($dims[0] -gt 0) { [Math]::Round([double]$dims[2] / [double]$dims[0], 4) } else { 1.0 }
-    $sy = if ($dims[1] -gt 0) { [Math]::Round([double]$dims[3] / [double]$dims[1], 4) } else { 1.0 }
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      outPath = $fullOut
-      width = $dims[0]
-      height = $dims[1]
-      originalWidth = $dims[2]
-      originalHeight = $dims[3]
-      originX = $dims[4]
-      originY = $dims[5]
-      scaleX = $sx
-      scaleY = $sy
+    "type-text" {
+      $decodedText = ""
+      if ($TxtB64Arg) {
+        $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TxtB64Arg))
+      }
+      $charsTyped = [HubWin32Desktop]::TypeText($PidArg, $WinIdArg, ($HasPtArg -ne 0), $XArg, $YArg, $decodedText)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        charsTyped = $charsTyped
+      }
     }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "bring-to-front" {
-    $hwnd = [HubWin32Desktop]::BringToFront($TargetPid, $WindowId)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      pid = $TargetPid
-      window_id = $hwnd
+    "hotkey" {
+      $sentKeys = $null
+      if ($KeysB64Arg) {
+        $decodedJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($KeysB64Arg))
+        $parsedKeys = @($decodedJson | ConvertFrom-Json)
+        $strKeys = New-Object string[] $parsedKeys.Count
+        for ($i = 0; $i -lt $parsedKeys.Count; $i++) {
+          $strKeys[$i] = [string]$parsedKeys[$i]
+        }
+        $sentKeys = [HubWin32Desktop]::SendHotkeyArray($PidArg, $WinIdArg, $strKeys)
+      } else {
+        $sentKeys = [HubWin32Desktop]::SendHotkey($PidArg, $WinIdArg, $KeysArg)
+      }
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        keys = $sentKeys
+      }
     }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "click" {
-    $pos = [HubWin32Desktop]::Click($TargetPid, $WindowId, $X, $Y, $Button, $Count)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      screenX = $pos[0]
-      screenY = $pos[1]
-      button = $Button
-      count = $Count
+    "scroll" {
+      $res = [HubWin32Desktop]::Scroll($PidArg, $WinIdArg, ($HasPtArg -ne 0), $XArg, $YArg, $DirArg, $AmtArg, $ByArg)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        direction = $DirArg
+        amount = $AmtArg
+        by = $ByArg
+        steps = $res[2]
+        screenX = $res[0]
+        screenY = $res[1]
+      }
     }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "drag" {
-    $pos = [HubWin32Desktop]::Drag($TargetPid, $WindowId, $X, $Y, $ToX, $ToY, $Button, $DurationMs, $Steps)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      fromScreenX = $pos[0]
-      fromScreenY = $pos[1]
-      toScreenX = $pos[2]
-      toScreenY = $pos[3]
-      button = $Button
-      durationMs = $DurationMs
-      steps = $Steps
+    "clipboard-read" {
+      $clip = [HubWin32Desktop]::ClipboardRead($IncTxtArg -ne 0)
+      $payload = [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        has_text = $clip["has_text"]
+        has_image = $clip["has_image"]
+        has_files = $clip["has_files"]
+      }
+      if ($clip.ContainsKey("text")) { $payload["text"] = $clip["text"] }
+      if ($clip.ContainsKey("files")) { $payload["files"] = $clip["files"] }
+      return $payload
     }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "type-text" {
-    $decodedText = ""
-    if ($TextB64) {
-      $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TextB64))
+    "clipboard-write" {
+      $decodedText = ""
+      if ($TxtB64Arg) {
+        $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TxtB64Arg))
+      }
+      $kind = [HubWin32Desktop]::ClipboardWrite($decodedText, $ImgPathArg, $FilePathArg)
+      return [ordered]@{
+        ok = $true
+        backend = "win32-native-fallback"
+        written = $kind
+        textLength = $decodedText.Length
+      }
     }
-    $charsTyped = [HubWin32Desktop]::TypeText($TargetPid, $WindowId, ($HasPoint -ne 0), $X, $Y, $decodedText)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      charsTyped = $charsTyped
+    default {
+      throw "Unsupported win32-desktop action: $Act"
     }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "hotkey" {
-    $sentKeys = [HubWin32Desktop]::SendHotkey($TargetPid, $WindowId, $Keys)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      keys = $sentKeys
-    }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "scroll" {
-    $res = [HubWin32Desktop]::Scroll($TargetPid, $WindowId, ($HasPoint -ne 0), $X, $Y, $Direction, $Amount, $By)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      direction = $Direction
-      amount = $Amount
-      by = $By
-      steps = $res[2]
-      screenX = $res[0]
-      screenY = $res[1]
-    }
-    $payload | ConvertTo-Json -Depth 4 -Compress
-  }
-  "clipboard-read" {
-    $clip = [HubWin32Desktop]::ClipboardRead($IncludeText -ne 0)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      has_text = $clip["has_text"]
-      has_image = $clip["has_image"]
-      has_files = $clip["has_files"]
-    }
-    if ($clip.ContainsKey("text")) { $payload["text"] = $clip["text"] }
-    if ($clip.ContainsKey("files")) { $payload["files"] = $clip["files"] }
-    $payload | ConvertTo-Json -Depth 5 -Compress
-  }
-  "clipboard-write" {
-    $decodedText = ""
-    if ($TextB64) {
-      $decodedText = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($TextB64))
-    }
-    $kind = [HubWin32Desktop]::ClipboardWrite($decodedText, $ImagePath, $FilePath)
-    $payload = [ordered]@{
-      ok = $true
-      backend = "win32-native-fallback"
-      written = $kind
-      textLength = $decodedText.Length
-    }
-    $payload | ConvertTo-Json -Depth 4 -Compress
   }
 }
+
+if ($Action -eq "worker") {
+  [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+  ([ordered]@{ ready = $true; backend = "win32-native-fallback"; pid = $PID } | ConvertTo-Json -Compress)
+  [Console]::Out.Flush()
+  while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if (-not $line.Trim()) { continue }
+    $reqId = $null
+    try {
+      $req = $line | ConvertFrom-Json
+      $reqId = $req.id
+      $reqAct = [string]$req.Action
+      if ($reqAct -eq "ping") {
+        ([ordered]@{ id = $reqId; ok = $true; result = [ordered]@{ pong = $true } } | ConvertTo-Json -Depth 4 -Compress)
+        [Console]::Out.Flush()
+        continue
+      }
+      if ($reqAct -eq "quit") {
+        ([ordered]@{ id = $reqId; ok = $true; result = [ordered]@{ bye = $true } } | ConvertTo-Json -Depth 4 -Compress)
+        [Console]::Out.Flush()
+        break
+      }
+      $invokeParams = @{ Act = $reqAct }
+      if ($null -ne $req.App) { $invokeParams.AppArg = [string]$req.App }
+      if ($null -ne $req.TargetPid) { $invokeParams.PidArg = [int]$req.TargetPid }
+      if ($null -ne $req.WindowId) { $invokeParams.WinIdArg = [long]$req.WindowId }
+      if ($null -ne $req.OnScreenOnly) { $invokeParams.OnScreenArg = [int]$req.OnScreenOnly }
+      if ($null -ne $req.OutPath) { $invokeParams.OutPathArg = [string]$req.OutPath }
+      if ($null -ne $req.MaxDimension) { $invokeParams.MaxDimArg = [int]$req.MaxDimension }
+      if ($null -ne $req.X) { $invokeParams.XArg = [double]$req.X }
+      if ($null -ne $req.Y) { $invokeParams.YArg = [double]$req.Y }
+      if ($null -ne $req.ToX) { $invokeParams.ToXArg = [double]$req.ToX }
+      if ($null -ne $req.ToY) { $invokeParams.ToYArg = [double]$req.ToY }
+      if ($null -ne $req.DurationMs) { $invokeParams.DurArg = [int]$req.DurationMs }
+      if ($null -ne $req.Steps) { $invokeParams.StepsArg = [int]$req.Steps }
+      if ($null -ne $req.HasPoint) { $invokeParams.HasPtArg = [int]$req.HasPoint }
+      if ($null -ne $req.Button) { $invokeParams.BtnArg = [string]$req.Button }
+      if ($null -ne $req.Count) { $invokeParams.CntArg = [int]$req.Count }
+      if ($null -ne $req.TextB64) { $invokeParams.TxtB64Arg = [string]$req.TextB64 }
+      if ($null -ne $req.Keys) { $invokeParams.KeysArg = [string]$req.Keys }
+      if ($null -ne $req.KeysB64) { $invokeParams.KeysB64Arg = [string]$req.KeysB64 }
+      if ($null -ne $req.Direction) { $invokeParams.DirArg = [string]$req.Direction }
+      if ($null -ne $req.Amount) { $invokeParams.AmtArg = [int]$req.Amount }
+      if ($null -ne $req.By) { $invokeParams.ByArg = [string]$req.By }
+      if ($null -ne $req.IncludeText) { $invokeParams.IncTxtArg = [int]$req.IncludeText }
+      if ($null -ne $req.ImagePath) { $invokeParams.ImgPathArg = [string]$req.ImagePath }
+      if ($null -ne $req.FilePath) { $invokeParams.FilePathArg = [string]$req.FilePath }
+      $res = Invoke-DesktopAction @invokeParams
+      ([ordered]@{ id = $reqId; ok = $true; result = $res } | ConvertTo-Json -Depth 6 -Compress)
+    } catch {
+      ([ordered]@{ id = $reqId; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Depth 4 -Compress)
+    }
+    [Console]::Out.Flush()
+  }
+  exit 0
+}
+
+$singleResult = Invoke-DesktopAction `
+  -Act $Action `
+  -AppArg $App `
+  -PidArg $TargetPid `
+  -WinIdArg $WindowId `
+  -OnScreenArg $OnScreenOnly `
+  -OutPathArg $OutPath `
+  -MaxDimArg $MaxDimension `
+  -XArg $X `
+  -YArg $Y `
+  -ToXArg $ToX `
+  -ToYArg $ToY `
+  -DurArg $DurationMs `
+  -StepsArg $Steps `
+  -HasPtArg $HasPoint `
+  -BtnArg $Button `
+  -CntArg $Count `
+  -TxtB64Arg $TextB64 `
+  -KeysArg $Keys `
+  -KeysB64Arg $KeysB64 `
+  -DirArg $Direction `
+  -AmtArg $Amount `
+  -ByArg $By `
+  -IncTxtArg $IncludeText `
+  -ImgPathArg $ImagePath `
+  -FilePathArg $FilePath
+$singleResult | ConvertTo-Json -Depth 5 -Compress

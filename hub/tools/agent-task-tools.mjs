@@ -42,6 +42,35 @@ export function registerAgentTaskTools(server, ctx) {
   } = ctx;
   const config = new Proxy({}, { get: (_, prop) => getConfig()?.[prop] });
   const resolveDefaultWs = () => (typeof getEffectiveDefaultWorkspace === "function" ? getEffectiveDefaultWorkspace() : DEFAULT_WORKSPACE);
+  const isPrivilegedClient = !requestClientId || requestClientId === "local" || requestClientId === "stdio";
+
+  function canAccessTask(task) {
+    if (!task) return false;
+    if (!isPrivilegedClient && task.requestedBy !== requestClientId) {
+      return false;
+    }
+    if (typeof hasRestrictedClientRoots === "function" && hasRestrictedClientRoots({ workspacePath: true }) && task.cwd) {
+      try {
+        resolvePathSafe(task.cwd);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isPathContainedInDir(targetPath, parentDir) {
+    try {
+      const realParent = fs.realpathSync(parentDir);
+      const realTarget = fs.realpathSync(targetPath);
+      const isCaseInsens = process.platform === "win32" || process.platform === "darwin";
+      const pNorm = isCaseInsens ? realParent.toLowerCase() : realParent;
+      const tNorm = isCaseInsens ? realTarget.toLowerCase() : realTarget;
+      return tNorm === pNorm || tNorm.startsWith(pNorm.endsWith(path.sep) ? pNorm : pNorm + path.sep);
+    } catch {
+      return false;
+    }
+  }
 
   // 5. List all Antigravity conversations on this machine
   server.tool(
@@ -62,10 +91,15 @@ export function registerAgentTaskTools(server, ctx) {
         .filter((d) => d.isDirectory() && !d.isSymbolicLink() && /^[0-9a-f-]{36}$/i.test(d.name))
         .map((d) => {
           const full = path.join(BRAIN_DIR, d.name);
-          const stat = fs.statSync(full);
-          const hasTranscript = fs.existsSync(path.join(full, ".system_generated", "logs", "transcript.jsonl"));
-          return { id: d.name, updatedAt: stat.mtime.toISOString(), hasTranscript };
+          try {
+            const stat = fs.statSync(full);
+            const hasTranscript = fs.existsSync(path.join(full, ".system_generated", "logs", "transcript.jsonl"));
+            return { id: d.name, updatedAt: stat.mtime.toISOString(), hasTranscript };
+          } catch {
+            return null;
+          }
         })
+        .filter(Boolean)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .slice(0, limit);
       return { content: [{ type: "text", text: JSON.stringify(dirs, null, 2) }] };
@@ -90,15 +124,19 @@ export function registerAgentTaskTools(server, ctx) {
       if (typeof hasRestrictedClientRoots === "function" && hasRestrictedClientRoots()) {
         resolvePathSafe(p);
       }
+      if (typeof isSensitivePathSafe === "function" && isSensitivePathSafe(p)) {
+        return { content: [{ type: "text", text: "Access denied: conversation transcript is inside a blocked sensitive path." }], isError: true };
+      }
       if (!fs.existsSync(p)) {
         return { content: [{ type: "text", text: `Transcript not found: ${p}` }], isError: true };
       }
-      if (fs.lstatSync(convDir).isSymbolicLink() || fs.lstatSync(p).isSymbolicLink()) {
+      if (fs.lstatSync(convDir).isSymbolicLink() || fs.lstatSync(p).isSymbolicLink() || !isPathContainedInDir(p, BRAIN_DIR)) {
         return { content: [{ type: "text", text: "Refusing to read symbolic-linked conversation transcript." }], isError: true };
       }
       const lines = readTailLinesSafe(p, tailLines);
       const joined = lines.join("\n");
-      const out = joined.length > config.maxOutputChars ? joined.slice(-config.maxOutputChars) : joined;
+      const maxOut = Number(config.maxOutputChars) > 0 ? Number(config.maxOutputChars) : 32000;
+      const out = joined.length > maxOut ? joined.slice(-maxOut) : joined;
       return { content: [{ type: "text", text: out }] };
     }
   );
@@ -123,10 +161,29 @@ export function registerAgentTaskTools(server, ctx) {
       if (reg?.entries?.agy && !reg.entries.agy.enabled) {
         return { content: [{ type: "text", text: "[dispatch_antigravity] Agent 'agy' is disabled in config.json -> agents.agy.enabled." }], isError: true };
       }
+      if (conversationId && !isValidTaskId(conversationId)) {
+        return { content: [{ type: "text", text: `Invalid conversationId: ${conversationId}` }], isError: true };
+      }
       const resolvedDir = resolvePathSafe(workspaceDir || resolveDefaultWs());
+      if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+        return { content: [{ type: "text", text: `Workspace directory not found or not a directory: ${resolvedDir}` }], isError: true };
+      }
       const liveCfg = readFreshConfigSafe();
       audit("dispatch_antigravity", { workspaceDir: resolvedDir, tier, model: model || "(cfg)", mode, effort: effort || null, conversationId, timeoutSec, prompt: prompt.slice(0, 200) });
-      return await launchAntigravityTask({ prompt, workspaceDir: resolvedDir, tier, model, mode, effort, fullPermissions, conversationId, timeoutSec, liveCfg });
+      return await launchAntigravityTask({
+        prompt,
+        workspaceDir: resolvedDir,
+        tier,
+        model,
+        mode,
+        effort,
+        fullPermissions,
+        conversationId,
+        timeoutSec,
+        liveCfg,
+        agyBinOverride: reg?.entries?.agy?.command,
+        envOverride: reg?.entries?.agy?.env
+      });
     }
   );
 
@@ -146,9 +203,20 @@ export function registerAgentTaskTools(server, ctx) {
         return { content: [{ type: "text", text: "[dispatch_gemini_cli] Agent 'gemini' is disabled in config.json -> agents.gemini.enabled." }], isError: true };
       }
       const resolvedDir = resolvePathSafe(workspaceDir || resolveDefaultWs());
+      if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+        return { content: [{ type: "text", text: `Workspace directory not found or not a directory: ${resolvedDir}` }], isError: true };
+      }
       const liveCfg = readFreshConfigSafe();
       audit("dispatch_gemini_cli", { workspaceDir: resolvedDir, model: model || liveCfg.geminiCliDefaultModel || "(cli-default)", timeoutSec, prompt: prompt.slice(0, 200) });
-      return await launchGeminiCliTask({ prompt, workspaceDir: resolvedDir, model, timeoutSec, liveCfg });
+      return await launchGeminiCliTask({
+        prompt,
+        workspaceDir: resolvedDir,
+        model,
+        timeoutSec,
+        liveCfg,
+        binOverride: reg?.entries?.gemini?.command,
+        envOverride: reg?.entries?.gemini?.env
+      });
     }
   );
 
@@ -215,10 +283,13 @@ export function registerAgentTaskTools(server, ctx) {
         }
         let realSkillPath = hit.path;
         try {
-          if (fs.lstatSync(hit.path).isSymbolicLink()) {
+          if (fs.lstatSync(hit.path).isSymbolicLink() || !isPathContainedInDir(hit.path, hit.source)) {
             return { content: [{ type: "text", text: "Refusing to read symbolic-linked SKILL.md." }], isError: true };
           }
           realSkillPath = fs.realpathSync(hit.path);
+          if (typeof isSensitivePathSafe === "function" && isSensitivePathSafe(realSkillPath)) {
+            return { content: [{ type: "text", text: "Access denied: skill file is inside a blocked sensitive path." }], isError: true };
+          }
         } catch (err) {
           return { content: [{ type: "text", text: `Skill file unreadable: ${err?.message || err}` }], isError: true };
         }
@@ -277,7 +348,7 @@ export function registerAgentTaskTools(server, ctx) {
       if (!prompt || !prompt.trim()) {
         return { content: [{ type: "text", text: "prompt is required when action='run'." }], isError: true };
       }
-      const entry = entries[agentId];
+      const entry = Object.hasOwn(entries, agentId) ? entries[agentId] : null;
       if (!entry) {
         const known = Object.keys(entries).join(", ");
         return { content: [{ type: "text", text: `Unknown agent '${agentId}'. Available IDs: ${known}. Add custom agents under config.json -> agents.` }], isError: true };
@@ -293,6 +364,9 @@ export function registerAgentTaskTools(server, ctx) {
       }
 
       const resolvedDir = resolvePathSafe(workspaceDir || resolveDefaultWs());
+      if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+        return { content: [{ type: "text", text: `Workspace directory not found or not a directory: ${resolvedDir}` }], isError: true };
+      }
       const effectiveTimeout = timeoutSec || entry.timeoutSec || 300;
       const resolvedModel = (model && model.trim()) || entry.defaultModel || "";
       audit("dispatch_agent", { action: "run", agent: agentId, workspaceDir: resolvedDir, model: resolvedModel || "(default)", timeoutSec: effectiveTimeout, prompt: prompt.slice(0, 200) });
@@ -314,8 +388,19 @@ export function registerAgentTaskTools(server, ctx) {
       const target = resolveCmdShimTarget(entry.resolvedCommand);
       const callerExtra = (entry.allowExtraArgs && Array.isArray(extraArgs)) ? extraArgs : [];
       const isRawCmdShim = target.unwrapped === "direct" && /\.(cmd|bat)$/i.test(target.exe);
-      // cmd.exe cannot carry newlines and mangles embedded double quotes; sanitize only for un-unwrappable .cmd/.bat shims
-      const safePrompt = isRawCmdShim ? prompt.replace(/\r?\n+/g, " ").replace(/"/g, "'") : prompt;
+      if (isRawCmdShim) {
+        const cmdMetaRe = /[&|<>^%!\r\n"]/;
+        if (resolvedModel && cmdMetaRe.test(resolvedModel)) {
+          return { content: [{ type: "text", text: `[dispatch_agent security] Refused model containing cmd.exe metacharacters for raw .cmd/.bat shim "${agentId}".` }], isError: true };
+        }
+        for (const a of callerExtra) {
+          if (cmdMetaRe.test(String(a))) {
+            return { content: [{ type: "text", text: `[dispatch_agent security] Refused extraArgs containing cmd.exe metacharacters for raw .cmd/.bat shim "${agentId}".` }], isError: true };
+          }
+        }
+      }
+      // cmd.exe cannot carry newlines and interprets &|<>^%!"; sanitize only for un-unwrappable .cmd/.bat shims
+      const safePrompt = isRawCmdShim ? prompt.replace(/\r?\n+/g, " ").replace(/[&|<>^%!"]/g, " ") : prompt;
       const finalArgs = expandAgentArgs(entry.args, {
         prompt: safePrompt,
         cwd: resolvedDir,
@@ -324,15 +409,40 @@ export function registerAgentTaskTools(server, ctx) {
         extraArgs: [...entry.extraArgs, ...callerExtra]
       });
 
-      const childEnv = { ...process.env, ...(target.env || {}) };
+      const isWin = process.platform === "win32";
+      const childEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (k.toUpperCase().startsWith("GEMINI_HUB_")) continue;
+        if (v !== undefined) childEnv[k] = v;
+      }
+      for (const [k, v] of Object.entries(target.env || {})) {
+        if (v !== undefined && v !== null) childEnv[k] = String(v);
+      }
+      const hasEnvKey = (name) => Object.keys(childEnv).some((k) => (isWin ? k.toUpperCase() === name.toUpperCase() : k === name) && childEnv[k]);
       if (entry.injectProxy) {
         const proxy = await detectProxyUrl();
-        if (proxy && !childEnv.HTTPS_PROXY) childEnv.HTTPS_PROXY = proxy;
-        if (proxy && !childEnv.HTTP_PROXY) childEnv.HTTP_PROXY = proxy;
+        if (proxy && !hasEnvKey("HTTPS_PROXY")) childEnv.HTTPS_PROXY = proxy;
+        if (proxy && !hasEnvKey("HTTP_PROXY")) childEnv.HTTP_PROXY = proxy;
       }
-      for (const k of entry.stripEnv) delete childEnv[k];
+      for (const k of entry.stripEnv) {
+        if (isWin) {
+          const targetUpper = String(k).toUpperCase();
+          for (const existing of Object.keys(childEnv)) {
+            if (existing.toUpperCase() === targetUpper) delete childEnv[existing];
+          }
+        } else {
+          delete childEnv[k];
+        }
+      }
       for (const [k, v] of Object.entries(entry.env)) {
-        if (v !== undefined && v !== null) childEnv[k] = String(v);
+        if (v === undefined || v === null) continue;
+        if (isWin) {
+          const targetUpper = k.toUpperCase();
+          for (const existing of Object.keys(childEnv)) {
+            if (existing !== k && existing.toUpperCase() === targetUpper) delete childEnv[existing];
+          }
+        }
+        childEnv[k] = String(v);
       }
       { const pk = Object.keys(childEnv).find((k) => k.toLowerCase() === "path") || "PATH"; childEnv[pk] = mergeFreshPath(childEnv[pk] || ""); }
 
@@ -381,7 +491,7 @@ export function registerAgentTaskTools(server, ctx) {
     async ({ taskId, raw, stdoutOffset, stderrOffset }) => {
       audit("get_task_status", { taskId, raw, stdoutOffset, stderrOffset });
       const task = loadTask(taskId);
-      if (!task) return { content: [{ type: "text", text: `Task not found: ${taskId}` }], isError: true };
+      if (!task || !canAccessTask(task)) return { content: [{ type: "text", text: `Task not found: ${taskId}` }], isError: true };
       const outSlice = sliceIncremental(task.stdoutTail, task.stdoutTotalChars, stdoutOffset);
       const errSlice = sliceIncremental(task.stderrTail, task.stderrTotalChars, stderrOffset);
       const outRaw = outSlice.text || (stdoutOffset > 0 ? "" : "(no stdout yet)");
@@ -445,6 +555,7 @@ export function registerAgentTaskTools(server, ctx) {
           const stat = fs.statSync(full);
           const diskTask = JSON.parse(fs.readFileSync(full, "utf8"));
           const liveTask = reconcileTaskIfDead(tasks.get(diskTask.id) || diskTask);
+          if (!canAccessTask(liveTask)) continue;
           if (status !== "all" && liveTask.status !== status) continue;
           if (normPrefix) {
             const idLower = String(liveTask.id || "").toLowerCase();
@@ -484,7 +595,7 @@ export function registerAgentTaskTools(server, ctx) {
     async ({ taskId }) => {
       audit("cancel_task", { taskId });
       let task = loadTask(taskId);
-      if (!task) {
+      if (!task || !canAccessTask(task)) {
         return { content: [{ type: "text", text: `Task not found: ${taskId}` }], isError: true };
       }
       if (task.status !== "running") {
@@ -512,6 +623,9 @@ export function registerAgentTaskTools(server, ctx) {
             const refreshed = loadTask(taskId);
             if (refreshed) task = refreshed;
           }
+        } else {
+          const refreshed = loadTask(taskId);
+          if (refreshed) task = refreshed;
         }
         if (task.status !== "cancelled") note = "Cancellation was not confirmed.";
       }
@@ -539,6 +653,13 @@ export function registerAgentTaskTools(server, ctx) {
       audit("local_memory", { action, query: query?.slice(0, 80), entryLen: entry?.length || 0, maxChars, tailLines });
       try {
         const { memoryPath, sidecarPath, handoffPath } = getMemoryPaths();
+        if (typeof hasRestrictedClientRoots === "function" && hasRestrictedClientRoots()) {
+          resolvePathSafe(memoryPath);
+          resolvePathSafe(sidecarPath);
+        }
+        if (typeof isSensitivePathSafe === "function" && (isSensitivePathSafe(memoryPath) || isSensitivePathSafe(sidecarPath))) {
+          return { content: [{ type: "text", text: "[local_memory security] Access denied: memory path is inside a blocked sensitive path." }], isError: true };
+        }
         const res = localMemorySafe({
           action,
           query,
@@ -594,7 +715,10 @@ export function registerAgentTaskTools(server, ctx) {
         const mergedIds = [...new Set([...(taskId ? [taskId] : []), ...taskIds])];
         audit("wait_task", { taskIds: mergedIds, waitMode, maxWaitSec });
 
-        const readAll = () => mergedIds.map((id) => ({ id, task: loadTask(id) }));
+        const readAll = () => mergedIds.map((id) => {
+          const t = loadTask(id);
+          return { id, task: canAccessTask(t) ? t : null };
+        });
         let snapshots = readAll();
         const isDone = (list) => {
           const existing = list.filter((x) => x.task);
@@ -671,6 +795,7 @@ export function registerAgentTaskTools(server, ctx) {
               completedIds,
               runningIds,
               ...(missingIds.length ? { missingIds } : {}),
+              ...(typeof sendInput === "string" && sendInput.length > 0 ? { sendInputIgnored: "sendInput is only supported when waiting on a single taskId (ignored in taskIds[] batch mode)." } : {}),
               tasks: taskSummaries
             }, null, 2)
           }]
@@ -680,7 +805,7 @@ export function registerAgentTaskTools(server, ctx) {
       // Single-task backward-compatible wait path
       audit("wait_task", { taskId, maxWaitSec, hasInput: Boolean(sendInput) });
       let task = loadTask(taskId);
-      if (!task) {
+      if (!task || !canAccessTask(task)) {
         return { content: [{ type: "text", text: `Task not found: ${taskId}` }], isError: true };
       }
       let inputSent = false;

@@ -1,6 +1,6 @@
 ---
 name: setup-gemini-hub
-description: Install, configure, and verify Gemini Local Master Hub v2.11.1 (Windows / macOS / Linux, 53 tools across 9 selectable groups) — turning Gemini Web/Desktop/Mobile (plus Meta Muse, Today, Manus Cue, Claude, ChatGPT & OpenAPI clients) into a full local PC dev & automation agent with Tailscale Funnel / Cloudflare Tunnel / ngrok, SecretPath or OAuth 2.1 + PIN auth, loopback Studio Admin Console (:28791) with P95 metrics & Checkpoints, declarative pipelines, persistent UTF-8 terminals, multi-agent dispatch, external MCP aggregation, cua-driver 0.73.1+ GUI control, and offline OCR.
+description: Install, configure, and verify Gemini Local Master Hub v2.11.2 (Windows / macOS / Linux, 53 tools across 9 selectable groups) — turning Gemini Web/Desktop/Mobile (plus Meta Muse, Today, Manus Cue, Claude, ChatGPT & OpenAPI clients) into a full local PC dev & automation agent with Tailscale Funnel / Cloudflare Tunnel / ngrok, SecretPath or OAuth 2.1 + PIN auth, loopback Nonce-CSP Mission Control Console (:28791) with Permission Center, P95 metrics & Checkpoints, ~9ms persistent Win32 desktop worker, declarative pipelines, persistent UTF-8 terminals, multi-agent dispatch, external MCP aggregation, cua-driver 0.73.1+ GUI control, and offline OCR.
 ---
 
 # Setup Gemini Local Master Hub
@@ -49,7 +49,7 @@ Use this skill when the user wants to install, configure, troubleshoot, or verif
      cloudflared tunnel route dns gemini-hub mcp.<user-domain>
      ```
      Copy `hub/tunnel-config.example.yml` → `hub/tunnel-config.yml`, fill in the tunnel UUID, credentials JSON path, and hostname, and set `publicDomain` in `hub/config.json`. Always keep `--protocol http2` in `run-all.mjs` for stability.
-   - **Binary Auth Mode & Studio Admin Console (`http://127.0.0.1:28791`)**: Defaults to `authMode: "legacy"` (**Quick Direct URL `SecretPath`** — best for Gemini Web/Desktop with zero `.well-known` conflicts; rotate anytime with one click in Admin UI). Switch to `authMode: "oauth2"` (**OAuth 2.1 + One-Time PIN** on `/mcp`) for Claude/ChatGPT/high-security workflows. Manage everything visually at `http://127.0.0.1:28791` (or `scripts/start-ui.bat` / `./scripts/start.sh --open-ui`).
+   - **Auth Modes (`legacy` / `oauth2` / `dual`) & Studio Admin Console (`http://127.0.0.1:28791`)**: Defaults to `authMode: "legacy"` (**Quick Direct URL `SecretPath`** — best for Gemini Web/Desktop with zero `.well-known` conflicts; rotate anytime with one click in Admin UI). Switch to `authMode: "oauth2"` (**OAuth 2.1 + One-Time PIN** on `/mcp`) for Claude/ChatGPT/high-security workflows, or `authMode: "dual"` to run SecretPath and OAuth 2.1 concurrently. OpenAPI 3.1 spec is exposed at `<authorizedBase>/openapi.json` (`<secretPath>/openapi.json` or `/mcp/openapi.json`). Manage everything visually at `http://127.0.0.1:28791` (or `scripts/start-ui.bat` / `./scripts/start.sh --open-ui`).
 6. **CRITICAL — Start on the Real Interactive Desktop (`WinSta0\Default`)**:
    - **DO NOT** start `run-all.mjs` directly from a sandboxed agent shell (`exebox-*` isolated desktop), or `desktop_list_windows` will return `0 windows` and `desktop_get_desktop_state` will fail with `BitBlt failed (0x80070006)`.
    - Instead, register and start the interactive Windows Scheduled Task:

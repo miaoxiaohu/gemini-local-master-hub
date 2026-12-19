@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$PublicDomain = "",
   [string]$TunnelName = "gemini-hub",
   [ValidateSet("", "tailscale-funnel", "cloudflare-quick", "cloudflare-named", "ngrok", "none")]
@@ -12,7 +12,8 @@ param(
   [string[]]$DisableAgents = @(),
   [switch]$ScanAgents,
   [switch]$AllowAllPaths,
-  [switch]$RegisterTask
+  [switch]$RegisterTask,
+  [switch]$Elevated
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,22 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $HubDir = Join-Path $RepoRoot "hub"
 $ConfigPath = Join-Path $HubDir "config.json"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $nodeCmd) {
+  throw "Node.js 20+ not found in PATH. Install Node.js 20+ from https://nodejs.org first."
+}
+$nodeVerStr = (& $nodeCmd.Source -v).Trim()
+$nodeMajor = 0
+if ($nodeVerStr -match '^v(\d+)') { $nodeMajor = [int]$Matches[1] }
+if ($nodeMajor -lt 20) {
+  throw "Node.js 20+ is required (detected $nodeVerStr). Please upgrade Node.js."
+}
+
+$AllowedRoots = @($AllowedRoots | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+if ($AllowedRoots.Count -eq 0) {
+  $AllowedRoots = @($env:USERPROFILE)
+}
 
 # Known local CLI agents Gemini can dispatch work to (users choose which ones to enable)
 $KnownAgents = [ordered]@{
@@ -74,8 +91,13 @@ Write-Host "[2/4] Ensuring hub/config.json exists with strong random secretPath.
 if (-not (Test-Path $ConfigPath)) {
   $bytes16 = New-Object byte[] 16
   $bytes24 = New-Object byte[] 24
-  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes16)
-  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes24)
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($bytes16)
+    $rng.GetBytes($bytes24)
+  } finally {
+    $rng.Dispose()
+  }
   $secretHex = ($bytes16 | ForEach-Object { $_.ToString("x2") }) -join ""
   $tokenHex = ($bytes24 | ForEach-Object { $_.ToString("x2") }) -join ""
 
@@ -84,7 +106,7 @@ if (-not (Test-Path $ConfigPath)) {
     port = 28790
     adminPort = 28791
     disableAdminConsole = $false
-    secretPath = "[REDACTED:secret_value]"
+    secretPath = "/mcp-$secretHex"
     bearerToken = $tokenHex
     requireBearerHeader = $false
     authMode = $AuthMode
@@ -95,6 +117,7 @@ if (-not (Test-Path $ConfigPath)) {
     allowAllPaths = [bool]$AllowAllPaths
     allowedRoots = $AllowedRoots
     defaultWorkspaceDir = $AllowedRoots[0]
+    defaultCwd = $AllowedRoots[0]
     tunnelMode = $TunnelMode
     publicDomain = $PublicDomain
     tunnelName = $TunnelName
@@ -125,11 +148,38 @@ if (-not (Test-Path $ConfigPath)) {
     maxOutputChars = 32000
   }
   $json = $cfg | ConvertTo-Json -Depth 4
-  [System.IO.File]::WriteAllText($ConfigPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+  [System.IO.File]::WriteAllText($ConfigPath, $json, $Utf8NoBom)
   Write-Host "  Created $ConfigPath (UTF-8 without BOM)"
   Write-Host "  Your private secretPath: /mcp-$secretHex (KEEP SECRET!)"
 } else {
-  Write-Host "  Keeping existing $ConfigPath"
+  $overrideKeys = @("PublicDomain", "TunnelName", "TunnelMode", "AuthMode", "AllowedRoots", "AgyStandardModel", "AgyHeavyModel", "AllowAllPaths")
+  $appliedOverrides = @()
+  $hasOverrides = ($overrideKeys | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count -gt 0
+  if ($hasOverrides) {
+    $existingCfg = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $setProp = {
+      param($obj, $name, $val)
+      if ($obj.PSObject.Properties[$name]) { $obj.$name = $val }
+      else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $val -Force }
+    }
+    if ($PSBoundParameters.ContainsKey("PublicDomain")) { & $setProp $existingCfg "publicDomain" $PublicDomain; $appliedOverrides += "publicDomain" }
+    if ($PSBoundParameters.ContainsKey("TunnelName")) { & $setProp $existingCfg "tunnelName" $TunnelName; $appliedOverrides += "tunnelName" }
+    if ($PSBoundParameters.ContainsKey("TunnelMode")) { & $setProp $existingCfg "tunnelMode" $TunnelMode; $appliedOverrides += "tunnelMode" }
+    if ($PSBoundParameters.ContainsKey("AuthMode")) { & $setProp $existingCfg "authMode" $AuthMode; $appliedOverrides += "authMode" }
+    if ($PSBoundParameters.ContainsKey("AllowedRoots")) {
+      & $setProp $existingCfg "allowedRoots" $AllowedRoots
+      & $setProp $existingCfg "defaultWorkspaceDir" $AllowedRoots[0]
+      & $setProp $existingCfg "defaultCwd" $AllowedRoots[0]
+      $appliedOverrides += "allowedRoots"
+    }
+    if ($PSBoundParameters.ContainsKey("AgyStandardModel")) { & $setProp $existingCfg "agyStandardModel" $AgyStandardModel; $appliedOverrides += "agyStandardModel" }
+    if ($PSBoundParameters.ContainsKey("AgyHeavyModel")) { & $setProp $existingCfg "agyHeavyModel" $AgyHeavyModel; $appliedOverrides += "agyHeavyModel" }
+    if ($PSBoundParameters.ContainsKey("AllowAllPaths")) { & $setProp $existingCfg "allowAllPaths" ([bool]$AllowAllPaths); $appliedOverrides += "allowAllPaths" }
+    [System.IO.File]::WriteAllText($ConfigPath, ($existingCfg | ConvertTo-Json -Depth 10), $Utf8NoBom)
+    Write-Host "  Updated existing $ConfigPath ($($appliedOverrides -join ', '))"
+  } else {
+    Write-Host "  Keeping existing $ConfigPath"
+  }
 }
 
 Write-Host "[2b] Scanning this PC for local CLI agents Gemini can dispatch work to..."
@@ -177,26 +227,31 @@ if ($ScanAgents) {
 Write-Host "[3/4] Writing hidden interactive launchers..."
 $cmdFile = Join-Path $HubDir "start-hub-daemon.cmd"
 $vbsFile = Join-Path $HubDir "start-hub-daemon.vbs"
-$cmdContent = @"
-@echo off
-chcp 65001 >nul
-cd /d "$HubDir"
-node "$HubDir\run-all.mjs" >> "$HubDir\hub-daemon.log" 2>&1
-"@
+$cmdLines = @(
+  "@echo off",
+  "chcp 65001 >nul",
+  "cd /d `"$HubDir`"",
+  "if exist `"$HubDir\hub-daemon.log`" for %%A in (`"$HubDir\hub-daemon.log`") do if %%~zA GTR 5242880 move /y `"$HubDir\hub-daemon.log`" `"$HubDir\hub-daemon.log.1`" >nul 2>&1",
+  "node `"$HubDir\run-all.mjs`" >> `"$HubDir\hub-daemon.log`" 2>&1"
+)
+$cmdContent = ($cmdLines -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText($cmdFile, $cmdContent, $Utf8NoBom)
 
-$vbsContent = @"
-Set sh = CreateObject("WScript.Shell")
-sh.CurrentDirectory = "$HubDir"
-sh.Run """$cmdFile""", 0, False
-"@
+$vbsLines = @(
+  "Set sh = CreateObject(`"WScript.Shell`")",
+  "sh.CurrentDirectory = `"$HubDir`"",
+  "sh.Run `"`"`"$cmdFile`"`"`", 0, False"
+)
+$vbsContent = ($vbsLines -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText($vbsFile, $vbsContent, [System.Text.Encoding]::Unicode)
 
 if ($RegisterTask) {
-  Write-Host "[4/4] Registering interactive Windows Scheduled Task 'GeminiLocalMasterHub' (WinSta0\Default)..."
+  $taskUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+  $runLevel = if ($Elevated) { "Highest" } else { "Limited" }
+  Write-Host "[4/4] Registering interactive Windows Scheduled Task 'GeminiLocalMasterHub' (WinSta0\Default, RunLevel=$runLevel)..."
   $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsFile`"" -WorkingDirectory $HubDir
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-  $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $taskUser
+  $principal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel $runLevel
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0)
   Register-ScheduledTask -TaskName "GeminiLocalMasterHub" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   Start-ScheduledTask -TaskName "GeminiLocalMasterHub"

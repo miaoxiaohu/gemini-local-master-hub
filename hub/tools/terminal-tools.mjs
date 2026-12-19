@@ -1,7 +1,31 @@
+import fs from "node:fs";
 import { z } from "zod";
 
 export function registerTerminalTools(server, ctx) {
-  const { audit, resolvePathSafe, DEFAULT_CWD, getEffectiveDefaultCwd, getConfig, terminalSessions } = ctx;
+  const {
+    audit,
+    resolvePathSafe,
+    DEFAULT_CWD,
+    getEffectiveDefaultCwd,
+    getConfig,
+    terminalSessions,
+    requestClientId,
+    hasRestrictedClientRoots
+  } = ctx;
+  const isPrivilegedClient = !requestClientId || requestClientId === "local" || requestClientId === "stdio";
+
+  function assertSessionAccess(sessionId) {
+    const meta = typeof terminalSessions.getSessionMeta === "function"
+      ? terminalSessions.getSessionMeta(sessionId)
+      : null;
+    if (!meta) return;
+    if (!isPrivilegedClient && meta.ownerClientId && meta.ownerClientId !== requestClientId) {
+      throw new Error(`Terminal session "${sessionId}" belongs to another client ("${meta.ownerClientId}"). Access denied.`);
+    }
+    if (hasRestrictedClientRoots?.({ workspacePath: true }) && meta.cwd) {
+      resolvePathSafe(meta.cwd);
+    }
+  }
 
   // 52. Pure-Node persistent interactive terminal / REPL session manager
   server.tool(
@@ -24,16 +48,40 @@ export function registerTerminalTools(server, ctx) {
       audit("terminal_session", { action, id: id || null, shell, hasInput: Boolean(input) });
       try {
         if (action === "list") {
-          return { content: [{ type: "text", text: JSON.stringify({ sessions: terminalSessions.listSessions() }, null, 2) }] };
+          let sessions = terminalSessions.listSessions(isPrivilegedClient ? "" : requestClientId);
+          if (hasRestrictedClientRoots?.({ workspacePath: true })) {
+            sessions = sessions.filter((s) => {
+              if (!s?.cwd) return true;
+              try {
+                resolvePathSafe(s.cwd);
+                return true;
+              } catch {
+                return false;
+              }
+            });
+          }
+          return { content: [{ type: "text", text: JSON.stringify({ sessions }, null, 2) }] };
         }
         if (action === "start") {
           const fallbackCwd = typeof getEffectiveDefaultCwd === "function" ? getEffectiveDefaultCwd() : DEFAULT_CWD;
           const workDir = resolvePathSafe(cwd || fallbackCwd);
+          if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
+            throw new Error(`Working directory does not exist or is not a directory: ${workDir}`);
+          }
           const pythonPath = getConfig?.()?.pythonPath || "";
-          const res = await terminalSessions.startSession({ id, shell, cwd: workDir, initCommand, idleTimeoutSec, pythonPath });
+          const res = await terminalSessions.startSession({
+            id,
+            shell,
+            cwd: workDir,
+            initCommand,
+            idleTimeoutSec,
+            pythonPath,
+            ownerClientId: requestClientId || "local"
+          });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
         }
         if (!id) throw new Error(`Session id is required for action='${action}'.`);
+        assertSessionAccess(id);
         if (action === "send") {
           const res = await terminalSessions.sendInput({ id, input: input ?? "", addNewline, expectRegex, idleReadyMs, maxWaitMs });
           return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], ...(res.ok === false ? { isError: true } : {}) };

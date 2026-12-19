@@ -45,9 +45,24 @@ async function readJsonBody(req, maxBytes = 128 * 1024) {
 function writeJson(res, status, obj) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer"
   });
   res.end(JSON.stringify(obj));
+}
+
+function parseCookies(cookieHeader) {
+  const out = Object.create(null);
+  const raw = String(cookieHeader || "");
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
 }
 
 function findChromiumAppBinary() {
@@ -76,6 +91,17 @@ function findChromiumAppBinary() {
     for (const p of candidates) {
       try { if (fs.existsSync(p)) return p; } catch {}
     }
+    return null;
+  }
+  const linuxCandidates = [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/microsoft-edge"
+  ];
+  for (const p of linuxCandidates) {
+    try { if (fs.existsSync(p)) return p; } catch {}
   }
   return null;
 }
@@ -126,42 +152,54 @@ function openStudioWindow(portNum, mode = "app") {
   }
 }
 
+let pickerInFlight = false;
+
 function pickNativeFolder() {
+  if (pickerInFlight) {
+    return Promise.resolve({ cancelled: true, error: "Folder picker is already open." });
+  }
+  pickerInFlight = true;
   return new Promise((resolve) => {
+    const done = (val) => {
+      pickerInFlight = false;
+      resolve(val);
+    };
     const plat = process.platform;
     if (plat === "win32") {
       const ps = [
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
         "Add-Type -AssemblyName System.Windows.Forms;",
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.StartPosition = 'CenterScreen';",
         "$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
         "$d.Description = 'Select workspace folder for Gemini Local Master Hub';",
         "$d.ShowNewFolderButton = $true;",
-        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+        "try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) } } finally { $owner.Dispose(); $d.Dispose() }"
       ].join(" ");
       execFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], { timeout: 120000, windowsHide: true }, (err, stdout) => {
-        if (err) return resolve({ cancelled: true, error: "Folder picker unavailable" });
+        if (err) return done({ cancelled: true, error: "Folder picker unavailable" });
         const picked = String(stdout || "").trim();
-        resolve(picked ? { cancelled: false, path: picked } : { cancelled: true });
+        done(picked ? { cancelled: false, path: picked } : { cancelled: true });
       });
       return;
     }
     if (plat === "darwin") {
       execFile("osascript", ["-e", 'POSIX path of (choose folder with prompt "Select workspace folder for Gemini Local Master Hub")'], { timeout: 120000 }, (err, stdout) => {
-        if (err) return resolve({ cancelled: true });
-        const picked = String(stdout || "").trim().replace(/\/$/, "");
-        resolve(picked ? { cancelled: false, path: picked } : { cancelled: true });
+        if (err) return done({ cancelled: true });
+        const raw = String(stdout || "").trim();
+        const picked = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+        done(picked ? { cancelled: false, path: picked } : { cancelled: true });
       });
       return;
     }
     execFile("zenity", ["--file-selection", "--directory", "--title=Select workspace folder"], { timeout: 120000 }, (err, stdout) => {
-      if (err) return resolve({ cancelled: true, error: "Native picker requires zenity on Linux; please type the path manually." });
+      if (err) return done({ cancelled: true, error: "Native picker requires zenity on Linux; please type the path manually." });
       const picked = String(stdout || "").trim();
-      resolve(picked ? { cancelled: false, path: picked } : { cancelled: true });
+      done(picked ? { cancelled: false, path: picked } : { cancelled: true });
     });
   });
 }
 
-function renderConsoleHtml(csrfToken) {
+function renderConsoleHtml(csrfToken, cspNonce = "") {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1017,7 +1055,7 @@ function renderConsoleHtml(csrfToken) {
             </div>
             <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
               <button id="manualCheckUpdateBtn">检查新版本</button>
-              <button id="simulateUpdateBtn">模拟新版本提示</button>
+              <button id="simulateUpdateBtn" style="display:none;">模拟新版本提示</button>
               <button class="ghost" id="testPopoutBtn">弹出独立小窗</button>
             </div>
           </div>
@@ -1032,14 +1070,14 @@ function renderConsoleHtml(csrfToken) {
               <div class="url-line">
                 <span class="mono" id="legacyUrl">-</span>
                 <div style="display:flex;gap:6px;flex-shrink:0;">
-                  <button onclick="copyLegacy()">复制</button>
+                  <button id="copyLegacyBtn">复制</button>
                   <button class="danger" id="rotateSecretBtn">换锁</button>
                 </div>
               </div>
             </div>
             <div id="oauthUrlSection" style="display:none;">
               <div class="row-desc" style="margin-bottom:8px;">OAuth 2.1 标准端点：</div>
-              <div class="url-line"><span class="mono" id="oauthUrl">-</span><button onclick="copyText(document.getElementById('oauthUrl').textContent)">Copy</button></div>
+              <div class="url-line"><span class="mono" id="oauthUrl">-</span><button id="copyOauthBtn">Copy</button></div>
             </div>
             <div class="row-desc" id="inactiveEndpointNote" style="margin-top:4px;"></div>
             <div class="row" style="margin-top:8px;">
@@ -1113,7 +1151,7 @@ function renderConsoleHtml(csrfToken) {
                     <div class="pin-val mono" id="pinVal">----</div>
                   </div>
                   <div style="display:flex;gap:6px;">
-                    <button onclick="copyText(document.getElementById('pinVal').textContent)">Copy</button>
+                    <button id="copyPinBtn">Copy</button>
                     <button id="rotatePinBtn">换新</button>
                   </div>
                 </div>
@@ -1145,6 +1183,22 @@ function renderConsoleHtml(csrfToken) {
               <div class="row-desc">针对 config.json 中配置的 clientPaths 独立通道设置专属权限档位、工具组裁剪与目录沙箱</div>
             </div>
             <button id="refreshClientPermsBtn">刷新</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px;padding:10px;border:1px dashed var(--border);border-radius:8px;">
+            <input type="text" id="newClientIdInput" class="mono" style="width:140px;font-size:12px;" placeholder="客户端ID (如 muse)">
+            <select id="newClientProfileSel" style="font-size:12px;">
+              <option value="standard">standard</option>
+              <option value="power">power</option>
+              <option value="readonly">readonly</option>
+            </select>
+            <input type="text" id="newClientRootsInput" class="mono" style="flex:1;min-width:180px;font-size:12px;" placeholder="可选专属目录白名单（逗号分隔，留空继承全局）">
+            <button class="primary" id="createClientBtn">+ 新增专属通道</button>
+          </div>
+          <div id="newClientSecretBanner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:8px;border:1px solid var(--ok);background:rgba(16,185,129,.08);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span class="mono" id="newClientSecretText" style="font-size:12px;word-break:break-all;"></span>
+              <button id="copyNewClientSecretBtn">复制专属链接</button>
+            </div>
           </div>
           <div id="clientPermsBox"></div>
         </div>
@@ -1272,7 +1326,7 @@ function renderConsoleHtml(csrfToken) {
   </div>
 </div>
 
-<script>
+<script nonce="${cspNonce}">
 const CSRF = ${JSON.stringify(csrfToken)};
 let STATE = null;
 let LIVE = null;
@@ -1433,7 +1487,12 @@ function copyLegacy() {
   if (STATE?.endpoints?.legacyFull) copyText(STATE.endpoints.legacyFull);
 }
 function esc(s) {
-  return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 function escAttr(s) {
   return esc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -1727,6 +1786,7 @@ async function refreshUpdate(forceCheck = false) {
 
 async function refreshAll() {
   const s = await apiGet("/api/state");
+  if (!s || !s.policy) return;
   STATE = s;
   if (s.clientNotes && typeof s.clientNotes === "object") {
     CLIENT_NOTES = { ...s.clientNotes };
@@ -2072,6 +2132,31 @@ document.getElementById("bannerDismissBtn").onclick = async () => {
   renderUpdateUi(u);
   toast("已忽略本次版本提示");
 };
+document.getElementById("copyLegacyBtn").onclick = () => copyLegacy();
+document.getElementById("copyOauthBtn").onclick = () => copyText(document.getElementById("oauthUrl").textContent);
+document.getElementById("copyPinBtn").onclick = () => copyText(document.getElementById("pinVal").textContent);
+document.getElementById("copyNewClientSecretBtn").onclick = () => copyText(document.getElementById("newClientSecretText").textContent);
+if (new URLSearchParams(location.search).get("debug") === "1") {
+  const simBtn = document.getElementById("simulateUpdateBtn");
+  if (simBtn) simBtn.style.display = "inline-flex";
+}
+document.getElementById("createClientBtn").onclick = async () => {
+  const id = (document.getElementById("newClientIdInput")?.value || "").trim();
+  const profile = document.getElementById("newClientProfileSel")?.value || "standard";
+  const rawRoots = (document.getElementById("newClientRootsInput")?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (!id) { toast("请输入客户端 ID"); return; }
+  const r = await apiPost("/api/clients/create", { clientId: id, securityProfile: profile, allowedRoots: rawRoots });
+  if (!r?.ok) { toast(r?.error || "创建失败"); return; }
+  document.getElementById("newClientIdInput").value = "";
+  document.getElementById("newClientRootsInput").value = "";
+  const origin = STATE?.endpoints?.oauthUrl ? STATE.endpoints.oauthUrl.replace(/\\/mcp$/, "") : ("http://127.0.0.1:" + (STATE?.mcpPort || 28790));
+  const fullUrl = origin + (r.secretPath || "");
+  document.getElementById("newClientSecretText").textContent = fullUrl;
+  document.getElementById("newClientSecretBanner").style.display = "block";
+  toast("已创建客户端通道 " + id);
+  await refreshClientPermissions();
+  await refreshLive();
+};
 document.getElementById("simulateUpdateBtn").onclick = async () => {
   const u = await apiPost("/api/update/simulate", {});
   renderUpdateUi(u);
@@ -2153,6 +2238,9 @@ async function refreshClientPermissions() {
     if (!box) return;
     const list = res?.clients || [];
     const allGroups = Object.keys(res?.toolGroups || STATE?.toolGroupsCatalog || {});
+    const globalEnabledGroups = Array.isArray(res?.globalDefaults?.enabledToolGroups)
+      ? (res.globalDefaults.enabledToolGroups.includes("none") ? [] : res.globalDefaults.enabledToolGroups)
+      : (Array.isArray(STATE?.policy?.enabledToolGroups) ? (STATE.policy.enabledToolGroups.includes("none") ? [] : STATE.policy.enabledToolGroups) : allGroups);
     if (!list.length) {
       box.innerHTML = '<div class="row-desc">当前未配置多客户端专属路由（可在 config.json 的 <span class="mono">clientPaths</span> 中为不同 AI 分配独立路径后在此精细管控权限）。</div>';
       return;
@@ -2160,14 +2248,22 @@ async function refreshClientPermissions() {
     box.innerHTML = list.map((c) => {
       const cm = clientMeta(c.id);
       const cid = encodeURIComponent(c.id);
-      const activeGroups = Array.isArray(c.enabledToolGroups) ? c.enabledToolGroups : allGroups;
+      const hasCustomGroups = Array.isArray(c.enabledToolGroups) && c.enabledToolGroups.length > 0;
+      const activeGroups = hasCustomGroups
+        ? (c.enabledToolGroups.includes("none") ? [] : c.enabledToolGroups.filter((g) => globalEnabledGroups.includes(g)))
+        : globalEnabledGroups;
+      const origCustomAttr = hasCustomGroups ? esc(c.enabledToolGroups.join(",")) : "";
       const rootsVal = (c.allowedRoots || []).join(", ");
       const groupChips = allGroups.map((g) => {
-        const checked = activeGroups.includes(g) ? "checked" : "";
-        return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;padding:3px 7px;border:1px solid var(--border);border-radius:6px;cursor:pointer;">' +
-          '<input type="checkbox" data-client-group="' + cid + '" value="' + esc(g) + '" ' + checked + '> <span class="mono">' + esc(g) + '</span></label>';
+        const globallyAllowed = globalEnabledGroups.includes(g);
+        const checked = globallyAllowed && activeGroups.includes(g) ? "checked" : "";
+        const disabledAttr = globallyAllowed ? "" : ' disabled title="全局策略已禁用该工具组"';
+        const styleExtra = globallyAllowed ? "cursor:pointer;" : "opacity:0.48;cursor:not-allowed;";
+        const offBadge = globallyAllowed ? "" : ' <span style="font-size:10px;color:var(--text-3);">(全局已关)</span>';
+        return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;padding:3px 7px;border:1px solid var(--border);border-radius:6px;' + styleExtra + '">' +
+          '<input type="checkbox" data-client-group="' + cid + '" data-global-enabled="' + (globallyAllowed ? "1" : "0") + '" value="' + esc(g) + '" ' + checked + disabledAttr + '> <span class="mono">' + esc(g) + '</span>' + offBadge + '</label>';
       }).join(" ");
-      return '<div class="task-card" style="margin-bottom:10px;">' +
+      return '<div class="task-card" data-client-card="' + cid + '" data-orig-groups="' + origCustomAttr + '" style="margin-bottom:10px;">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
           '<div style="display:flex;align-items:center;gap:8px;">' +
             '<div class="avatar" style="background:' + cm.color + ';">' + esc(cm.short) + '</div>' +
@@ -2180,9 +2276,11 @@ async function refreshClientPermissions() {
               '<option value="standard"' + (c.securityProfile === "standard" ? " selected" : "") + '>standard</option>' +
               '<option value="readonly"' + (c.securityProfile === "readonly" ? " selected" : "") + '>readonly</option>' +
             '</select>' +
+            '<label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" data-client-readonly="' + cid + '"' + (c.readOnlyMode ? " checked" : "") + '> 只读</label>' +
             '<label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" data-client-pause="' + cid + '"' + (c.pauseWrites ? " checked" : "") + '> 423暂停写</label>' +
             '<label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" data-client-noshell="' + cid + '"' + (c.disableShell ? " checked" : "") + '> 禁Shell</label>' +
             '<button class="primary" data-action="save-client-perm" data-val="' + cid + '">保存权限</button>' +
+            '<button class="danger" data-action="delete-client" data-val="' + cid + '">删除</button>' +
           '</div>' +
         '</div>' +
         '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">' + groupChips + '</div>' +
@@ -2206,9 +2304,11 @@ document.getElementById("scanMcpBtn").onclick = async () => {
   LAST_SCANNED_MCP = found;
   const box = document.getElementById("mcpHubList");
   if (!found.length) { toast("未扫描到本机 IDE MCP"); return; }
-  box.innerHTML = found.map((d) =>
-    '<div class="row" style="padding:6px 0;gap:6px;"><div style="min-width:0;flex:1;"><div class="row-label">' + esc(d.id) + ' <span class="tag off">' + esc(d.source) + '</span></div><div class="row-desc mono">' + esc(d.command + " " + (d.args || []).join(" ")) + '</div></div><button class="primary" data-action="mcp-import" data-val="' + encodeURIComponent(d.id) + '">导入</button></div>'
-  ).join("");
+  box.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><span class="row-desc">扫描结果（点击导入或返回已配置列表）</span><button data-action="mcp-back">返回已配置列表</button></div>' +
+    found.map((d) =>
+      '<div class="row" style="padding:6px 0;gap:6px;"><div style="min-width:0;flex:1;"><div class="row-label">' + esc(d.id) + ' <span class="tag off">' + esc(d.source) + '</span></div><div class="row-desc mono">' + esc(d.command + " " + (d.args || []).join(" ")) + '</div></div><button class="primary" data-action="mcp-import" data-val="' + encodeURIComponent(d.id) + '">导入</button></div>'
+    ).join("");
   toast("发现 " + found.length + " 个 MCP 服务");
 };
 document.getElementById("resetToolGroupsBtn").onclick = () => savePolicy({ enabledToolGroups: [] });
@@ -2287,27 +2387,61 @@ document.addEventListener("click", (e) => {
   if (action === "save-client-perm") {
     const cid = encodeURIComponent(val);
     const profEl = document.querySelector('select[data-client-profile="' + cid + '"]');
+    const roEl = document.querySelector('input[data-client-readonly="' + cid + '"]');
     const pauseEl = document.querySelector('input[data-client-pause="' + cid + '"]');
     const noShellEl = document.querySelector('input[data-client-noshell="' + cid + '"]');
     const rootsEl = document.querySelector('input[data-client-roots="' + cid + '"]');
+    const cardEl = document.querySelector('[data-client-card="' + cid + '"]');
+    const origGroupsRaw = (cardEl?.getAttribute("data-orig-groups") || "").trim();
+    const origCustomGroups = origGroupsRaw ? origGroupsRaw.split(",").filter(Boolean) : null;
     const groupEls = [...document.querySelectorAll('input[data-client-group="' + cid + '"]')];
-    const checkedGroups = groupEls.filter((el) => el.checked).map((el) => el.value);
-    const enabledToolGroups = checkedGroups.length >= groupEls.length ? null : (checkedGroups.length === 0 ? ["none"] : checkedGroups);
+    const enabledInGlobalEls = groupEls.filter((el) => el.getAttribute("data-global-enabled") !== "0");
+    const disabledInGlobalSet = new Set(groupEls.filter((el) => el.getAttribute("data-global-enabled") === "0").map((el) => el.value));
+    const checkedGroups = enabledInGlobalEls.filter((el) => el.checked).map((el) => el.value);
     const rawRoots = (rootsEl?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const patch = {
+      securityProfile: profEl?.value || "power",
+      readOnlyMode: Boolean(roEl?.checked),
+      pauseWrites: Boolean(pauseEl?.checked),
+      disableShell: Boolean(noShellEl?.checked),
+      allowedRoots: rawRoots
+    };
+    if (enabledInGlobalEls.length > 0) {
+      const allGlobalAndChecked = enabledInGlobalEls.length === groupEls.length && checkedGroups.length >= groupEls.length;
+      if (allGlobalAndChecked) {
+        patch.enabledToolGroups = null;
+      } else if (!origCustomGroups && checkedGroups.length >= enabledInGlobalEls.length) {
+        // Inherited global and user did not uncheck any globally-enabled group: keep inheriting global
+        patch.enabledToolGroups = null;
+      } else {
+        const preservedDisabled = origCustomGroups
+          ? origCustomGroups.filter((g) => disabledInGlobalSet.has(g))
+          : [];
+        const merged = [...new Set([...checkedGroups, ...preservedDisabled])];
+        patch.enabledToolGroups = merged.length === 0 ? ["none"] : merged;
+      }
+    }
     apiPost("/api/clients/permissions", {
       clientId: val,
-      patch: {
-        securityProfile: profEl?.value || "power",
-        pauseWrites: Boolean(pauseEl?.checked),
-        disableShell: Boolean(noShellEl?.checked),
-        enabledToolGroups,
-        allowedRoots: rawRoots
-      }
+      patch
     }).then((r) => {
       toast(r?.ok ? ("已更新客户端 " + val + " 权限") : (r?.error || "保存失败"));
       refreshClientPermissions();
       refreshLive();
     });
+    return;
+  }
+  if (action === "delete-client") {
+    if (!confirm("确定删除客户端通道 " + val + "？该专属 SecretPath 将立刻失效。")) return;
+    apiPost("/api/clients/delete", { clientId: val }).then((r) => {
+      toast(r?.ok ? ("已删除客户端通道 " + val) : (r?.error || "删除失败"));
+      refreshClientPermissions();
+      refreshLive();
+    });
+    return;
+  }
+  if (action === "mcp-back") {
+    refreshMcpHub();
     return;
   }
   if (action === "remove-root") removeRoot(val);
@@ -2353,6 +2487,23 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("change", (e) => {
+  const profSel = e.target?.closest?.("select[data-client-profile]");
+  if (profSel) {
+    const cid = profSel.getAttribute("data-client-profile");
+    const roEl = document.querySelector('input[data-client-readonly="' + cid + '"]');
+    const noShellEl = document.querySelector('input[data-client-noshell="' + cid + '"]');
+    if (profSel.value === "readonly") {
+      if (roEl) roEl.checked = true;
+      if (noShellEl) noShellEl.checked = true;
+    } else if (profSel.value === "standard") {
+      if (roEl) roEl.checked = false;
+      if (noShellEl) noShellEl.checked = true;
+    } else if (profSel.value === "power") {
+      if (roEl) roEl.checked = false;
+      if (noShellEl) noShellEl.checked = false;
+    }
+    return;
+  }
   const inp = e.target?.closest?.('input[data-action="toggle-agent"]');
   if (inp) { toggleAgent(decodeURIComponent(inp.getAttribute("data-val") || ""), Boolean(inp.checked)); return; }
   const tg = e.target?.closest?.('input[data-action="toggle-tool-group"]');
@@ -2367,6 +2518,7 @@ document.addEventListener("change", (e) => {
 
 let _liveRefreshTimer = null;
 let _metricsRefreshAt = 0;
+let sseConnected = false;
 function scheduleLiveRefresh() {
   if (_liveRefreshTimer) return;
   _liveRefreshTimer = setTimeout(() => {
@@ -2383,8 +2535,9 @@ function scheduleMetricsRefresh() {
 
 function connectSse() {
   try {
-    const es = new EventSource("/api/events?csrf=" + encodeURIComponent(CSRF));
+    const es = new EventSource("/api/events");
     es.onopen = () => {
+      sseConnected = true;
       document.getElementById("sseDot").className = "dot pulse";
       document.getElementById("sseLabel").textContent = "实时推送在线";
     };
@@ -2411,6 +2564,7 @@ function connectSse() {
       } catch {}
     };
     es.onerror = () => {
+      sseConnected = false;
       document.getElementById("sseDot").className = "dot warn";
       document.getElementById("sseLabel").textContent = "重连中...";
       fetch("/api/live", { headers: { "X-CSRF-Token": CSRF } })
@@ -2421,11 +2575,28 @@ function connectSse() {
 }
 
 applyTheme(THEME);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    refreshLive().catch(() => {});
+    refreshAudit().catch(() => {});
+  }
+});
+
 applyI18n();
 refreshAll();
 connectSse();
-setInterval(() => refreshLive().catch(() => {}), 2500);
-setInterval(() => refreshAudit().catch(() => {}), 8000);
+setInterval(() => {
+  if (document.hidden || sseConnected) return;
+  refreshLive().catch(() => {});
+}, 2500);
+setInterval(() => {
+  if (document.hidden) return;
+  refreshLive().catch(() => {});
+}, 15000);
+setInterval(() => {
+  if (document.hidden) return;
+  refreshAudit().catch(() => {});
+}, 12000);
 </script>
 </body>
 </html>`;
@@ -2459,6 +2630,8 @@ export function startAdminConsole({
   onClientNoteUpdated = () => {},
   getClientPermissions = () => ({ clients: [], toolGroups: {}, allToolsCount: 0, globalDefaults: {} }),
   saveClientPermission = () => ({ ok: false, error: "Not configured" }),
+  createClientPath = () => ({ ok: false, error: "Not configured" }),
+  deleteClientPath = () => ({ ok: false, error: "Not configured" }),
   getLiveSnapshot = () => ({ ts: new Date().toISOString(), uptimeSec: 0, inFlight: [], recentActivity: [], clients: [], activeLocks: {}, tasks: [], runningTasksCount: 0 }),
   getHealthMatrix = () => ({ summary: {}, subsystems: [], groups: [] }),
   getTasksList = () => [],
@@ -2479,6 +2652,7 @@ export function startAdminConsole({
   const sseClients = new Set();
   let lastUiHeartbeatMs = 0;
   let hasAutoOpenedOnce = false;
+  let isListening = false;
   let unsubscribeLive = null;
 
   function wasRecentlyAutoOpenedAcrossRestarts(windowMs = 90000) {
@@ -2523,6 +2697,7 @@ export function startAdminConsole({
   }
 
   function maybeAutoOpen(trigger, clientId = "") {
+    if (!isListening) return;
     if (process.env.GEMINI_HUB_NO_AUTO_OPEN === "1" || process.env.NODE_ENV === "test") return;
     if (hasAutoOpenedOnce) return;
     const cfg = getConfig() || {};
@@ -2552,15 +2727,24 @@ export function startAdminConsole({
 
   function computeEndpoints(cfg) {
     let baseOrigin = `http://127.0.0.1:${mcpPort}`;
-    const tunnelDisabled = resolveEffectiveTunnelMode(cfg) === "none";
+    const effectiveTunnelMode = resolveEffectiveTunnelMode(cfg);
+    const tunnelDisabled = effectiveTunnelMode === "none";
     if (!tunnelDisabled) {
-      if (cfg.publicDomain) {
-        baseOrigin = `https://${cfg.publicDomain}`;
-      } else if (fs.existsSync(urlFile)) {
+      const domain = String(cfg.publicDomain || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+      const validDomain = domain && domain.toLowerCase() !== "mcp.example.com" ? domain : "";
+      let urlOrigin = "";
+      if (fs.existsSync(urlFile)) {
         try {
           const raw = fs.readFileSync(urlFile, "utf8").trim();
-          if (raw) baseOrigin = new URL(raw).origin;
+          if (raw) urlOrigin = new URL(raw).origin;
         } catch {}
+      }
+      if (effectiveTunnelMode === "cloudflare-named" && validDomain) {
+        baseOrigin = `https://${validDomain}`;
+      } else if (urlOrigin) {
+        baseOrigin = urlOrigin;
+      } else if (validDomain && effectiveTunnelMode !== "cloudflare-quick") {
+        baseOrigin = `https://${validDomain}`;
       }
     }
     return {
@@ -2597,14 +2781,31 @@ export function startAdminConsole({
 
     if (url.pathname === "/" && req.method === "GET") {
       lastUiHeartbeatMs = Date.now();
+      const cspNonce = crypto.randomBytes(16).toString("base64");
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'"
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Set-Cookie": `hub_admin_csrf=${csrfToken}; HttpOnly; SameSite=Strict; Path=/api/events`,
+        "Content-Security-Policy": `default-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${cspNonce}'; frame-ancestors 'none'`
       });
-      res.end(renderConsoleHtml(csrfToken));
+      res.end(renderConsoleHtml(csrfToken, cspNonce));
       return;
+    }
+
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin) {
+      let originOk = false;
+      try {
+        const ou = new URL(String(reqOrigin));
+        originOk = (ou.protocol === "http:" || ou.protocol === "https:") && isLoopbackHost(ou.host, effectivePort);
+      } catch {}
+      if (!originOk) {
+        writeJson(res, 403, { error: "Cross-origin request blocked." });
+        return;
+      }
     }
 
     if (url.pathname === "/api/events" && req.method === "GET") {
@@ -2613,7 +2814,9 @@ export function startAdminConsole({
         writeJson(res, 403, { error: "Cross-site request blocked." });
         return;
       }
-      if (!safeEq(url.searchParams.get("csrf"), csrfToken)) {
+      const cookies = parseCookies(req.headers.cookie);
+      const queryCsrf = url.searchParams.get("csrf");
+      if (!safeEq(cookies.hub_admin_csrf, csrfToken) && !safeEq(queryCsrf, csrfToken)) {
         writeJson(res, 403, { error: "Invalid CSRF token." });
         return;
       }
@@ -2622,6 +2825,7 @@ export function startAdminConsole({
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
         "Connection": "keep-alive"
       });
       res.on("error", () => dropSseClient(res));
@@ -2739,7 +2943,7 @@ export function startAdminConsole({
           platform: process.platform,
           arch: process.arch,
           mcpPort,
-          adminPort: port,
+          adminPort: effectivePort,
           dataDir,
           tunnelMode: resolveEffectiveTunnelMode(cfg),
           endpoints: computeEndpoints(cfg),
@@ -2797,11 +3001,16 @@ export function startAdminConsole({
           "allowedOrigins", "autoOpenStudio", "studioWindowMode"
         ];
         const patch = {};
+        const boolKeys = new Set(["readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard", "allowAllPaths", "pauseWrites"]);
         for (const k of allowedKeys) {
           if (Object.prototype.hasOwnProperty.call(body, k)) {
             if (k === "authMode") {
-              const am = String(body[k] || "").trim().toLowerCase();
-              patch[k] = ["legacy", "oauth2", "dual"].includes(am) ? am : "legacy";
+              const am = String(body[k] ?? "").trim().toLowerCase();
+              if (!["legacy", "oauth2", "dual"].includes(am)) {
+                writeJson(res, 400, { ok: false, error: `Invalid authMode "${am}". Allowed: legacy, oauth2, dual.` });
+                return;
+              }
+              patch[k] = am;
             } else if (k === "securityProfile") {
               const sp = String(body[k] ?? "").trim().toLowerCase();
               if (!["power", "standard", "readonly"].includes(sp)) {
@@ -2809,14 +3018,26 @@ export function startAdminConsole({
                 return;
               }
               patch[k] = sp;
-            } else if (k === "pauseWrites") {
-              patch[k] = Boolean(body[k]);
+            } else if (boolKeys.has(k)) {
+              if (typeof body[k] !== "boolean") {
+                writeJson(res, 400, { ok: false, error: `${k} must be a boolean.` });
+                return;
+              }
+              patch[k] = body[k];
             } else if (k === "autoOpenStudio") {
-              const m = String(body[k] || "on-client").trim().toLowerCase();
-              patch[k] = ["on-client", "on-start", "off"].includes(m) ? m : "on-client";
+              const m = String(body[k] ?? "").trim().toLowerCase();
+              if (!["on-client", "on-start", "off"].includes(m)) {
+                writeJson(res, 400, { ok: false, error: `Invalid autoOpenStudio "${m}". Allowed: on-client, on-start, off.` });
+                return;
+              }
+              patch[k] = m;
             } else if (k === "studioWindowMode") {
-              const w = String(body[k] || "app").trim().toLowerCase();
-              patch[k] = ["app", "browser"].includes(w) ? w : "app";
+              const w = String(body[k] ?? "").trim().toLowerCase();
+              if (!["app", "browser"].includes(w)) {
+                writeJson(res, 400, { ok: false, error: `Invalid studioWindowMode "${w}". Allowed: app, browser.` });
+                return;
+              }
+              patch[k] = w;
             } else {
               patch[k] = body[k];
             }
@@ -2974,6 +3195,30 @@ export function startAdminConsole({
         return;
       }
 
+      if (url.pathname === "/api/clients/create" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const clientId = String(body?.clientId || "").trim();
+        if (!clientId) {
+          writeJson(res, 400, { ok: false, error: "Missing clientId" });
+          return;
+        }
+        const out = createClientPath(clientId, body);
+        writeJson(res, out?.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (url.pathname === "/api/clients/delete" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const clientId = String(body?.clientId || "").trim();
+        if (!clientId) {
+          writeJson(res, 400, { ok: false, error: "Missing clientId" });
+          return;
+        }
+        const out = deleteClientPath(clientId);
+        writeJson(res, out?.ok ? 200 : 400, out);
+        return;
+      }
+
       writeJson(res, 404, { error: "Not Found" });
     } catch (err) {
       if (err?.message === "Body too large") {
@@ -2994,13 +3239,17 @@ export function startAdminConsole({
   });
 
   server.listen(port, "127.0.0.1", () => {
-    console.log(`[admin-console] Local-only Mission Control ready at http://127.0.0.1:${port} (never exposed to tunnel)`);
+    isListening = true;
+    const effectivePort = server.address()?.port || port;
+    console.log(`[admin-console] Local-only Mission Control ready at http://127.0.0.1:${effectivePort} (never exposed to tunnel)`);
     setTimeout(() => maybeAutoOpen("start", "hub"), 800).unref();
   });
 
   return {
     server,
-    port,
+    get port() {
+      return server.address()?.port || port;
+    },
     csrfToken,
     notifyClientActivity: (clientId, event) => {
       if (event === "connect" || event === "tool_start") {

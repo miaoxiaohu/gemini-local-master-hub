@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileAsync, execPowershellAsync, buildPowershellInvocation, formatLocalTimestamp } from "./exec-utils.mjs";
+import { execFileAsync, execPowershellAsync, buildPowershellInvocation, formatLocalTimestamp, stripPowershellClixml } from "./exec-utils.mjs";
+import { compileSensitivePathMatcher } from "../security-core.mjs";
 
 export function formatBytesHuman(bytes) {
   const n = Number(bytes);
@@ -87,24 +88,40 @@ function matchesOrQuery(text, query) {
 
 function stripProxyCredentials(raw) {
   if (!raw) return "";
-  return String(raw).replace(/((?:https?|socks[45]h?):\/\/)[^@\s/]+@/gi, "$1[REDACTED]@");
+  return String(raw)
+    .replace(/((?:https?|socks[45]h?):\/\/)[^@\s/]+@/gi, "$1[REDACTED]@")
+    .replace(/(^|[;\s=])[^@\s/:;]+:[^@\s/;]+@(?=[a-z0-9._-])/gi, "$1[REDACTED]@");
+}
+
+async function statfsWithTimeout(targetPath, timeoutMs = 1500) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      fs.promises.statfs(targetPath),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("statfs timeout")), timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function getDiskSpaceList() {
   const disks = [];
   if (process.platform === "win32") {
-    for (let code = 67; code <= 90; code++) {
-      const letter = String.fromCharCode(code);
-      const root = `${letter}:\\`;
-      try {
-        const st = fs.statfsSync(root);
+    const letters = Array.from({ length: 24 }, (_, idx) => String.fromCharCode(67 + idx));
+    const settled = await Promise.allSettled(
+      letters.map(async (letter) => {
+        const st = await statfsWithTimeout(`${letter}:\\`, 1500);
         const totalBytes = Number(st.bsize) * Number(st.blocks);
         const freeBytes = Number(st.bsize) * Number(st.bavail);
-        if (!Number.isFinite(totalBytes) || totalBytes <= 0) continue;
+        if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
         const usedBytes = Math.max(0, totalBytes - freeBytes);
         const gib = 1073741824;
         const mib = 1048576;
-        disks.push({
+        return {
           drive: `${letter}:`,
           freeGB: Number((freeBytes / gib).toFixed(2)),
           usedGB: Number((usedBytes / gib).toFixed(2)),
@@ -118,8 +135,11 @@ async function getDiskSpaceList() {
           usedPercent: Number(((usedBytes / totalBytes) * 100).toFixed(1)),
           freeBytes,
           totalBytes
-        });
-      } catch {}
+        };
+      })
+    );
+    for (const r of settled) {
+      if (r.status === "fulfilled" && r.value) disks.push(r.value);
     }
     return disks;
   }
@@ -221,10 +241,10 @@ async function probeSingleToolchain(name, versionArgs, { explicitPath = "", extr
     let stdout = "";
     let stderr = "";
     if (isWin && /\.(cmd|bat)$/i.test(resolvedPath)) {
-      const psScript = "$ProgressPreference = 'SilentlyContinue'; $a = @(); if ($env:HUB_TOOL_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_TOOL_ARGS_JSON) }; $out = (& $env:HUB_TOOL_BIN @a 2>&1 | ForEach-Object { $_.ToString() }) -join \"`n\"; $code = $LASTEXITCODE; Write-Output $out; if ($null -ne $code -and $code -ne 0) { exit $code }";
+      const psScript = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; $a = @(); if ($env:HUB_TOOL_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_TOOL_ARGS_JSON) }; $out = (& $env:HUB_TOOL_BIN @a 2>&1 | ForEach-Object { $_.ToString() }) -join \"`n\"; $code = $LASTEXITCODE; Write-Output $out; if ($null -ne $code -and $code -ne 0) { exit $code }";
       const enc = Buffer.from(psScript, "utf16le").toString("base64");
       ({ stdout, stderr } = await execPowershellAsync(
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+        ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", enc],
         {
           timeout: 5000,
           env: {
@@ -237,18 +257,11 @@ async function probeSingleToolchain(name, versionArgs, { explicitPath = "", extr
     } else {
       ({ stdout, stderr } = await execFileAsync(resolvedPath, versionArgs, { timeout: 5000 }));
     }
-    const cleanClixml = (txt) => String(txt || "")
-      .replace(/^#<\s*CLIXML\s*\r?\n?/i, "")
-      .replace(/<Objs\b[\s\S]*?<\/Objs>/gi, "")
-      .trim();
-    const raw = cleanClixml(stdout) || cleanClixml(stderr);
+    const raw = stripPowershellClixml(stdout).trim() || stripPowershellClixml(stderr).trim();
     const firstLine = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "";
     return { name, installed: true, healthy: Boolean(firstLine), path: resolvedPath, version: firstLine ? firstLine.slice(0, 140) : null };
   } catch (err) {
-    const cleanErr = String(err?.stdout || err?.stderr || "")
-      .replace(/^#<\s*CLIXML\s*\r?\n?/i, "")
-      .replace(/<Objs\b[\s\S]*?<\/Objs>/gi, "")
-      .trim();
+    const cleanErr = stripPowershellClixml(err?.stdout || err?.stderr || "").trim();
     const errLines = cleanErr.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const summary = errLines.slice(0, 2).join(" | ");
     const reason = summary ? summary.slice(0, 220) : (err?.killed ? "version check timed out" : `exit code ${err?.code ?? "unknown"}`);
@@ -266,11 +279,13 @@ export async function systemInspectSafe({
   includeSha256 = false,
   resolvePathSafe = (p) => path.resolve(p),
   isSensitivePath = null,
+  redactText = null,
   rgPath = "",
   hubDir = ""
 } = {}) {
   const act = String(action || "").trim().toLowerCase();
   const limit = Math.max(1, Math.min(150, Number(maxResults) || 50));
+  const safeRedact = typeof redactText === "function" ? redactText : (s) => String(s ?? "");
 
   if (act === "disk_space") {
     const disks = await getDiskSpaceList();
@@ -305,7 +320,13 @@ export async function systemInspectSafe({
       }
     };
 
+    const compiledSens = typeof isSensitivePath === "function" ? null : compileSensitivePathMatcher();
+    const sensitiveCheck = typeof isSensitivePath === "function"
+      ? isSensitivePath
+      : (p) => compiledSens(p).blocked;
+
     const stack = [{ dir: resolved, bucket: null }];
+    let checkedInDir = 0;
     while (stack.length > 0) {
       if (Date.now() - started > maxMs) {
         truncated = true;
@@ -321,13 +342,19 @@ export async function systemInspectSafe({
         continue;
       }
       for (const e of entries) {
+        if (++checkedInDir % 250 === 0 && Date.now() - started > maxMs) {
+          truncated = true;
+          truncateReason = `time limit (${maxMs}ms)`;
+          break;
+        }
         if (totalFiles >= maxFiles) {
           truncated = true;
           truncateReason = `file limit (${maxFiles})`;
           break;
         }
+        if (e.isSymbolicLink()) continue;
         const full = path.join(dir, e.name);
-        if (typeof isSensitivePath === "function" && isSensitivePath(full)) {
+        if (sensitiveCheck(full)) {
           skippedEntries++;
           continue;
         }
@@ -337,7 +364,6 @@ export async function systemInspectSafe({
         }
         const rec = childStats.get(topBucket);
 
-        if (e.isSymbolicLink()) continue;
         if (e.isDirectory()) {
           totalDirs++;
           stack.push({ dir: full, bucket: topBucket });
@@ -349,6 +375,7 @@ export async function systemInspectSafe({
             skippedEntries++;
             continue;
           }
+          if (!st.isFile()) continue;
           const sz = Number(st.size) || 0;
           totalFiles++;
           totalBytes += sz;
@@ -408,6 +435,7 @@ export async function systemInspectSafe({
     const seenKeys = new Set();
     const dedupEntries = [];
     for (const raw of rawList) {
+      if (dedupEntries.length >= 30) break;
       let resolved;
       try {
         resolved = resolvePathSafe(raw);
@@ -427,19 +455,27 @@ export async function systemInspectSafe({
       if (seenKeys.has(realKey)) continue;
       seenKeys.add(realKey);
       dedupEntries.push({ ok: true, resolved });
-      if (dedupEntries.length >= 30) break;
     }
 
     const items = dedupEntries.map((entry) => {
       if (!entry.ok) return { path: entry.raw, ok: false, error: entry.error };
       const resolved = entry.resolved;
-      if (!fs.existsSync(resolved)) {
+      let lst;
+      try {
+        lst = fs.lstatSync(resolved);
+      } catch {
         return { path: resolved, ok: true, exists: false };
       }
       try {
-        const lst = fs.lstatSync(resolved);
         const isSymlink = lst.isSymbolicLink();
-        const st = isSymlink ? fs.statSync(resolved) : lst;
+        let st = lst;
+        if (isSymlink) {
+          try {
+            st = fs.statSync(resolved);
+          } catch {
+            return { path: resolved, ok: true, exists: false, isSymlink: true, isDanglingSymlink: true };
+          }
+        }
         const info = {
           path: resolved,
           ok: true,
@@ -456,23 +492,36 @@ export async function systemInspectSafe({
         if (st.isFile()) {
           const enc = detectFileEncoding(resolved);
           info.encoding = enc;
+          let cachedBuf = null;
           if (enc !== "binary" && enc !== "unknown" && st.size <= 5 * 1024 * 1024) {
             try {
-              const buf = fs.readFileSync(resolved);
-              if (buf.length === 0) {
+              cachedBuf = fs.readFileSync(resolved);
+              if (cachedBuf.length === 0) {
                 info.lineCount = 0;
+              } else if (enc === "utf16le" || enc === "utf16le-bom" || enc === "utf16be-bom") {
+                const startOff = (enc === "utf16le-bom" || enc === "utf16be-bom") ? 2 : 0;
+                const isBE = enc === "utf16be-bom";
+                let nl = 0;
+                let lastWasLf = false;
+                for (let i = startOff; i + 1 < cachedBuf.length; i += 2) {
+                  const unit = isBE ? ((cachedBuf[i] << 8) | cachedBuf[i + 1]) : (cachedBuf[i] | (cachedBuf[i + 1] << 8));
+                  lastWasLf = unit === 0x000a;
+                  if (lastWasLf) nl++;
+                }
+                info.lineCount = cachedBuf.length <= startOff ? 0 : (lastWasLf ? nl : nl + 1);
               } else {
                 let nl = 0;
-                for (let i = 0; i < buf.length; i++) {
-                  if (buf[i] === 10) nl++;
+                for (let i = 0; i < cachedBuf.length; i++) {
+                  if (cachedBuf[i] === 10) nl++;
                 }
-                info.lineCount = buf[buf.length - 1] === 10 ? nl : nl + 1;
+                info.lineCount = cachedBuf[cachedBuf.length - 1] === 10 ? nl : nl + 1;
               }
             } catch {}
           }
           if (includeSha256 && st.size <= 20 * 1024 * 1024) {
             try {
-              info.sha256 = crypto.createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
+              const hashBuf = cachedBuf || fs.readFileSync(resolved);
+              info.sha256 = crypto.createHash("sha256").update(hashBuf).digest("hex");
             } catch {}
           }
         }
@@ -572,7 +621,7 @@ export async function systemInspectSafe({
           chrome: findFirst([
             path.join(prog, "Google", "Chrome", "Application", "chrome.exe"),
             path.join(prog86, "Google", "Chrome", "Application", "chrome.exe"),
-            path.join(localApp, "Google", "Chrome", "Application", "chrome.exe")
+            ...(localApp ? [path.join(localApp, "Google", "Chrome", "Application", "chrome.exe")] : [])
           ]),
           edge: findFirst([
             path.join(prog86, "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -642,8 +691,9 @@ export async function systemInspectSafe({
         const m = ln.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
         if (!m) continue;
         const cmdLine = (m[4] || "").trim();
+        const appMatch = cmdLine.match(/\/([^/]+\.app)\/Contents\/MacOS\/([^\s]+)/);
         const firstTok = cmdLine.split(/\s+/)[0] || "";
-        const procName = path.basename(firstTok) || firstTok;
+        const procName = appMatch ? appMatch[2] : (path.basename(firstTok) || firstTok);
         list.push({
           pid: Number(m[1]),
           ppid: Number(m[2]),
@@ -654,7 +704,12 @@ export async function systemInspectSafe({
       }
     }
 
-    const filtered = list
+    // Redact commandLine BEFORE query filtering so Secret Shield cannot be bypassed via query oracle
+    const sanitizedList = list.map((p) => ({
+      ...p,
+      commandLine: safeRedact(String(p.commandLine || ""))
+    }));
+    const filtered = sanitizedList
       .filter((p) => matchesOrQuery(`${p.name} ${p.commandLine} ${p.pid}`, query))
       .sort((a, b) => (b.workingSetMB || 0) - (a.workingSetMB || 0));
 
@@ -709,7 +764,7 @@ export async function systemInspectSafe({
         ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
       } else {
         try {
-          ({ stdout } = await execFileAsync("ss", ["-tulpn"], { timeout: 8000 }));
+          ({ stdout } = await execFileAsync("ss", ["-tlpnH"], { timeout: 8000 }));
         } catch {
           ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
         }
@@ -738,8 +793,9 @@ export async function systemInspectSafe({
       const parsed = JSON.parse(stdout.trim() || "[]");
       const rawTasks = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
       const tasks = rawTasks
+        .map((t) => ({ ...t, arguments: safeRedact(String(t.arguments || "")) }))
         .filter((t) => matchesOrQuery(`${t.taskName} ${t.taskPath} ${t.execute} ${t.arguments}`, query))
-        .map((t) => ({ ...t, arguments: String(t.arguments || "").slice(0, 180) }));
+        .map((t) => ({ ...t, arguments: t.arguments.slice(0, 180) }));
       return {
         ok: true,
         action: "scheduled_tasks",
@@ -796,8 +852,9 @@ export async function systemInspectSafe({
         return matchesOrQuery(`${p.port} ${p.processName} ${p.pid} ${p.localAddress}`, query);
       });
       const tasks = rawTasks
+        .map((t) => ({ ...t, arguments: safeRedact(String(t.arguments || "")) }))
         .filter((t) => matchesOrQuery(`${t.taskName} ${t.taskPath} ${t.execute} ${t.arguments}`, query))
-        .map((t) => ({ ...t, arguments: String(t.arguments || "").slice(0, 180) }));
+        .map((t) => ({ ...t, arguments: t.arguments.slice(0, 180) }));
 
       return {
         ok: true,
@@ -816,7 +873,7 @@ export async function systemInspectSafe({
         ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
       } else {
         try {
-          ({ stdout } = await execFileAsync("ss", ["-tulpn"], { timeout: 8000 }));
+          ({ stdout } = await execFileAsync("ss", ["-tlpnH"], { timeout: 8000 }));
         } catch {
           ({ stdout } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], { timeout: 8000 }));
         }
@@ -858,7 +915,7 @@ export async function systemInspectSafe({
     ]);
 
     const envProxy = {};
-    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy"]) {
+    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {
       if (process.env[k]) envProxy[k] = stripProxyCredentials(process.env[k]);
     }
 

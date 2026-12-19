@@ -23,7 +23,7 @@ export function levenshteinDistance(a, b) {
 
 export function suggestClosestTools(unknownName, validNames = [], limit = 3) {
   const target = String(unknownName || "").trim().toLowerCase();
-  if (!target || !Array.isArray(validNames) || !validNames.length) return [];
+  if (!target || target.length > 128 || !Array.isArray(validNames) || !validNames.length) return [];
   const scored = validNames.map((name) => {
     const low = name.toLowerCase();
     const dist = levenshteinDistance(target, low);
@@ -39,6 +39,10 @@ export function suggestClosestTools(unknownName, validNames = [], limit = 3) {
 }
 
 export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
+  const cap = Number(maxEntries);
+  if (!Number.isFinite(cap) || cap <= 0) {
+    return { totalEvents: 0, tools: [], clients: [], timeline: [] };
+  }
   const jsonlPath = path.join(dataDir, "audit.jsonl");
   if (!fs.existsSync(jsonlPath)) {
     return { totalEvents: 0, tools: [], clients: [], timeline: [] };
@@ -50,8 +54,8 @@ export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
     const fd = fs.openSync(jsonlPath, "r");
     try {
       const buf = Buffer.alloc(readBytes);
-      fs.readSync(fd, buf, 0, readBytes, st.size - readBytes);
-      raw = buf.toString("utf8");
+      const bytesRead = fs.readSync(fd, buf, 0, readBytes, st.size - readBytes);
+      raw = buf.subarray(0, bytesRead).toString("utf8");
     } finally {
       fs.closeSync(fd);
     }
@@ -59,7 +63,7 @@ export function computeToolMetrics({ dataDir, maxEntries = 2000 } = {}) {
     return { totalEvents: 0, tools: [], clients: [], timeline: [] };
   }
 
-  const lines = raw.split(/\r?\n/).filter(Boolean).slice(-maxEntries);
+  const lines = raw.split(/\r?\n/).filter(Boolean).slice(-Math.floor(cap));
   const byTool = new Map();
   const byClient = new Map();
   const validEvents = [];
@@ -227,15 +231,81 @@ const RESTART_REQUIRED_KEYS = new Set([
 ]);
 
 const VALID_ORIGIN_RE = /^(?:https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?|(?:chrome|moz)-extension:\/\/[a-z0-9-]+)$/i;
+const VALID_AUTH_MODES = new Set(["legacy", "oauth2", "dual"]);
+const VALID_TUNNEL_MODES = new Set(["", "none", "tailscale-funnel", "cloudflare-quick", "cloudflare-named", "ngrok"]);
+const VALID_SECURITY_PROFILES = new Set(["power", "standard", "readonly"]);
+const BOOLEAN_POLICY_KEYS = [
+  "readOnlyMode",
+  "disableShell",
+  "pauseWrites",
+  "secretShield",
+  "sensitivePathGuard",
+  "allowAllPaths",
+  "requireBearerHeader",
+  "disableUpdateCheck",
+  "sharedMemorySync",
+  "desktopNotifications"
+];
+
+function isValidCorsOriginString(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "*" || !VALID_ORIGIN_RE.test(s)) return false;
+  if (/^(?:chrome|moz)-extension:\/\//i.test(s)) return true;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (!u.hostname || u.hostname === "." || u.hostname.includes("..")) return false;
+    return u.origin.toLowerCase() === s.toLowerCase();
+  } catch {
+    return false;
+  }
+}
 
 export function validatePolicyPatch(patch = {}, currentConfig = {}) {
   const errors = [];
   const restartRequired = [];
 
   if (Object.prototype.hasOwnProperty.call(patch, "secretPath")) {
-    const sp = String(patch.secretPath || "").trim();
-    if (!sp.startsWith("/") || sp.length < 10 || sp === "/mcp" || sp === "/health") {
-      errors.push("Unsafe secretPath: must start with '/' and be at least 10 characters (not '/' or '/mcp').");
+    const rawSp = patch.secretPath;
+    const sp = typeof rawSp === "string" ? rawSp.trim() : "";
+    if (
+      typeof rawSp !== "string" ||
+      !sp.startsWith("/") ||
+      sp.length < 10 ||
+      sp === "/mcp" ||
+      sp === "/health" ||
+      !/^\/[a-zA-Z0-9._~/-]+$/.test(sp) ||
+      sp.includes("..") ||
+      /^\/+$/.test(sp)
+    ) {
+      errors.push("Unsafe secretPath: must be a clean URL path starting with '/', at least 10 characters, and without whitespace, '..', '?', or '#'.");
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "authMode")) {
+    const m = typeof patch.authMode === "string" ? patch.authMode.trim().toLowerCase() : "";
+    if (!VALID_AUTH_MODES.has(m)) {
+      errors.push(`Invalid authMode "${String(patch.authMode)}": must be one of legacy, oauth2, dual.`);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "tunnelMode")) {
+    const tm = typeof patch.tunnelMode === "string" ? patch.tunnelMode.trim().toLowerCase() : "__invalid__";
+    if (!VALID_TUNNEL_MODES.has(tm)) {
+      errors.push(`Invalid tunnelMode "${String(patch.tunnelMode)}": must be one of "", none, tailscale-funnel, cloudflare-quick, cloudflare-named, ngrok.`);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "securityProfile")) {
+    const sp = typeof patch.securityProfile === "string" ? patch.securityProfile.trim().toLowerCase() : "";
+    if (!VALID_SECURITY_PROFILES.has(sp)) {
+      errors.push(`Invalid securityProfile "${String(patch.securityProfile)}": must be one of power, standard, readonly.`);
+    }
+  }
+
+  for (const bk of BOOLEAN_POLICY_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, bk) && typeof patch[bk] !== "boolean") {
+      errors.push(`${bk} must be a boolean.`);
     }
   }
 
@@ -269,6 +339,13 @@ export function validatePolicyPatch(patch = {}, currentConfig = {}) {
       for (const [id, srv] of Object.entries(patch.externalMcpServers)) {
         if (!srv || typeof srv !== "object" || Array.isArray(srv) || typeof srv.command !== "string" || !srv.command.trim()) {
           errors.push(`externalMcpServers["${id}"] must be an object with a non-empty string "command".`);
+          continue;
+        }
+        if (srv.args !== undefined && (!Array.isArray(srv.args) || srv.args.some((a) => typeof a !== "string"))) {
+          errors.push(`externalMcpServers["${id}"].args must be an array of strings.`);
+        }
+        if (srv.env !== undefined && (!srv.env || typeof srv.env !== "object" || Array.isArray(srv.env))) {
+          errors.push(`externalMcpServers["${id}"].env must be a plain key-value object.`);
         }
       }
     }
@@ -280,7 +357,7 @@ export function validatePolicyPatch(patch = {}, currentConfig = {}) {
     } else {
       for (const orig of patch.allowedOrigins) {
         const s = String(orig || "").trim();
-        if (s === "*" || !VALID_ORIGIN_RE.test(s)) {
+        if (!isValidCorsOriginString(s)) {
           errors.push(`Invalid or wildcard CORS origin rejected: "${s}". Specify explicit http(s)/chrome-extension/moz-extension origins.`);
         }
       }
@@ -299,7 +376,7 @@ export function validatePolicyPatch(patch = {}, currentConfig = {}) {
 export function matchAllowedCorsOrigin(originHeader, allowedOrigins = []) {
   if (!originHeader || !Array.isArray(allowedOrigins) || !allowedOrigins.length) return null;
   const reqOrigin = String(originHeader).trim();
-  if (!VALID_ORIGIN_RE.test(reqOrigin)) return null;
+  if (!isValidCorsOriginString(reqOrigin)) return null;
   for (const allowed of allowedOrigins) {
     if (String(allowed || "").trim().toLowerCase() === reqOrigin.toLowerCase()) {
       return reqOrigin;
@@ -308,13 +385,28 @@ export function matchAllowedCorsOrigin(originHeader, allowedOrigins = []) {
   return null;
 }
 
+function appendVaryOrigin(res) {
+  if (typeof res?.getHeader !== "function" || typeof res?.setHeader !== "function") return;
+  const prev = res.getHeader("Vary");
+  if (!prev) {
+    res.setHeader("Vary", "Origin");
+    return;
+  }
+  const parts = String(prev).split(",").map((p) => p.trim()).filter(Boolean);
+  if (!parts.some((p) => p.toLowerCase() === "origin")) {
+    res.setHeader("Vary", [...parts, "Origin"].join(", "));
+  }
+}
+
 export function applyCorsHeaders(req, res, allowedOrigins = []) {
+  if (req?.headers?.origin) appendVaryOrigin(res);
   const matched = matchAllowedCorsOrigin(req.headers?.origin, allowedOrigins);
   if (!matched) return false;
   res.setHeader("Access-Control-Allow-Origin", matched);
-  res.setHeader("Vary", "Origin");
+  appendVaryOrigin(res);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Mcp-Session-Id");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID");
+  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
   res.setHeader("Access-Control-Max-Age", "600");
   return true;
 }
@@ -340,7 +432,8 @@ export function buildOpenApiSpec({
       : { type: "object", properties: {} };
     delete schema.$schema;
     const hasRequired = Array.isArray(schema.required) && schema.required.length > 0;
-    paths[`/${t.name}`] = {
+    const safePathSeg = /^[a-zA-Z0-9._-]+$/.test(t.name) ? t.name : encodeURIComponent(t.name);
+    paths[`/${safePathSeg}`] = {
       post: {
         operationId: t.name,
         summary: String(t.description || t.name).slice(0, 180),

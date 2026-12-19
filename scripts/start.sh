@@ -28,7 +28,7 @@ echo "  [3] Cloudflare Named Tunnel (Your own domain via tunnel-config.yml)"
 echo "  [4] Local Only + Admin Console (127.0.0.1:28790 & 127.0.0.1:28791)"
 echo "  [5] ngrok HTTPS Tunnel (Requires ngrok in PATH)"
 echo ""
-read -r -p "Select tunnel mode [1-5] (default 1): " choice
+read -r -p "Select tunnel mode [1-5] (default 1): " choice || choice="1"
 choice="${choice:-1}"
 
 case "${choice}" in

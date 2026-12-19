@@ -4,11 +4,88 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { validateToolPathArgs } from "../security-core.mjs";
 
+const lastWin32DesktopScales = new Map();
+const lastWin32WindowScales = new Map();
+
+function setBoundedScale(map, key, val, limit = 128) {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+function normalizeHotkeyToken(raw) {
+  const s = String(raw ?? "");
+  if (s === " ") return "space";
+  return s.trim();
+}
+
+function sanitizeClientTag(clientId) {
+  const cleaned = String(clientId || "local").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+  return cleaned || "local";
+}
+
+function pruneClientDesktopCaptures(dir, clientTag, keep = 20) {
+  if (!dir) return;
+  try {
+    const prefix = `desktop_${clientTag}_`;
+    const entries = fs.readdirSync(dir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith(".png"))
+      .map((f) => {
+        const full = path.join(dir, f);
+        try { return { full, mtime: fs.statSync(full).mtimeMs }; } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of entries.slice(keep)) {
+      try { fs.rmSync(old.full, { force: true }); } catch {}
+    }
+  } catch {}
+}
+
+function normalizeCaptureResult(cap) {
+  if (cap && typeof cap === "object" && typeof cap.file === "string") {
+    return {
+      file: cap.file,
+      originX: Number.isFinite(Number(cap.originX)) ? Number(cap.originX) : 0,
+      originY: Number.isFinite(Number(cap.originY)) ? Number(cap.originY) : 0
+    };
+  }
+  return { file: String(cap || ""), originX: 0, originY: 0 };
+}
+
+function extractNormalizedCoords(text) {
+  const out = [];
+  const raw = String(text || "");
+  const toStrictNum = (v) => (
+    typeof v === "number"
+      ? v
+      : (typeof v === "string" && v.trim() !== "" ? Number(v) : NaN)
+  );
+  for (const m of raw.matchAll(/\{[^{}]{3,240}\}/g)) {
+    try {
+      const obj = JSON.parse(m[0]);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        const x = toStrictNum(obj.x);
+        const y = toStrictNum(obj.y);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          out.push({ x, y });
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
+
 export function registerDesktopTools(server, ctx) {
   const {
     IS_WIN,
     ROOT_DIR,
     TMP_CAPTURES_DIR,
+    requestClientId,
     getConfig,
     audit,
     resolvePathSafe,
@@ -23,13 +100,55 @@ export function registerDesktopTools(server, ctx) {
     visionInspectGemini
   } = ctx;
   const config = new Proxy({}, { get: (_, prop) => getConfig()?.[prop] });
+  const clientKey = String(requestClientId || "local");
+  const clientTag = sanitizeClientTag(clientKey);
+  const isPrivilegedClient = !requestClientId || requestClientId === "local" || requestClientId === "stdio";
 
-  let lastWin32DesktopScale = null;
-  const mapDesktopFallbackPoint = (x, y, scope) => {
-    if (scope === "desktop" && lastWin32DesktopScale && (Date.now() - lastWin32DesktopScale.ts) < 10 * 60 * 1000) {
+  const recordWindowScale = (pid, window_id, scaleX = 1, scaleY = 1) => {
+    const entry = {
+      scaleX: Number(scaleX) > 0 ? Number(scaleX) : 1,
+      scaleY: Number(scaleY) > 0 ? Number(scaleY) : 1,
+      ts: Date.now()
+    };
+    if (window_id) setBoundedScale(lastWin32WindowScales, `${clientKey}:hwnd:${window_id}`, entry);
+    if (pid) setBoundedScale(lastWin32WindowScales, `${clientKey}:pid:${pid}`, entry);
+  };
+
+  const recordFullResCaptureScale = (pid, window_id, originX = 0, originY = 0) => {
+    if (!pid && !window_id) {
+      setBoundedScale(lastWin32DesktopScales, clientKey, {
+        scaleX: 1,
+        scaleY: 1,
+        originX: Number.isFinite(Number(originX)) ? Number(originX) : 0,
+        originY: Number.isFinite(Number(originY)) ? Number(originY) : 0,
+        ts: Date.now()
+      }, 64);
+    } else {
+      recordWindowScale(pid, window_id, 1, 1);
+    }
+  };
+
+  const mapDesktopFallbackPoint = (x, y, scope, pid, window_id) => {
+    const isDesktopCoords = scope === "desktop" || (!pid && !window_id);
+    if (isDesktopCoords) {
+      const scaleState = lastWin32DesktopScales.get(clientKey);
+      if (scaleState && (Date.now() - scaleState.ts) < 10 * 60 * 1000) {
+        return {
+          x: Math.round(Number(x) * scaleState.scaleX + scaleState.originX),
+          y: Math.round(Number(y) * scaleState.scaleY + scaleState.originY)
+        };
+      }
+      return { x: Math.round(Number(x)), y: Math.round(Number(y)) };
+    }
+    const hwndState = window_id ? lastWin32WindowScales.get(`${clientKey}:hwnd:${window_id}`) : null;
+    const pidState = pid ? lastWin32WindowScales.get(`${clientKey}:pid:${pid}`) : null;
+    const winState = (hwndState && pidState)
+      ? (pidState.ts > hwndState.ts ? pidState : hwndState)
+      : (hwndState || pidState);
+    if (winState && (Date.now() - winState.ts) < 10 * 60 * 1000) {
       return {
-        x: Math.round(Number(x) * lastWin32DesktopScale.scaleX + lastWin32DesktopScale.originX),
-        y: Math.round(Number(y) * lastWin32DesktopScale.scaleY + lastWin32DesktopScale.originY)
+        x: Math.round(Number(x) * winState.scaleX),
+        y: Math.round(Number(y) * winState.scaleY)
       };
     }
     return { x: Math.round(Number(x)), y: Math.round(Number(y)) };
@@ -43,6 +162,11 @@ export function registerDesktopTools(server, ctx) {
       const parentCmp = isCaseInsens ? path.dirname(resolved).toLowerCase() : path.dirname(resolved);
       const capCmp = isCaseInsens ? capDir.toLowerCase() : capDir;
       if (parentCmp === capCmp && /\.(png|jpe?g|webp|bmp)$/i.test(resolved) && fs.existsSync(resolved)) {
+        const base = path.basename(resolved);
+        const ownerMatch = base.match(/^desktop_([a-zA-Z0-9_-]+)_\d+_[0-9a-f]+\.png$/i);
+        if (!isPrivilegedClient && ownerMatch && ownerMatch[1] !== clientTag) {
+          throw new Error(`Screenshot "${base}" belongs to another client. Access denied.`);
+        }
         try {
           if (!fs.lstatSync(resolved).isSymbolicLink()) return resolved;
         } catch {}
@@ -94,6 +218,41 @@ export function registerDesktopTools(server, ctx) {
     },
     async (args) => {
       audit("desktop_get_window_state", { pid: args.pid, window_id: args.window_id, include_screenshot: args.include_screenshot, query: args.query });
+      if (
+        args.include_screenshot &&
+        typeof getCuaStatus === "function" &&
+        !getCuaStatus().binaryExists &&
+        typeof canUseWin32DesktopFallback === "function" &&
+        canUseWin32DesktopFallback()
+      ) {
+        try {
+          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${clientTag}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
+          const psArgs = ["-Action", "capture", "-TargetPid", String(args.pid), "-WindowId", String(args.window_id), "-OutPath", outFile];
+          if (args.max_image_dimension > 0) psArgs.push("-MaxDimension", String(args.max_image_dimension));
+          const info = await runWin32DesktopFallback(psArgs, 20000);
+          pruneClientDesktopCaptures(TMP_CAPTURES_DIR, clientTag, 20);
+          recordWindowScale(args.pid, args.window_id, info?.scaleX, info?.scaleY);
+          const content = [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ...info,
+                imagePath: outFile,
+                backend: "win32-fallback",
+                note: "Captured window screenshot via Win32 fallback (cua-driver is not installed so UIA accessibility tree is unavailable)."
+              }, null, 2)
+            }
+          ];
+          try {
+            if (fs.existsSync(outFile)) {
+              content.push({ type: "image", data: fs.readFileSync(outFile).toString("base64"), mimeType: "image/png" });
+            }
+          } catch {}
+          return { content };
+        } catch (err) {
+          return { content: [{ type: "text", text: `[desktop_get_window_state win32 fallback error] ${err?.message || err}` }], isError: true };
+        }
+      }
       return await callCuaTool("get_window_state", args);
     }
   );
@@ -109,17 +268,18 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_get_desktop_state", { max_image_dimension });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
         try {
-          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
+          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${clientTag}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
           const psArgs = ["-Action", "capture", "-OutPath", outFile];
           if (max_image_dimension > 0) psArgs.push("-MaxDimension", String(max_image_dimension));
           const info = await runWin32DesktopFallback(psArgs, 20000);
-          lastWin32DesktopScale = {
+          pruneClientDesktopCaptures(TMP_CAPTURES_DIR, clientTag, 20);
+          setBoundedScale(lastWin32DesktopScales, clientKey, {
             scaleX: Number(info?.scaleX) > 0 ? Number(info.scaleX) : 1,
             scaleY: Number(info?.scaleY) > 0 ? Number(info.scaleY) : 1,
             originX: Number.isFinite(Number(info?.originX)) ? Number(info.originX) : 0,
             originY: Number.isFinite(Number(info?.originY)) ? Number(info.originY) : 0,
             ts: Date.now()
-          };
+          }, 64);
           const content = [
             { type: "text", text: JSON.stringify({ ...info, imagePath: outFile, backend: "win32-fallback" }, null, 2) }
           ];
@@ -180,7 +340,7 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_click", args);
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback() && !args.element_token && args.x !== undefined && args.y !== undefined) {
         try {
-          const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope);
+          const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope, args.pid, args.window_id);
           const psArgs = ["-Action", "click", "-X", String(pt.x), "-Y", String(pt.y)];
           if (args.scope !== "desktop") {
             if (args.pid) psArgs.push("-TargetPid", String(args.pid));
@@ -223,7 +383,7 @@ export function registerDesktopTools(server, ctx) {
             if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
           }
           if (args.x !== undefined && args.y !== undefined) {
-            const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope);
+            const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope, args.pid, args.window_id);
             psArgs.push("-HasPoint", "1", "-X", String(pt.x), "-Y", String(pt.y));
           }
           const res = await runWin32DesktopFallback(psArgs, 15000);
@@ -252,7 +412,8 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_hotkey", { keys, ...rest });
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback() && !rest.element_token) {
         try {
-          const psArgs = ["-Action", "hotkey", "-Keys", keys.map((k) => String(k).trim()).filter(Boolean).join(",")];
+          const cleanKeys = keys.map(normalizeHotkeyToken).filter(Boolean);
+          const psArgs = ["-Action", "hotkey", "-KeysB64", Buffer.from(JSON.stringify(cleanKeys), "utf8").toString("base64")];
           if (rest.scope !== "desktop") {
             if (rest.pid) psArgs.push("-TargetPid", String(rest.pid));
             if (rest.window_id) psArgs.push("-WindowId", String(rest.window_id));
@@ -295,7 +456,7 @@ export function registerDesktopTools(server, ctx) {
             if (args.window_id) psArgs.push("-WindowId", String(args.window_id));
           }
           if (args.x !== undefined && args.y !== undefined) {
-            const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope);
+            const pt = mapDesktopFallbackPoint(args.x, args.y, args.scope, args.pid, args.window_id);
             psArgs.push("-HasPoint", "1", "-X", String(pt.x), "-Y", String(pt.y));
           }
           const res = await runWin32DesktopFallback(psArgs, 15000);
@@ -405,9 +566,12 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_run_steps", { stepCount: args.steps.length, app: args.app, pid: args.pid });
       try {
         const pathKeys = [
-          "screenshot_out_file", "filePath", "file_path", "path",
-          "outputPath", "output_path", "output_dir", "dir",
-          "savePath", "save_path", "launch_path", "file", "files", "cwd"
+          "screenshot_out_file", "filePath", "file_path", "path", "paths",
+          "outputPath", "output_path", "output_dir", "dir", "destination_root",
+          "savePath", "save_path", "launch_path", "file", "files", "cwd",
+          "image_path", "imagePath", "script_path", "scriptPath",
+          "trajectory_path", "trajectoryPath", "app_path", "appPath",
+          "executable", "exe"
         ];
         if (args.observe && typeof args.observe === "object") {
           validateToolPathArgs(args.observe, pathKeys, resolvePathSafe);
@@ -448,8 +612,8 @@ export function registerDesktopTools(server, ctx) {
       audit("desktop_drag", args);
       if (typeof getCuaStatus === "function" && !getCuaStatus().binaryExists && typeof canUseWin32DesktopFallback === "function" && canUseWin32DesktopFallback()) {
         try {
-          const p0 = mapDesktopFallbackPoint(args.from_x, args.from_y, args.scope);
-          const p1 = mapDesktopFallbackPoint(args.to_x, args.to_y, args.scope);
+          const p0 = mapDesktopFallbackPoint(args.from_x, args.from_y, args.scope, args.pid, args.window_id);
+          const p1 = mapDesktopFallbackPoint(args.to_x, args.to_y, args.scope, args.pid, args.window_id);
           const psArgs = [
             "-Action", "drag",
             "-X", String(p0.x),
@@ -523,8 +687,16 @@ export function registerDesktopTools(server, ctx) {
         }
       }
       let tmpPng = null;
+      let captureOrigin = { originX: 0, originY: 0 };
       try {
-        tmpPng = imagePath ? resolveScreenshotOrPathSafe(imagePath) : await captureToTempPng({ pid, window_id });
+        if (imagePath) {
+          tmpPng = resolveScreenshotOrPathSafe(imagePath);
+        } else {
+          const cap = normalizeCaptureResult(await captureToTempPng({ pid, window_id }));
+          tmpPng = cap.file;
+          captureOrigin = { originX: cap.originX, originY: cap.originY };
+          recordFullResCaptureScale(pid, window_id, cap.originX, cap.originY);
+        }
         const scriptPath = path.join(ROOT_DIR, "winrt-ocr.ps1");
         const ocrPs = "& $env:HUB_PS_SCRIPT -ImagePath $env:HUB_OCR_IMG -Query $env:HUB_OCR_QUERY";
         const { stdout } = await execPowershellAsync(
@@ -538,7 +710,9 @@ export function registerDesktopTools(server, ctx) {
         let clicked = null;
         if (click && Array.isArray(parsed.matches) && parsed.matches[matchIndex]) {
           const m = parsed.matches[matchIndex];
-          const clickRes = await clickWithFallback({ pid, window_id, x: m.cx, y: m.cy, delivery_mode });
+          const clickX = (!pid && !window_id) ? (m.cx + captureOrigin.originX) : m.cx;
+          const clickY = (!pid && !window_id) ? (m.cy + captureOrigin.originY) : m.cy;
+          const clickRes = await clickWithFallback({ pid, window_id, x: clickX, y: clickY, delivery_mode });
           clicked = {
             target: m,
             isError: Boolean(clickRes.isError),
@@ -581,8 +755,12 @@ export function registerDesktopTools(server, ctx) {
         return { content: [{ type: "text", text: `Template image not found: ${resolvedTemplate}` }], isError: true };
       }
       let tmpPng = null;
+      let captureOrigin = { originX: 0, originY: 0 };
       try {
-        tmpPng = await captureToTempPng({ pid, window_id });
+        const cap = normalizeCaptureResult(await captureToTempPng({ pid, window_id }));
+        tmpPng = cap.file;
+        captureOrigin = { originX: cap.originX, originY: cap.originY };
+        recordFullResCaptureScale(pid, window_id, cap.originX, cap.originY);
         const scriptPath = path.join(ROOT_DIR, "template-match.ps1");
         const tplPs = "& $env:HUB_PS_SCRIPT -ScreenPath $env:HUB_TPL_SCREEN -TemplatePath $env:HUB_TPL_IMG -Threshold ([double]$env:HUB_TPL_THRESH) -Scales $env:HUB_TPL_SCALES";
         const { stdout } = await execPowershellAsync(
@@ -602,10 +780,12 @@ export function registerDesktopTools(server, ctx) {
         const parsed = JSON.parse(stdout.trim());
         let clicked = null;
         if (click && parsed.found) {
-          const clickRes = await clickWithFallback({ pid, window_id, x: parsed.cx, y: parsed.cy, delivery_mode });
+          const clickX = (!pid && !window_id) ? (parsed.cx + captureOrigin.originX) : parsed.cx;
+          const clickY = (!pid && !window_id) ? (parsed.cy + captureOrigin.originY) : parsed.cy;
+          const clickRes = await clickWithFallback({ pid, window_id, x: clickX, y: clickY, delivery_mode });
           clicked = {
-            x: parsed.cx,
-            y: parsed.cy,
+            x: clickX,
+            y: clickY,
             isError: Boolean(clickRes.isError),
             result: clickRes.content?.map((c) => c.text).filter(Boolean).join(" ") || "ok"
           };
@@ -619,7 +799,9 @@ export function registerDesktopTools(server, ctx) {
           isError: true
         };
       } finally {
-        if (tmpPng) fs.rmSync(tmpPng, { force: true });
+        if (tmpPng) {
+          try { fs.rmSync(tmpPng, { force: true }); } catch {}
+        }
       }
     }
   );
@@ -647,8 +829,18 @@ export function registerDesktopTools(server, ctx) {
     async ({ prompt, imagePath, pid, window_id, model, maxDimension, crop, click, delivery_mode }) => {
       audit("vision_inspect", { imagePath, pid, window_id, model, crop, click, prompt: prompt.slice(0, 120) });
       let tmpPng = null;
+      let captureOrigin = { originX: 0, originY: 0 };
       try {
-        const targetImg = imagePath ? resolveScreenshotOrPathSafe(imagePath) : (tmpPng = await captureToTempPng({ pid, window_id }));
+        let targetImg;
+        if (imagePath) {
+          targetImg = resolveScreenshotOrPathSafe(imagePath);
+        } else {
+          const cap = normalizeCaptureResult(await captureToTempPng({ pid, window_id }));
+          tmpPng = cap.file;
+          targetImg = cap.file;
+          captureOrigin = { originX: cap.originX, originY: cap.originY };
+          recordFullResCaptureScale(pid, window_id, cap.originX, cap.originY);
+        }
         const res = await visionInspectGemini({
           imagePath: targetImg,
           prompt,
@@ -661,13 +853,14 @@ export function registerDesktopTools(server, ctx) {
           fallbackUrl: config.visionFallbackUrl || "",
           fallbackModels: config.visionFallbackModels
         });
-        const coordRegex = /\{\s*"x"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"y"\s*:\s*(-?\d+(?:\.\d+)?)\s*\}/g;
-        const allMatches = [...res.answer.matchAll(coordRegex)];
+        const allMatches = extractNormalizedCoords(res.answer);
         let pixelCoords = null;
         let allPixelCoords;
-        if (allMatches.length > 0 && res.originalSize?.width && res.originalSize?.height) {
-          const w = Math.max(1, Number(res.originalSize.width));
-          const h = Math.max(1, Number(res.originalSize.height));
+        const coordW = Number(res.cropApplied?.width || res.originalSize?.width || 0);
+        const coordH = Number(res.cropApplied?.height || res.originalSize?.height || 0);
+        if (allMatches.length > 0 && coordW > 0 && coordH > 0) {
+          const w = Math.max(1, coordW);
+          const h = Math.max(1, coordH);
           const ox = res.cropApplied ? Number(res.cropApplied.x) : 0;
           const oy = res.cropApplied ? Number(res.cropApplied.y) : 0;
           const toPixel = (nx, ny) => ({
@@ -675,8 +868,8 @@ export function registerDesktopTools(server, ctx) {
             y: oy + Math.max(0, Math.min(h - 1, Math.round((Number(ny) * h) / 1000)))
           });
           const converted = allMatches.map((m) => ({
-            normalized: { x: Number(m[1]), y: Number(m[2]) },
-            ...toPixel(m[1], m[2])
+            normalized: { x: m.x, y: m.y },
+            ...toPixel(m.x, m.y)
           }));
           pixelCoords = { x: converted[0].x, y: converted[0].y };
           if (converted.length > 1) {
@@ -685,10 +878,12 @@ export function registerDesktopTools(server, ctx) {
         }
         let clicked = null;
         if (click && !imagePath && pixelCoords) {
-          const clickRes = await clickWithFallback({ pid, window_id, x: pixelCoords.x, y: pixelCoords.y, delivery_mode });
+          const clickX = (!pid && !window_id) ? (pixelCoords.x + captureOrigin.originX) : pixelCoords.x;
+          const clickY = (!pid && !window_id) ? (pixelCoords.y + captureOrigin.originY) : pixelCoords.y;
+          const clickRes = await clickWithFallback({ pid, window_id, x: clickX, y: clickY, delivery_mode });
           clicked = {
-            x: pixelCoords.x,
-            y: pixelCoords.y,
+            x: clickX,
+            y: clickY,
             isError: Boolean(clickRes.isError),
             result: clickRes.content?.map((c) => c.text).filter(Boolean).join(" ") || "ok"
           };
@@ -698,7 +893,9 @@ export function registerDesktopTools(server, ctx) {
       } catch (err) {
         return { content: [{ type: "text", text: `[vision_inspect error] ${err?.message || err}` }], isError: true };
       } finally {
-        if (tmpPng) fs.rmSync(tmpPng, { force: true });
+        if (tmpPng) {
+          try { fs.rmSync(tmpPng, { force: true }); } catch {}
+        }
       }
     }
   );

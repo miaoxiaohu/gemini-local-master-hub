@@ -6,7 +6,8 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
 
 ## [2.12.0] - 2026-12-20
 
-### Mission Control Visual Analytics: Light/Dark Theme Toggle, Client Remarks & Bar Charts (`69/69` Tests)
+### Mission Control Visual Analytics: Light/Dark Theme Toggle, Client Remarks & Bar Charts (`87/87` Tests · Merged Upstream v2.11.2)
+- **Upstream Merge (`441777523/gemini-local-master-hub` `v2.11.2`)**: Integrated the cross-agent deep audit & performance release (sensitive delete/symlink/browser-profile guards, balanced `allowedRoots` isolation, Nonce CSP + Origin/CSRF hardening, persistent NDJSON Win32 desktop worker ~9ms warm latency, DevTools/terminal/vision/OpenAPI fixes — `86/86` tests) while preserving all local Mission Control analytics changes.
 - **Mission Control Console (`hub/admin-console.mjs`)**:
   - Added a one-click **light/dark theme toggle** (`#themeBtn`) persisted in `localStorage` (`hub_studio_theme`), with full light-theme CSS overrides for cards, tags, banners, modals, and action buttons plus bilingual (zh/en) labels.
   - Added **client remarks (notes)**: new `POST /api/clients/note` endpoint with strict `clientId` validation (`1–64` chars, allowed charset), single-line note sanitization (max 120 chars; empty deletes), config persistence via `clientNotes`, an audit/live event hook, a note modal (save / clear / cancel / Esc / Enter) and per-client remark badges + "备注 / 已备注" actions in the "Who Is In Control" cards.
@@ -15,7 +16,23 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
   - Extended `computeToolMetrics()` with per-client aggregation (`clients`: calls, ok/error/blocked counts, avgMs; normalizes `client:` / `oauth:` principals and maps `legacy:secretPath` → `legacy`, empty → `local`) and time-bucketed `timeline` series (up to 12 buckets, date-aware labels for >24h spans, single-bucket for identical timestamps).
 - **Live Snapshot & Events (`hub/server.mjs`)**:
   - `getLiveSnapshot()` now includes `clientNotes` (and note-only clients), exposes the `legacy` pseudo-client whenever auth mode is not `oauth2`, and attaches `note` to each client; `onClientNoteUpdated` logs `client_note_updated` audit and emits the SSE live event.
-- **Tests (`tests/hub.test.mjs`)**: Added admin console coverage (theme button, note modal, chart containers, note API validation/set/clear round-trip) and extended metrics assertions for per-client stats and timeline buckets — `69/69` passing.
+- **Tests (`tests/hub.test.mjs`)**: Added admin console coverage (theme button, note modal, chart containers, note API validation/set/clear round-trip) and extended metrics assertions for per-client stats and timeline buckets — `87/87` passing (86 from merged upstream `v2.11.2` + 1 new admin-console test, plus extended metrics assertions).
+
+---
+
+## [2.11.2] - 2026-12-19
+
+### Cross-Agent Deep Audit & Performance Hardening: Persistent Win32 Worker, Sensitive Delete/Symlink Guards, DevTools Tab Isolation & 86/86 Tests
+- **Security & Sandbox Hardening (`hub/security-core.mjs`, `hub/local-tools.mjs`, `hub/server.mjs`, `hub/tools/system-tools.mjs`, `hub/admin-console.mjs`, `hub/oauth2.mjs`)**:
+  - Closed 3 `fs_manage(delete)` & `checkContainsSensitivePath` gaps: recursive descendant `resolvePathSafe` + nested symlink checks on directory deletes (both trash and permanent), explicit browser credential/profile directory guards (`Chrome/Edge/Brave/Chromium/Vivaldi User Data`, `Firefox Profiles`), and `fs.realpathSync` resolution in `checkContainsSensitivePath` to defeat Junction/symlink bypasses.
+  - Balanced built-in home-dir isolation (`hasRestrictedClientRoots`): enforced `allowedRoots` for OAuth 2.1 clients, named `clientPaths` sub-clients, `mcp_hub(action="scan")` (opt-in `allowBuiltInMcpScan`), and optional `strictBuiltInPaths: true` while keeping owner main-entry `local_memory`, conversation recall, and skill reading ergonomic.
+  - Fixed Secret Shield false positives on template variables (e.g. `/mcp-$secretHex`) and restored clean `scripts/setup.ps1`; upgraded Admin Console CSP to per-request cryptographic nonces (zero inline `onclick` / `unsafe-inline` scripts), strict `Origin` + `HttpOnly; SameSite=Strict` CSRF cookie, strict `/api/policy` validation, and accurate global `enabledToolGroups` inheritance rendering; wired `GET /oauth/authorize` to emit `oauth_authorize_page` desktop notifications.
+- **Win32 Desktop Performance & Coordinate Accuracy (`hub/win32-desktop.ps1`, `hub/tools/desktop-tools.mjs`, `hub/server.mjs`)**:
+  - Added persistent NDJSON Win32 desktop worker (`-Action worker`, warm latency ~9ms vs ~1.4s one-shot) with serialized queue and automatic fallback.
+  - Fixed Win32 fallback coordinate scaling after 1:1 OCR/template/vision captures (resets desktop scale to `1:1` to eliminate 1.5× double-scaling), added per-window scale tracking for `desktop_get_window_state`, and preserved Space (`" "`) keys in `desktop_hotkey`.
+- **Browser DevTools, Terminal, Vision, OpenAPI, Pipeline & `ask-gemini-mcp` Reliability (`hub/devtools-bridge.mjs`, `hub/lib/terminal-sessions.mjs`, `hub/lib/vision.mjs`, `hub/tools/pipeline-tools.mjs`, `hub/ask-gemini-mcp.mjs`, `scripts/verify.mjs`)**:
+  - Hardened `devtools-bridge.mjs`: auto-binds initial default tab ownership on first page-scoped call, detects legacy `chrome-devtools-mcp < 1.0` to avoid `--no-page-id-routing` crashes (plus `pageIdx` compatibility), and bumps `connectGeneration` in `closeDevtoolsBridge()`.
+  - Fixed `read_file` & `read_conversation_transcript` `maxOutputChars` default (`32000`) and accurate truncated line headers (`next startLine=`) so pagination never drops lines; fixed `terminal_session` pagination redaction boundary & `list` `unreadChars` (`pendingRedacted.length`); normalized array `message.content` in `vision_inspect` fallback gateways; fixed `/openapi.json` non-loopback `https://` default + `ngrok.dev` + `oauthAllowedPublicHosts`; fixed `summarizeToolHandoff` field names (`projectDir`, `workspaceDir`, `destPath`), `uncaughtException` `taskProcesses` cleanup, `ask-gemini-mcp` host normalization (`0.0.0.0`/`::`/`::1`) & `core` tool-group health check, and `npm pack` `README.md`/`LICENSE` packaging.
 
 ---
 

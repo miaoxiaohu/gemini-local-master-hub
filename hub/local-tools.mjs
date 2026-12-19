@@ -8,6 +8,7 @@ import {
   execPowershellAsync,
   formatLocalDate,
   formatLocalTimestamp,
+  stripPowershellClixml,
   buildPowershellInvocation,
   configureEditBackupDir,
   getEditBackupDir,
@@ -25,7 +26,7 @@ export {
 } from "./lib/exec-utils.mjs";
 export { detectProxyUrl, visionInspectGemini } from "./lib/vision.mjs";
 import { localMemorySafe } from "./lib/storage-memory.mjs";
-import { checkSensitivePath, checkContainsSensitivePath } from "./security-core.mjs";
+import { checkSensitivePath, checkContainsSensitivePath, compileSensitivePathMatcher } from "./security-core.mjs";
 export {
   createCheckpointStore,
   notifyDesktop,
@@ -46,11 +47,16 @@ export {
 };
 
 function decodeUtf8StrictOrThrow(filePath, buf) {
-  const enc = detectFileEncoding(filePath);
-  if (enc === "binary" || enc === "utf16le-bom" || enc === "utf16be-bom" || enc === "utf16le" || enc === "non-utf8-text") {
-    throw new Error(
-      `Refusing to edit non-UTF-8 file (${enc}): "${filePath}". Converting or editing it as UTF-8 would corrupt non-ASCII characters (e.g. GBK/UTF-16). Convert to UTF-8 explicitly or use a dedicated encoding-aware script.`
-    );
+  if (buf.length >= 2) {
+    if (buf[0] === 0xff && buf[1] === 0xfe) {
+      throw new Error(`Refusing to edit non-UTF-8 file (utf16le-bom): "${filePath}". Convert to UTF-8 explicitly or use a dedicated encoding-aware script.`);
+    }
+    if (buf[0] === 0xfe && buf[1] === 0xff) {
+      throw new Error(`Refusing to edit non-UTF-8 file (utf16be-bom): "${filePath}". Convert to UTF-8 explicitly or use a dedicated encoding-aware script.`);
+    }
+  }
+  if (buf.includes(0)) {
+    throw new Error(`Refusing to edit non-UTF-8 file (binary): "${filePath}". Converting or editing it as UTF-8 would corrupt binary or UTF-16 contents.`);
   }
   const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
   const payload = hasBom ? buf.subarray(3) : buf;
@@ -167,12 +173,12 @@ function execManagedProcess(exe, args, { cwd, env, timeoutMs = 45000, maxOutputB
       if (typeof timer.unref === "function") timer.unref();
     }
 
-    child.stdout.on("data", (c) => {
-      stdout += c.toString("utf8");
+    child.stdout.setEncoding("utf8").on("data", (c) => {
+      stdout += c;
       if (stdout.length > maxOutputBytes) stdout = stdout.slice(-maxOutputBytes);
     });
-    child.stderr.on("data", (c) => {
-      stderr += c.toString("utf8");
+    child.stderr.setEncoding("utf8").on("data", (c) => {
+      stderr += c;
       if (stderr.length > maxOutputBytes) stderr = stderr.slice(-maxOutputBytes);
     });
     child.on("error", (err) => done(err, 1));
@@ -215,12 +221,21 @@ function applyIndentationShift(replacementText, fileFirstLine, targetFirstLine) 
   const lines = replacementText.split("\n");
   if (fileIndent.startsWith(targetIndent)) {
     const delta = fileIndent.slice(targetIndent.length);
-    return lines.map((line) => (line.trim() ? delta + line : line)).join("\n");
+    return lines.map((line) => {
+      if (!line.trim()) return line;
+      if (targetIndent && line.startsWith(targetIndent)) {
+        return fileIndent + line.slice(targetIndent.length);
+      }
+      return delta + line;
+    }).join("\n");
   }
   if (targetIndent.startsWith(fileIndent)) {
     const drop = targetIndent.slice(fileIndent.length);
     return lines.map((line) => {
       if (!line.trim()) return line;
+      if (line.startsWith(targetIndent)) {
+        return fileIndent + line.slice(targetIndent.length);
+      }
       return line.startsWith(drop) ? line.slice(drop.length) : line;
     }).join("\n");
   }
@@ -283,8 +298,8 @@ export function editFileSafe({ filePath, target, replacement, replaceAll = false
 
   // Normalize to LF for matching so callers never trip over CRLF vs LF
   const normRaw = raw.replace(/\r\n/g, "\n");
-  const normTarget = target.replace(/\r\n/g, "\n");
-  const normReplacement = replacement.replace(/\r\n/g, "\n");
+  const normTarget = String(target ?? "").replace(/\r\n/g, "\n");
+  const normReplacement = String(replacement ?? "").replace(/\r\n/g, "\n");
 
   if (!normTarget) throw new Error("target must be a non-empty string.");
 
@@ -313,9 +328,10 @@ export function editFileSafe({ filePath, target, replacement, replaceAll = false
           fz.rawLines[startIdx + refIdx] || "",
           fz.targetLines[refIdx] || ""
         );
+        const repLines = shiftedRep === "" ? [] : shiftedRep.split("\n");
         const updatedLines = [
           ...fz.rawLines.slice(0, startIdx),
-          ...shiftedRep.split("\n"),
+          ...repLines,
           ...fz.rawLines.slice(startIdx + fz.targetLines.length)
         ];
         nextNorm = updatedLines.join("\n");
@@ -389,14 +405,39 @@ function normalizeGlobPattern(pattern) {
   return s || "*";
 }
 
-// Simple wildcard (* and ?) matcher (collapses consecutive * to prevent ReDoS)
+// Linear-time O(N*M) wildcard (* and ?) matcher — zero regex backtracking (immune to ReDoS)
 function globToRegex(pattern) {
-  const norm = normalizeGlobPattern(pattern).replace(/\*+/g, "*");
+  const norm = normalizeGlobPattern(pattern).replace(/\*+/g, "*").toLowerCase();
   if (norm.length > 200) {
     throw new Error(`Unsafe glob pattern rejected: length ${norm.length} exceeds limit (200).`);
   }
-  const esc = norm.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${esc}$`, "i");
+  return {
+    test(input) {
+      const s = String(input || "").toLowerCase();
+      let si = 0;
+      let pi = 0;
+      let starIdx = -1;
+      let matchIdx = 0;
+      while (si < s.length) {
+        if (pi < norm.length && (norm[pi] === "?" || norm[pi] === s[si])) {
+          si++;
+          pi++;
+        } else if (pi < norm.length && norm[pi] === "*") {
+          starIdx = pi;
+          matchIdx = si;
+          pi++;
+        } else if (starIdx !== -1) {
+          pi = starIdx + 1;
+          matchIdx++;
+          si = matchIdx;
+        } else {
+          return false;
+        }
+      }
+      while (pi < norm.length && norm[pi] === "*") pi++;
+      return pi === norm.length;
+    }
+  };
 }
 
 // 2. Pure Node recursive find_files
@@ -404,9 +445,10 @@ export function findFilesSafe({ rootDir, pattern = "*", maxResults = 100, exclud
   if (!fs.existsSync(rootDir)) {
     throw new Error(`Directory not found: ${rootDir}`);
   }
+  const compiledSens = typeof isSensitivePath === "function" ? null : compileSensitivePathMatcher();
   const sensitiveCheck = typeof isSensitivePath === "function"
     ? isSensitivePath
-    : (p) => checkSensitivePath(p).blocked;
+    : (p) => compiledSens(p).blocked;
   const excludes = new Set([...DEFAULT_EXCLUDES, ...excludeDirs.map((d) => d.toLowerCase())]);
   const re = globToRegex(pattern);
   const results = [];
@@ -479,9 +521,10 @@ export function grepSearchSafe({
   if (!fs.existsSync(rootDir)) {
     throw new Error(`Directory not found: ${rootDir}`);
   }
+  const compiledSens = typeof isSensitivePath === "function" ? null : compileSensitivePathMatcher();
   const sensitiveCheck = typeof isSensitivePath === "function"
     ? isSensitivePath
-    : (p) => checkSensitivePath(p).blocked;
+    : (p) => compiledSens(p).blocked;
   if (typeof query !== "string" || query.length === 0) {
     throw new Error("query must be a non-empty string.");
   }
@@ -657,11 +700,16 @@ export function codeOutlineSafe(filePath, { maxItems = 200, maxChars = 12000 } =
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {
         const keys = Object.keys(obj);
         if (keys.length > maxItems) hitMaxItems = true;
+        // Single-pass top-level key-to-line lookup to avoid O(keys * lines) scans
+        const keyLineMap = new Map();
+        for (let i = 0; i < lines.length; i++) {
+          const m = lines[i].match(/^\s{0,4}"([^"\\]+)"\s*:/);
+          if (m && !keyLineMap.has(m[1])) keyLineMap.set(m[1], i + 1);
+        }
         for (const key of keys.slice(0, maxItems)) {
           const val = obj[key];
           const kind = Array.isArray(val) ? `array(${val.length})` : (val === null ? "null" : typeof val);
-          const idx = lines.findIndex((l) => l.includes(`"${key}"`));
-          items.push({ line: idx >= 0 ? idx + 1 : 1, kind: "key", text: `${key}: ${kind}` });
+          items.push({ line: keyLineMap.get(key) || 1, kind: "key", text: `${key}: ${kind}` });
         }
       }
     } catch {}
@@ -684,14 +732,16 @@ export function codeOutlineSafe(filePath, { maxItems = 200, maxChars = 12000 } =
       { kind: "def", re: /^\s*(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/ },
       { kind: "func", re: /^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_][\w]*)\s*\(/ },
       { kind: "const_fn", re: /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/ },
-      { kind: "method", re: /^\s*(?:public|private|protected|static|async|override|readonly|\s){0,3}(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^={]+)?\s*\{/ },
+      { kind: "method", re: /^\s*(?:(?:public|private|protected|static|async|override|readonly)\s+){0,4}(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^)]{0,240}\)\s*(?::\s*[^={}\r\n]{1,120})?\s*\{/ },
       { kind: "ps_fn", re: /^\s*function\s+([A-Za-z_-][\w-]*)/i },
       { kind: "mcp_tool", re: /^\s*server\.tool\(\s*["']([^"']+)["']/ }
     ];
     const skipNames = new Set(["if", "for", "while", "switch", "catch", "constructor", "return", "else", "try"]);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (!line.trim() || line.trim().startsWith("//") || line.trim().startsWith("*")) continue;
+      if (line.length > 1500) continue;
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
       for (const p of patterns) {
         const m = line.match(p.re);
         if (m) {
@@ -753,7 +803,7 @@ export function batchReadSafe(items, resolvePathSafe, { maxTotalChars = 16000 } 
       for (let b = 0; b < probeLen; b++) {
         if (rawBuf[b] === 0) throw new Error("Binary file skipped in batch_read; use system_inspect(file_stat) or vision_inspect.");
       }
-      const lines = rawBuf.length === 0 ? [] : rawBuf.toString("utf8").split(/\r?\n/);
+      const lines = rawBuf.length === 0 ? [] : rawBuf.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
       if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
       if (lines.length === 0) {
         if (startLine > 1) {
@@ -869,9 +919,13 @@ export function batchEditSafe(edits, resolvePathSafe, { dryRun = false } = {}) {
     }
     const resolved = resolvePathSafe(e.filePath);
     let stateKey = resolved;
-    if (isCaseInsensitive) {
-      try { stateKey = (fs.realpathSync?.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved)).toLowerCase(); }
-      catch { stateKey = resolved.toLowerCase(); }
+    try {
+      const real = (process.platform === "win32" && typeof fs.realpathSync?.native === "function")
+        ? fs.realpathSync.native(resolved)
+        : fs.realpathSync(resolved);
+      stateKey = isCaseInsensitive ? real.toLowerCase() : real;
+    } catch {
+      stateKey = isCaseInsensitive ? resolved.toLowerCase() : resolved;
     }
     if (!fileStates.has(stateKey)) {
       const rawBuf = fs.readFileSync(resolved);
@@ -906,9 +960,10 @@ export function batchEditSafe(edits, resolvePathSafe, { dryRun = false } = {}) {
             fz.rawLines[startIdx + refIdx] || "",
             fz.targetLines[refIdx] || ""
           );
+          const repLines = shiftedRep === "" ? [] : shiftedRep.split("\n");
           st.norm = [
             ...fz.rawLines.slice(0, startIdx),
-            ...shiftedRep.split("\n"),
+            ...repLines,
             ...fz.rawLines.slice(startIdx + fz.targetLines.length)
           ].join("\n");
           matchMode = "fuzzy-whitespace";
@@ -1154,25 +1209,72 @@ export function fsManageSafe({
     return { ok: true, action, path: src };
   }
 
-  if (!fs.existsSync(src)) {
+  let srcLstat = null;
+  try {
+    srcLstat = fs.lstatSync(src);
+  } catch {
     throw new Error(`Source not found: ${src}`);
   }
 
+  const checkSensitiveParent = (dir) => (
+    typeof assertNotSensitiveParent === "function"
+      ? assertNotSensitiveParent(dir)
+      : checkContainsSensitivePath(dir)
+  );
+
   if (action === "delete" || action === "copy" || action === "move") {
-    const parentHit = typeof assertNotSensitiveParent === "function"
-      ? assertNotSensitiveParent(src)
-      : checkContainsSensitivePath(src);
+    const parentHit = checkSensitiveParent(src);
     if (parentHit && parentHit.blocked) {
       throw new Error(`Access denied (SensitivePathGuard): ${parentHit.reason}`);
     }
   }
 
+  const verifyDirectoryTreeSafe = (rootSrc, rootDst, opName) => {
+    let rootLstat;
+    try { rootLstat = fs.lstatSync(rootSrc); } catch { return; }
+    if (!rootLstat.isDirectory()) return;
+    const MAX_VERIFY_ENTRIES = 50000;
+    const stack = [[rootSrc, rootDst]];
+    let visited = 0;
+    while (stack.length > 0) {
+      const [curSrc, curDst] = stack.pop();
+      const entries = fs.readdirSync(curSrc, { withFileTypes: true });
+      for (const e of entries) {
+        visited++;
+        if (visited > MAX_VERIFY_ENTRIES) {
+          throw new Error(`Refusing recursive ${opName}: directory exceeds ${MAX_VERIFY_ENTRIES}-entry security verification limit.`);
+        }
+        const childSrc = path.join(curSrc, e.name);
+        resolvePathSafe(childSrc);
+        if (e.isSymbolicLink() || e.isDirectory()) {
+          const childParentHit = checkSensitiveParent(childSrc);
+          if (childParentHit && childParentHit.blocked) {
+            throw new Error(`Access denied (SensitivePathGuard): ${childParentHit.reason}`);
+          }
+        }
+        let childDst = null;
+        if (curDst) {
+          childDst = path.join(curDst, e.name);
+          resolvePathSafe(childDst);
+        }
+        if (!e.isSymbolicLink() && e.isDirectory()) {
+          stack.push([childSrc, childDst]);
+        }
+      }
+    }
+  };
+
   if (action === "delete") {
+    verifyDirectoryTreeSafe(src, null, "delete");
     if (backupOnDelete && trashDir) {
       const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
       const normCmp = (p) => (isCaseInsensitive ? p.toLowerCase() : p);
-      const normSrc = normCmp(path.resolve(src));
-      const normTrash = normCmp(path.resolve(trashDir));
+      let realSrc = path.resolve(src);
+      let realTrash = path.resolve(trashDir);
+      try { if (!srcLstat.isSymbolicLink()) realSrc = fs.realpathSync(src); } catch {}
+      try { if (fs.existsSync(trashDir)) realTrash = fs.realpathSync(trashDir); } catch {}
+      const normSrc = normCmp(realSrc);
+      const normTrash = normCmp(realTrash);
       const normSrcWithSep = normSrc.endsWith(path.sep) ? normSrc : normSrc + path.sep;
       if (normTrash === normSrc || normTrash.startsWith(normSrcWithSep)) {
         throw new Error(`Refusing to backup-delete a directory containing trashDir (${trashDir}).`);
@@ -1184,8 +1286,13 @@ export function fsManageSafe({
         fs.renameSync(src, trashTarget);
       } catch (err) {
         if (err?.code === "EXDEV") {
-          fs.cpSync(src, trashTarget, { recursive: true });
-          fs.rmSync(src, { recursive: true, force: true });
+          try {
+            fs.cpSync(src, trashTarget, { recursive: true });
+            fs.rmSync(src, { recursive: true, force: true });
+          } catch (cpErr) {
+            try { fs.rmSync(trashTarget, { recursive: true, force: true }); } catch {}
+            throw cpErr;
+          }
         } else {
           throw err;
         }
@@ -1204,10 +1311,18 @@ export function fsManageSafe({
     throw new Error(`destPath is required for action='${action}'`);
   }
   const dst = resolvePathSafe(destPath);
+  const dstParentHit = checkSensitiveParent(dst);
+  if (dstParentHit && dstParentHit.blocked) {
+    throw new Error(`Access denied (SensitivePathGuard): ${dstParentHit.reason}`);
+  }
+  // If copying/moving a directory, verify no descendant resolves to a sensitive path or escapes via symlink (fail-closed)
+  verifyDirectoryTreeSafe(src, dst, action);
   const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const samePathExact = src === dst;
   let samePathFolded = isCaseInsensitive ? src.toLowerCase() === dst.toLowerCase() : samePathExact;
-  if (!samePathFolded && fs.existsSync(dst)) {
+  let dstExists = false;
+  try { fs.lstatSync(dst); dstExists = true; } catch {}
+  if (!samePathFolded && dstExists) {
     try {
       const sStat = fs.statSync(src);
       const dStat = fs.statSync(dst);
@@ -1220,13 +1335,20 @@ export function fsManageSafe({
   if (samePathExact) {
     return { ok: true, action, source: src, destination: dst, noop: true };
   }
-  const normSrcForNest = isCaseInsensitive ? path.resolve(src).toLowerCase() : path.resolve(src);
-  const normDstForNest = isCaseInsensitive ? path.resolve(dst).toLowerCase() : path.resolve(dst);
+  let realSrcForNest = path.resolve(src);
+  let realDstForNest = path.resolve(dst);
+  try { if (!srcLstat.isSymbolicLink()) realSrcForNest = fs.realpathSync(src); } catch {}
+  try {
+    if (dstExists) realDstForNest = fs.realpathSync(dst);
+    else if (fs.existsSync(path.dirname(dst))) realDstForNest = path.join(fs.realpathSync(path.dirname(dst)), path.basename(dst));
+  } catch {}
+  const normSrcForNest = isCaseInsensitive ? realSrcForNest.toLowerCase() : realSrcForNest;
+  const normDstForNest = isCaseInsensitive ? realDstForNest.toLowerCase() : realDstForNest;
   const normSrcPrefix = normSrcForNest.endsWith(path.sep) ? normSrcForNest : normSrcForNest + path.sep;
   if (normDstForNest.startsWith(normSrcPrefix)) {
     throw new Error(`Cannot ${action} a directory into its own subdirectory: ${src} -> ${dst}`);
   }
-  if (!samePathFolded && fs.existsSync(dst) && !overwrite) {
+  if (!samePathFolded && dstExists && !overwrite) {
     throw new Error(`Destination already exists (set overwrite=true to replace): ${dst}`);
   }
   fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -1241,16 +1363,22 @@ export function fsManageSafe({
 
   if (action === "move") {
     let backupDst = null;
-    if (!samePathFolded && fs.existsSync(dst) && overwrite) {
-      backupDst = `${dst}.hub_move_bak_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-      fs.renameSync(dst, backupDst);
-    }
+    let stageDst = null;
     try {
+      if (!samePathFolded && dstExists && overwrite) {
+        verifyDirectoryTreeSafe(dst, null, "delete");
+        backupDst = `${dst}.hub_move_bak_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+        fs.renameSync(dst, backupDst);
+      }
       try {
         fs.renameSync(src, dst);
       } catch (err) {
         if (err?.code === "EXDEV") {
-          fs.cpSync(src, dst, { recursive: true, force: true });
+          // Stage copy onto destination device first so a midway EXDEV copy error never leaves dst corrupted
+          stageDst = `${dst}.hub_move_stage_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+          fs.cpSync(src, stageDst, { recursive: true, force: true });
+          fs.renameSync(stageDst, dst);
+          stageDst = null;
           fs.rmSync(src, { recursive: true, force: true });
         } else {
           throw err;
@@ -1260,8 +1388,14 @@ export function fsManageSafe({
         try { fs.rmSync(backupDst, { recursive: true, force: true }); } catch {}
       }
     } catch (moveErr) {
-      if (backupDst && fs.existsSync(backupDst) && !fs.existsSync(dst)) {
-        try { fs.renameSync(backupDst, dst); } catch {}
+      if (stageDst) {
+        try { fs.rmSync(stageDst, { recursive: true, force: true }); } catch {}
+      }
+      if (backupDst && fs.existsSync(backupDst)) {
+        try {
+          if (fs.existsSync(dst)) fs.rmSync(dst, { recursive: true, force: true });
+          fs.renameSync(backupDst, dst);
+        } catch {}
       }
       throw moveErr;
     }
@@ -1291,16 +1425,29 @@ export async function runProjectDiagnostics({ projectDir, kind = "auto", timeout
     if (isWin) {
       const binToRun = fs.existsSync(localBin) ? localBin : "npx";
       const argsToRun = fs.existsSync(localBin) ? toolArgs : ["--no-install", toolName, ...toolArgs];
-      const psScript = "$a = @(); if ($env:HUB_DIAG_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_DIAG_ARGS_JSON) }; & $env:HUB_DIAG_BIN @a";
+      const psScript = [
+        "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+        "$ProgressPreference = 'SilentlyContinue'",
+        "$a = @(); if ($env:HUB_DIAG_ARGS_JSON) { $a = @(ConvertFrom-Json $env:HUB_DIAG_ARGS_JSON) }",
+        "& $env:HUB_DIAG_BIN @a",
+        "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"
+      ].join("\r\n");
       const enc = Buffer.from(psScript, "utf16le").toString("base64");
-      return await execPowershellAsync(
-        ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-        {
-          cwd: projectDir,
-          timeout: timeoutMs,
-          env: { ...process.env, HUB_DIAG_BIN: binToRun, HUB_DIAG_ARGS_JSON: JSON.stringify(argsToRun) }
-        }
-      );
+      try {
+        const r = await execManagedProcess(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", enc],
+          {
+            cwd: projectDir,
+            timeoutMs,
+            env: { ...process.env, HUB_DIAG_BIN: binToRun, HUB_DIAG_ARGS_JSON: JSON.stringify(argsToRun) }
+          }
+        );
+        return { stdout: r.stdout, stderr: stripPowershellClixml(r.stderr) };
+      } catch (err) {
+        err.stderr = stripPowershellClixml(err.stderr || "");
+        throw err;
+      }
     }
     if (fs.existsSync(localBin)) {
       return await execManagedProcess(localBin, toolArgs, { cwd: projectDir, timeoutMs });
@@ -1348,19 +1495,28 @@ export async function runProjectDiagnostics({ projectDir, kind = "auto", timeout
     const jsFiles = found.files.filter((f) => /\.(m?js|cjs)$/i.test(f)).slice(0, 80);
     const errors = [];
     const deadline = Date.now() + Math.max(5000, timeoutMs);
-    for (const rel of jsFiles) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 500) {
-        errors.push({ file: rel, error: `Diagnostics timeout exceeded (${timeoutMs}ms)` });
-        break;
+    let cursor = 0;
+    let timedOutAll = false;
+    const workerCount = Math.min(6, Math.max(1, jsFiles.length));
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (!timedOutAll) {
+        const idx = cursor++;
+        if (idx >= jsFiles.length) break;
+        const rel = jsFiles[idx];
+        const remaining = deadline - Date.now();
+        if (remaining <= 500) {
+          timedOutAll = true;
+          errors.push({ file: rel, error: `Diagnostics timeout exceeded (${timeoutMs}ms)` });
+          break;
+        }
+        const abs = path.join(projectDir, rel);
+        try {
+          await execFileAsync(process.execPath, ["--check", abs], { cwd: projectDir, timeout: Math.min(10000, remaining) });
+        } catch (err) {
+          errors.push({ file: rel, error: (err.stderr || err.message || "").trim().slice(0, 400) });
+        }
       }
-      const abs = path.join(projectDir, rel);
-      try {
-        await execFileAsync(process.execPath, ["--check", abs], { cwd: projectDir, timeout: Math.min(10000, remaining) });
-      } catch (err) {
-        errors.push({ file: rel, error: (err.stderr || err.message || "").trim().slice(0, 400) });
-      }
-    }
+    }));
     return {
       ok: errors.length === 0,
       kind: "node_syntax",
@@ -1526,7 +1682,7 @@ export function buildShellInvocation(command, { tmpDir, prefix = "hub_sh" } = {}
   const dir = tmpDir || os.tmpdir();
   fs.mkdirSync(dir, { recursive: true });
   const tmpFile = path.join(dir, `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.sh`);
-  fs.writeFileSync(tmpFile, cmdStr, "utf8");
+  fs.writeFileSync(tmpFile, cmdStr, { encoding: "utf8", mode: 0o600 });
   return {
     exe: shellExe,
     args: [tmpFile],
@@ -1543,7 +1699,7 @@ export function prepareTempScriptFile({ runtime, code, esm = false, tmpDir }) {
   fs.mkdirSync(dir, { recursive: true });
   const ext = runtime === "python" ? ".py" : (esm ? ".mjs" : ".cjs");
   const filePath = path.join(dir, `hub_script_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`);
-  fs.writeFileSync(filePath, String(code || ""), "utf8");
+  fs.writeFileSync(filePath, String(code || ""), { encoding: "utf8", mode: 0o600 });
   return {
     filePath,
     cleanup: () => {
@@ -1717,10 +1873,11 @@ export function resolveRipgrepPath(configured = "") {
 
 export function grepSearchRipgrep({ rgPath, rootDir, query, isRegex = false, caseSensitive = false, fileGlob = "*", maxResults = 80, excludeDirs = [], filesOnly = false, maxScanMs = 15000, isSensitivePath = null }) {
   if (!rgPath || !fs.existsSync(rootDir)) return null;
+  const compiledSens = typeof isSensitivePath === "function" ? null : compileSensitivePathMatcher();
   const sensitiveCheck = typeof isSensitivePath === "function"
     ? isSensitivePath
-    : (p) => checkSensitivePath(p).blocked;
-  const args = ["--no-heading", "--color", "never", "--no-ignore", "--encoding", "auto", "--max-filesize", "2M", "--max-columns", "400", "--max-columns-preview"];
+    : (p) => compiledSens(p).blocked;
+  const args = ["--no-heading", "--color", "never", "--hidden", "--no-ignore", "--null", "--encoding", "auto", "--max-filesize", "2M", "--max-columns", "400", "--max-columns-preview"];
   if (!caseSensitive) args.push("-i");
   if (!isRegex) args.push("-F");
   if (filesOnly) args.push("-l");
@@ -1736,24 +1893,32 @@ export function grepSearchRipgrep({ rgPath, rootDir, query, isRegex = false, cas
   args.push("-e", query, "--", ".");
   const r = spawnSync(rgPath, args, { cwd: rootDir, encoding: "utf8", windowsHide: true, timeout: maxScanMs, maxBuffer: 16 * 1024 * 1024 });
   if (r.error || (r.status !== 0 && r.status !== 1)) return null;
-  const lines = (r.stdout || "").split(/\r?\n/).filter(Boolean);
   const normRel = (p) => p.replace(/^\.[\\/]/, "").replace(/\\/g, "/");
   const matches = [];
   let hitMax = false;
-  for (const line of lines) {
-    if (filesOnly) {
-      const rel = normRel(line);
+  if (filesOnly) {
+    const rawPaths = (r.stdout || "").split("\0").filter(Boolean);
+    for (const rawPath of rawPaths) {
+      const rel = normRel(rawPath);
       if (sensitiveCheck(path.resolve(rootDir, rel))) continue;
       if (matches.length >= maxResults) { hitMax = true; break; }
       matches.push(rel);
-      continue;
     }
-    const m = line.match(/^(.*?):(\d+):(.*)$/);
-    if (!m) continue;
-    const rel = normRel(m[1]);
-    if (sensitiveCheck(path.resolve(rootDir, rel))) continue;
-    if (matches.length >= maxResults) { hitMax = true; break; }
-    matches.push(`${rel}:${m[2]}: ${m[3].trim().slice(0, 220)}`);
+  } else {
+    const lines = (r.stdout || "").split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      const nulIdx = line.indexOf("\0");
+      if (nulIdx <= 0) continue;
+      const rel = normRel(line.slice(0, nulIdx));
+      const rest = line.slice(nulIdx + 1);
+      const colonIdx = rest.indexOf(":");
+      if (colonIdx <= 0) continue;
+      const lineNo = rest.slice(0, colonIdx);
+      const text = rest.slice(colonIdx + 1);
+      if (sensitiveCheck(path.resolve(rootDir, rel))) continue;
+      if (matches.length >= maxResults) { hitMax = true; break; }
+      matches.push(`${rel}:${lineNo}: ${text.trim().slice(0, 220)}`);
+    }
   }
   const truncated = hitMax;
   return { rootDir, query, matchCount: matches.length, engine: "ripgrep", truncated, ...(truncated ? { limitReason: "maxResults" } : {}), matches };

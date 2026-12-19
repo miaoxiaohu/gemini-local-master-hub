@@ -7,7 +7,10 @@ function checkBinary(candidates = []) {
   const probeCmd = process.platform === "win32" ? "where.exe" : "which";
   for (const c of candidates) {
     if (!c) continue;
-    if (path.isAbsolute(c) && fs.existsSync(c)) return c;
+    if (path.isAbsolute(c)) {
+      if (fs.existsSync(c)) return c;
+      continue;
+    }
     try {
       const r = spawnSync(probeCmd, [c], { encoding: "utf8", windowsHide: true, timeout: 3000 });
       if (r.status === 0 && r.stdout.trim()) {
@@ -100,7 +103,8 @@ export async function runDoctor({ dataDir = process.cwd(), rootDir = dataDir } =
     ...(process.platform === "win32"
       ? [
           path.join(process.env.ProgramFiles || "C:\\Program Files", "Tailscale", "tailscale.exe"),
-          path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Tailscale", "tailscale.exe")
+          path.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Tailscale", "tailscale.exe"),
+          path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Tailscale", "tailscale.exe")
         ]
       : [
           "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -130,7 +134,8 @@ export async function runDoctor({ dataDir = process.cwd(), rootDir = dataDir } =
   // 6. Enabled agents
   const agents = cfg.agents && typeof cfg.agents === "object" ? cfg.agents : {};
   const enabledIds = Object.entries(agents).filter(([, v]) => v?.enabled).map(([k]) => k);
-  add("agents", "OK", enabledIds.length ? `enabled: ${enabledIds.join(", ")}` : "none enabled yet (configure via Admin Console or setup -ScanAgents)");
+  const setupHint = process.platform === "win32" ? "scripts/setup.ps1 -ScanAgents" : "scripts/setup.sh";
+  add("agents", "OK", enabledIds.length ? `enabled: ${enabledIds.join(", ")}` : `none enabled yet (configure via Admin Console or ${setupHint})`);
 
   const hasFail = checks.some((c) => c.level === "FAIL");
   return { ok: !hasFail, rootDir: rootDir || null, dataDir, checks };
@@ -218,5 +223,6 @@ export function installAgentRule({
     fs.writeFileSync(targetFile, finalContent, "utf8");
   }
 
-  return { ok: true, agent: normAgent, scope, dryRun, targetFile, bytes: Buffer.byteLength(finalContent, "utf8") };
+  const effectiveScope = normAgent === "cursor" ? "project" : scope;
+  return { ok: true, agent: normAgent, scope: effectiveScope, dryRun, targetFile, bytes: Buffer.byteLength(finalContent, "utf8") };
 }

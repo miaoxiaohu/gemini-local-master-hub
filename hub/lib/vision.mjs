@@ -1,55 +1,114 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import { execFileAsync, execPowershellAsync, buildPowershellInvocation } from "./exec-utils.mjs";
 
-// Helper: detect system proxy if HTTPS_PROXY isn't explicitly set (Windows registry on win32; env on macOS/Linux)
+function sanitizeVisionError(msg) {
+  return String(msg || "")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1***")
+    .replace(/((?:https?|socks[45]h?):\/\/)[^@\s/]+@/gi, "$1[REDACTED]@");
+}
+
+function runCurlWithStdinConfig(curlBin, args, stdinText, timeoutMs = 50000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(curlBin, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error(`curl timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    child.stdout.setEncoding("utf8").on("data", (d) => { stdout += d; });
+    child.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const err = new Error(sanitizeVisionError(stderr.trim() || `curl exited with code ${code}`));
+        err.code = code;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({ stdout, stderr });
+      }
+    });
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(String(stdinText || ""), "utf8");
+    }
+  });
+}
+
+let PROXY_CACHE = { at: 0, value: "" };
+
+// Helper: detect system proxy if HTTPS_PROXY isn't explicitly set (fast reg.exe + 60s cache on win32; env on macOS/Linux)
 export async function detectProxyUrl() {
   if (process.env.HTTPS_PROXY) return process.env.HTTPS_PROXY;
   if (process.env.HTTP_PROXY) return process.env.HTTP_PROXY;
   if (process.env.https_proxy) return process.env.https_proxy;
   if (process.env.http_proxy) return process.env.http_proxy;
   if (process.platform !== "win32") return "";
+  if (Date.now() - PROXY_CACHE.at < 60000) return PROXY_CACHE.value;
   try {
-    const { stdout } = await execPowershellAsync([
-      "-NoProfile",
-      "-Command",
-      "$p = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -ErrorAction SilentlyContinue; if ($p.ProxyEnable -eq 1 -and $p.ProxyServer) { $p.ProxyServer }"
-    ], { timeout: 5000 });
-    const val = stdout.trim();
-    if (!val) return "";
-    if (/^(https?|socks[45]h?):\/\//i.test(val)) return val;
-    if (val.includes("=")) {
-      const entries = Object.fromEntries(
-        val
-          .split(";")
-          .map((seg) => seg.trim())
-          .filter(Boolean)
-          .map((seg) => {
-            const idx = seg.indexOf("=");
-            return idx > 0 ? [seg.slice(0, idx).trim().toLowerCase(), seg.slice(idx + 1).trim()] : null;
-          })
-          .filter(Boolean)
-      );
-      if (entries.https) return /^https?:\/\//i.test(entries.https) ? entries.https : `http://${entries.https}`;
-      if (entries.http) return /^https?:\/\//i.test(entries.http) ? entries.http : `http://${entries.http}`;
-      if (entries.socks) return /^socks/i.test(entries.socks) ? entries.socks : `socks5h://${entries.socks}`;
-      const firstVal = Object.values(entries)[0];
-      return firstVal ? `http://${firstVal}` : "";
+    const regKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    const { stdout } = await execFileAsync("reg.exe", ["query", regKey], { timeout: 3000 });
+    const enableMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+    if (!enableMatch || parseInt(enableMatch[1], 16) !== 1) {
+      PROXY_CACHE = { at: Date.now(), value: "" };
+      return "";
     }
-    return `http://${val}`;
+    const srvMatch = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+    const val = srvMatch ? srvMatch[1].trim() : "";
+    let resolved = "";
+    if (val) {
+      if (val.includes("=")) {
+        const entries = Object.fromEntries(
+          val
+            .split(";")
+            .map((seg) => seg.trim())
+            .filter(Boolean)
+            .map((seg) => {
+              const idx = seg.indexOf("=");
+              return idx > 0 ? [seg.slice(0, idx).trim().toLowerCase(), seg.slice(idx + 1).trim()] : null;
+            })
+            .filter(Boolean)
+        );
+        if (entries.https) resolved = /^https?:\/\//i.test(entries.https) ? entries.https : `http://${entries.https}`;
+        else if (entries.http) resolved = /^https?:\/\//i.test(entries.http) ? entries.http : `http://${entries.http}`;
+        else if (entries.socks) resolved = /^socks[45]h?:\/\//i.test(entries.socks) ? entries.socks : `socks5h://${entries.socks}`;
+      } else if (/^(https?|socks[45]h?):\/\//i.test(val)) {
+        resolved = val;
+      } else {
+        resolved = `http://${val}`;
+      }
+    }
+    PROXY_CACHE = { at: Date.now(), value: resolved };
+    return resolved;
   } catch {
     return "";
   }
 }
 
-// Pure-Node PNG/JPEG header parser so non-Windows hosts report accurate dimensions and MIME type
+// Pure-Node PNG/JPEG/WebP header parser so non-Windows hosts report accurate dimensions and MIME type
 function detectImageMeta(filePath) {
+  let fd = null;
   try {
-    const fd = fs.openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(65536);
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(256 * 1024);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
     if (n >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
       return { mimeType: "image/png", width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
     }
@@ -61,7 +120,6 @@ function detectImageMeta(filePath) {
         if (i >= n) break;
         const marker = buf[i];
         i++;
-        // Stuffed 0x00, TEM (0x01), RST0..RST7 (0xD0..0xD7), SOI (0xD8), EOI (0xD9) carry no length field
         if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) continue;
         if (i + 2 > n) break;
         const segLen = buf.readUInt16BE(i);
@@ -76,10 +134,31 @@ function detectImageMeta(filePath) {
       }
       return { mimeType: "image/jpeg", width: 0, height: 0 };
     }
-    if (n >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    if (n >= 30 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+      const chunkType = buf.toString("ascii", 12, 16);
+      if (chunkType === "VP8X" && n >= 30) {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return { mimeType: "image/webp", width: w, height: h };
+      }
+      if (chunkType === "VP8 " && n >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+        const w = buf.readUInt16LE(26) & 0x3fff;
+        const h = buf.readUInt16LE(28) & 0x3fff;
+        return { mimeType: "image/webp", width: w, height: h };
+      }
+      if (chunkType === "VP8L" && n >= 25 && buf[20] === 0x2f) {
+        const bits = buf.readUInt32LE(21);
+        const w = (bits & 0x3fff) + 1;
+        const h = ((bits >> 14) & 0x3fff) + 1;
+        return { mimeType: "image/webp", width: w, height: h };
+      }
       return { mimeType: "image/webp", width: 0, height: 0 };
     }
-  } catch {}
+  } catch {} finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
   return { mimeType: "image/jpeg", width: 0, height: 0 };
 }
 
@@ -87,13 +166,14 @@ function detectImageMeta(filePath) {
 async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = null) {
   fs.mkdirSync(tmpDir, { recursive: true });
   const outPath = path.join(tmpDir, `vis_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.jpg`);
-  const hasCrop = Boolean(crop && Number.isFinite(crop.width) && Number.isFinite(crop.height) && crop.width > 0 && crop.height > 0);
+  const safeMaxDim = Number.isFinite(Number(maxDim)) ? Math.max(256, Math.round(Number(maxDim))) : 1280;
+  const hasCrop = Boolean(crop && Number.isFinite(Number(crop.width)) && Number.isFinite(Number(crop.height)) && Number(crop.width) > 0 && Number(crop.height) > 0);
+  const cx = hasCrop && Number.isFinite(Number(crop.x)) ? Math.max(0, Math.round(Number(crop.x))) : 0;
+  const cy = hasCrop && Number.isFinite(Number(crop.y)) ? Math.max(0, Math.round(Number(crop.y))) : 0;
+  const cw = hasCrop ? Math.max(1, Math.round(Number(crop.width))) : 0;
+  const ch = hasCrop ? Math.max(1, Math.round(Number(crop.height))) : 0;
   if (process.platform !== "win32") {
     const origMeta = detectImageMeta(inputPath);
-    const cx = hasCrop ? Math.max(0, Math.round(Number(crop.x) || 0)) : 0;
-    const cy = hasCrop ? Math.max(0, Math.round(Number(crop.y) || 0)) : 0;
-    const cw = hasCrop ? Math.max(1, Math.round(Number(crop.width))) : 0;
-    const ch = hasCrop ? Math.max(1, Math.round(Number(crop.height))) : 0;
 
     // Try Python3 + Pillow first when crop is requested or on Linux for accurate crop + downscale
     if (hasCrop || process.platform !== "darwin") {
@@ -120,7 +200,7 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
           "    im = im.resize((sw, sh))",
           "if im.mode not in ('RGB', 'L'): im = im.convert('RGB')",
           "im.save(os.environ['HUB_VIS_OUT'], format='JPEG', quality=84)",
-          "print(json.dumps({'origW': fw, 'origH': fh, 'sentW': sw, 'sentH': sh, 'crop': {'x': rx, 'y': ry, 'width': rw, 'height': rh} if has_crop else None}))"
+          "print(json.dumps({'origW': rw, 'origH': rh, 'sentW': sw, 'sentH': sh, 'crop': {'x': rx, 'y': ry, 'width': rw, 'height': rh, 'fullWidth': fw, 'fullHeight': fh} if has_crop else None}))"
         ].join("\n");
         const { stdout } = await execFileAsync("python3", ["-c", pyCode], {
           timeout: 15000,
@@ -128,7 +208,7 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
             ...process.env,
             HUB_VIS_IN: inputPath,
             HUB_VIS_OUT: outPath,
-            HUB_VIS_MAX: String(Math.max(256, maxDim || 1280)),
+            HUB_VIS_MAX: String(safeMaxDim),
             HUB_VIS_CROP: hasCrop ? "1" : "0",
             HUB_VIS_CX: String(cx),
             HUB_VIS_CY: String(cy),
@@ -160,15 +240,15 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
           const rh = Math.max(1, Math.min(ch, origMeta.height - ry));
           await execFileAsync("sips", ["-c", String(rh), String(rw), "--cropOffset", String(ry), String(rx), inputPath, "--out", outPath], { timeout: 15000 });
           sipsInput = outPath;
-          appliedCrop = { x: rx, y: ry, width: rw, height: rh };
+          appliedCrop = { x: rx, y: ry, width: rw, height: rh, fullWidth: origMeta.width, fullHeight: origMeta.height };
         }
-        await execFileAsync("sips", ["-s", "format", "jpeg", "-Z", String(Math.max(256, maxDim)), sipsInput, "--out", outPath], { timeout: 15000 });
+        await execFileAsync("sips", ["-s", "format", "jpeg", "-Z", String(safeMaxDim), sipsInput, "--out", outPath], { timeout: 15000 });
         const sentMeta = detectImageMeta(outPath);
         return {
           jpegPath: outPath,
           mimeType: sentMeta.mimeType || "image/jpeg",
-          origW: origMeta.width,
-          origH: origMeta.height,
+          origW: appliedCrop ? appliedCrop.width : origMeta.width,
+          origH: appliedCrop ? appliedCrop.height : origMeta.height,
           sentW: sentMeta.width || (appliedCrop ? appliedCrop.width : origMeta.width),
           sentH: sentMeta.height || (appliedCrop ? appliedCrop.height : origMeta.height),
           cropApplied: appliedCrop
@@ -187,10 +267,6 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
       ...(hasCrop ? { cropSkippedReason: "Image processing backend (Pillow/sips) unavailable on host" } : {})
     };
   }
-  const cx = hasCrop ? Math.max(0, Math.round(Number(crop.x) || 0)) : 0;
-  const cy = hasCrop ? Math.max(0, Math.round(Number(crop.y) || 0)) : 0;
-  const cw = hasCrop ? Math.max(1, Math.round(Number(crop.width))) : 0;
-  const ch = hasCrop ? Math.max(1, Math.round(Number(crop.height))) : 0;
 
   const ps = [
     "$ErrorActionPreference = 'Stop'",
@@ -203,7 +279,7 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
       ? `  $rx = [Math]::Min($fw - 1, ${cx}); $ry = [Math]::Min($fh - 1, ${cy}); $rw = [Math]::Max(1, [Math]::Min(${cw}, $fw - $rx)); $rh = [Math]::Max(1, [Math]::Min(${ch}, $fh - $ry)); $src = $raw.Clone([System.Drawing.Rectangle]::new($rx, $ry, $rw, $rh), $raw.PixelFormat)`
       : "  $rx = 0; $ry = 0; $rw = $fw; $rh = $fh; $src = $raw",
     "  $ow = $src.Width; $oh = $src.Height",
-    `  $maxD = ${Math.max(256, maxDim)}`,
+    `  $maxD = ${safeMaxDim}`,
     "  $scale = 1.0",
     "  if ($ow -gt $maxD -or $oh -gt $maxD) { $scale = [Math]::Min($maxD / $ow, $maxD / $oh) }",
     "  $nw = [Math]::Max(1, [int][Math]::Round($ow * $scale))",
@@ -224,7 +300,11 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
       timeout: 15000,
       env: { ...process.env, HUB_VIS_IN: inputPath, HUB_VIS_OUT: outPath }
     });
-    const [origW, origH, sentW, sentH, cropX, cropY, fullW, fullH] = stdout.trim().split(",").map(Number);
+    const lastLine = stdout.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || "";
+    const [origW, origH, sentW, sentH, cropX, cropY, fullW, fullH] = lastLine.split(",").map(Number);
+    if (!Number.isFinite(origW) || !Number.isFinite(origH) || origW <= 0 || origH <= 0) {
+      throw new Error(`Invalid image preparation dimensions returned: "${lastLine}"`);
+    }
     return {
       jpegPath: outPath,
       origW,
@@ -233,6 +313,9 @@ async function prepareImageForVision(inputPath, tmpDir, maxDim = 1280, crop = nu
       sentH,
       cropApplied: hasCrop ? { x: cropX, y: cropY, width: origW, height: origH, fullWidth: fullW, fullHeight: fullH } : null
     };
+  } catch (err) {
+    try { fs.rmSync(outPath, { force: true }); } catch {}
+    throw err;
   } finally {
     inv.cleanup();
   }
@@ -255,7 +338,6 @@ export async function visionInspectGemini({
 
   let prepared = null;
   let bodyFile = null;
-  let curlCfgFile = null;
   try {
     prepared = await prepareImageForVision(imagePath, tmpDir, maxDimension, crop);
     const b64 = fs.readFileSync(prepared.jpegPath).toString("base64");
@@ -276,10 +358,6 @@ export async function visionInspectGemini({
       generationConfig: { temperature: 0.1 }
     };
 
-    fs.mkdirSync(tmpDir, { recursive: true });
-    bodyFile = path.join(tmpDir, `vis_req_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.json`);
-    fs.writeFileSync(bodyFile, JSON.stringify(payload), "utf8");
-
     const proxy = (proxyUrl || process.env.VISION_PROXY_URL || "").trim() || (await detectProxyUrl());
     let answerText = "";
     let usedModel = model;
@@ -288,26 +366,28 @@ export async function visionInspectGemini({
 
     if (key) {
       try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+        bodyFile = path.join(tmpDir, `vis_req_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.json`);
+        fs.writeFileSync(bodyFile, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-        // Pass API key via curl config file header instead of CLI URL query string so it never leaks in process lists or error output
-        curlCfgFile = path.join(tmpDir, `vis_cfg_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.cfg`);
+        // Pass API key strictly via curl stdin (-K -) so it never touches disk or process argv
         const safeKeyHeader = String(key).replace(/[\r\n"\\]/g, "");
-        fs.writeFileSync(curlCfgFile, `header = "x-goog-api-key: ${safeKeyHeader}"\n`, { encoding: "utf8", mode: 0o600 });
+        const curlStdinCfg = `header = "x-goog-api-key: ${safeKeyHeader}"\n`;
         const curlArgs = [
           "-sS",
           "-X", "POST",
           "-H", "Content-Type: application/json",
-          "-K", curlCfgFile,
+          "-K", "-",
           "--data-binary", `@${bodyFile}`,
           "--max-time", "45"
         ];
         if (proxy) {
           curlArgs.push("--proxy", proxy);
         }
-        curlArgs.push(url);
+        curlArgs.push("--", url);
 
         const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
-        const { stdout } = await execFileAsync(curlBin, curlArgs, { timeout: 50000 });
+        const { stdout } = await runCurlWithStdinConfig(curlBin, curlArgs, curlStdinCfg, 50000);
         const resp = JSON.parse(stdout);
         if (resp.error) {
           throw new Error(`Gemini API error ${resp.error.code || ""}: ${resp.error.message || JSON.stringify(resp.error)}`);
@@ -325,8 +405,7 @@ export async function visionInspectGemini({
           );
         }
       } catch (err) {
-        const sanitizedMsg = String(err?.message || err).replace(/([?&]key=)[^&\s"']+/gi, "$1***");
-        primaryErr = new Error(sanitizedMsg);
+        primaryErr = new Error(sanitizeVisionError(err?.message || err));
       }
     } else {
       primaryErr = new Error("GEMINI_API_KEY not set");
@@ -370,7 +449,7 @@ export async function visionInspectGemini({
           const safeFallbackUrl = parsedFbUrl.toString();
           if (!isLocalFb && proxy) {
             fbBodyFile = path.join(tmpDir, `vis_fb_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.json`);
-            fs.writeFileSync(fbBodyFile, fbPayload, "utf8");
+            fs.writeFileSync(fbBodyFile, fbPayload, { encoding: "utf8", mode: 0o600 });
             const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
             const { stdout: fbStdout } = await execFileAsync(curlBin, [
               "-sS",
@@ -401,7 +480,13 @@ export async function visionInspectGemini({
             }
             fbJson = await fbRes.json();
           }
-          const txt = String(fbJson?.choices?.[0]?.message?.content || "").trim();
+          if (fbJson?.error) {
+            throw new Error(`Fallback API error: ${fbJson.error.message || JSON.stringify(fbJson.error).slice(0, 200)}`);
+          }
+          const rawContent = fbJson?.choices?.[0]?.message?.content;
+          const txt = (Array.isArray(rawContent)
+            ? rawContent.map((part) => (typeof part === "string" ? part : (typeof part?.text === "string" ? part.text : ""))).filter(Boolean).join("\n")
+            : (typeof rawContent === "string" ? rawContent : "")).trim();
           if (txt) {
             answerText = txt;
             usedModel = fbModel;
@@ -409,7 +494,7 @@ export async function visionInspectGemini({
             break;
           }
         } catch (fbErr) {
-          lastFbErr = fbErr;
+          lastFbErr = new Error(sanitizeVisionError(fbErr?.message || fbErr));
         } finally {
           if (fbBodyFile) {
             try { fs.unlinkSync(fbBodyFile); } catch {}
@@ -434,6 +519,5 @@ export async function visionInspectGemini({
   } finally {
     if (prepared?.jpegPath) { try { fs.rmSync(prepared.jpegPath, { force: true }); } catch {} }
     if (bodyFile) { try { fs.rmSync(bodyFile, { force: true }); } catch {} }
-    if (curlCfgFile) { try { fs.rmSync(curlCfgFile, { force: true }); } catch {} }
   }
 }

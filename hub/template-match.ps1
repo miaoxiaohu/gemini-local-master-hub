@@ -93,7 +93,7 @@ public static class FastTemplateMatcher {
                 int th = Math.Max(4, (int)Math.Round(tOrig.Height * sc));
                 if (tw > sw || th > sh) continue;
 
-                Bitmap tBmp = (Math.Abs(sc - 1.0) < 1e-3) ? tOrig : new Bitmap(tOrig, new Size(tw, th));
+                Bitmap tBmp = (tw == tOrig.Width && th == tOrig.Height) ? tOrig : new Bitmap(tOrig, new Size(tw, th));
                 try {
                     int dummyW, dummyH;
                     byte[] tGray = ToGray(tBmp, out dummyW, out dummyH);
@@ -104,8 +104,10 @@ public static class FastTemplateMatcher {
                     ComputeTemplateStats(tGray, tw, th, coarseStep, out cMean, out cNorm);
                     if (cNorm < 1e-6) continue;
 
-                    // Keep top 5 coarse candidates
+                    // Keep top 5 spatially separated coarse candidates (simple NMS)
                     int maxC = 5;
+                    int nmsDistX = Math.Max(scanStride * 2, tw / 2);
+                    int nmsDistY = Math.Max(scanStride * 2, th / 2);
                     double[] topS = new double[maxC];
                     int[] topX = new int[maxC];
                     int[] topY = new int[maxC];
@@ -116,7 +118,28 @@ public static class FastTemplateMatcher {
                     for (int y = 0; y <= maxY; y += scanStride) {
                         for (int x = 0; x <= maxX; x += scanStride) {
                             double scVal = EvalNcc(sGray, sw, tGray, tw, th, x, y, coarseStep, cMean, cNorm);
-                            if (scVal > topS[maxC - 1]) {
+                            int nearIdx = -1;
+                            for (int k = 0; k < maxC; k++) {
+                                if (topS[k] < -1.5) break;
+                                if (Math.Abs(x - topX[k]) < nmsDistX && Math.Abs(y - topY[k]) < nmsDistY) {
+                                    nearIdx = k;
+                                    break;
+                                }
+                            }
+                            if (nearIdx >= 0) {
+                                if (scVal > topS[nearIdx]) {
+                                    topS[nearIdx] = scVal;
+                                    topX[nearIdx] = x;
+                                    topY[nearIdx] = y;
+                                    int pos = nearIdx;
+                                    while (pos > 0 && topS[pos] > topS[pos - 1]) {
+                                        double tmpS = topS[pos - 1]; topS[pos - 1] = topS[pos]; topS[pos] = tmpS;
+                                        int tmpX = topX[pos - 1]; topX[pos - 1] = topX[pos]; topX[pos] = tmpX;
+                                        int tmpY = topY[pos - 1]; topY[pos - 1] = topY[pos]; topY[pos] = tmpY;
+                                        pos--;
+                                    }
+                                }
+                            } else if (scVal > topS[maxC - 1]) {
                                 int pos = maxC - 1;
                                 while (pos > 0 && scVal > topS[pos - 1]) {
                                     topS[pos] = topS[pos - 1];

@@ -1,6 +1,53 @@
 import { z } from "zod";
 import { isLoopbackHttpUrl, validateToolPathArgs } from "../security-core.mjs";
 
+export function assertSafeBrowserNavigationUrl(rawUrl, cfg = {}) {
+  if (rawUrl === undefined || rawUrl === null) return;
+  const trimmed = String(rawUrl).trim();
+  if (!trimmed) return;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid navigation URL "${trimmed.slice(0, 120)}".`);
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== "http:" && proto !== "https:") {
+    throw new Error(`Refused browser navigation to disallowed scheme "${proto}" (only http:// and https:// are permitted).`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    host === "169.254.169.254" ||
+    host === "169.254.170.2" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "fd00:ec2::254" ||
+    host === "::ffff:169.254.169.254" ||
+    host === "::ffff:a9fe:a9fe" ||
+    host === "::ffff:169.254.170.2" ||
+    host === "::ffff:a9fe:aa02"
+  ) {
+    throw new Error(`Refused browser navigation to cloud metadata host "${host}".`);
+  }
+  const isLoopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "::1" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    /^127\./.test(host) ||
+    /^::ffff:(?:127\.|7f[0-9a-f]{2}:|0\.0\.0\.0$|0:0$)/i.test(host);
+  if (isLoopback) {
+    const effectivePort = parsed.port ? Number(parsed.port) : (proto === "https:" ? 443 : 80);
+    const hubPort = Number(cfg?.port) || 28790;
+    const adminPort = Number(cfg?.adminPort) || (hubPort + 1);
+    if (effectivePort === hubPort || effectivePort === adminPort) {
+      throw new Error(`Refused browser navigation to local Hub/Admin Console endpoint (${parsed.origin}).`);
+    }
+  }
+}
+
 export function registerBrowserTools(server, ctx) {
   const {
     IS_STDIO_MODE,
@@ -11,8 +58,7 @@ export function registerBrowserTools(server, ctx) {
     notifyDesktop,
     callCuaTool,
     callDevtoolsTool,
-    getDevtoolsStatus,
-    reconnectDevtoolsBridge
+    getDevtoolsStatus
   } = ctx;
 
   // 36. CUA-Driver Browser Automation (human-like browser control via cua-driver 0.73.1+)
@@ -52,6 +98,9 @@ export function registerBrowserTools(server, ctx) {
       const cuaTool = toolMap[action];
       audit("browser_cua", { action, cuaTool });
       try {
+        if (action === "navigate" || (args && typeof args.url === "string")) {
+          assertSafeBrowserNavigationUrl(args?.url, getConfig?.() || {});
+        }
         validateToolPathArgs(
           args,
           [
@@ -121,6 +170,9 @@ export function registerBrowserTools(server, ctx) {
         };
       }
       try {
+        if ((action === "new_page" || action === "navigate_page") && args?.url !== undefined) {
+          assertSafeBrowserNavigationUrl(args.url, getConfig?.() || {});
+        }
         validateToolPathArgs(
           args,
           ["filePath", "filePaths", "path", "outputPath", "outputDirPath", "savePath", "files", "requestFilePath", "responseFilePath"],
@@ -129,17 +181,12 @@ export function registerBrowserTools(server, ctx) {
       } catch (err) {
         return { content: [{ type: "text", text: `[browser_devtools security] ${err?.message || err}` }], isError: true };
       }
-      if (reconnect || browserUrl) {
-        try {
-          await reconnectDevtoolsBridge(browserUrl ? { browserUrl } : {});
-        } catch (err) {
-          return {
-            content: [{ type: "text", text: `[browser_devtools reconnect error] ${err?.message || err}` }],
-            isError: true
-          };
-        }
-      }
-      return await callDevtoolsTool(action, args || {}, 60000, { clientId: requestClientId });
+      return await callDevtoolsTool(action, args || {}, 60000, {
+        clientId: requestClientId,
+        reconnect: Boolean(reconnect || browserUrl),
+        browserUrl: browserUrl || "",
+        persistBrowserUrl: Boolean(reconnect)
+      });
     }
   );
 

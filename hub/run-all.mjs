@@ -114,11 +114,20 @@ if (!fs.existsSync(CONFIG_FILE)) {
     disableUpdateCheck: false,
     maxOutputChars: 32000
   };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(defaultCfg, null, 2), "utf8");
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(defaultCfg, null, 2), { encoding: "utf8", mode: 0o600 });
   console.log(`[hub-daemon] Created default config at ${CONFIG_FILE}`);
 }
 
-const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, ""));
+let cfg;
+try {
+  cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, ""));
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+    throw new Error("config.json root must be a JSON object");
+  }
+} catch (err) {
+  console.error(`[hub-daemon] Failed to parse ${CONFIG_FILE}: ${err?.message || err}`);
+  process.exit(1);
+}
 const port = cfg.port || 28790;
 const adminPort = cfg.adminPort || (port + 1);
 
@@ -168,7 +177,10 @@ function resolveBinary(candidates = []) {
   const probeCmd = IS_WIN ? "where.exe" : "which";
   for (const c of candidates) {
     if (!c) continue;
-    if (path.isAbsolute(c) && fs.existsSync(c)) return c;
+    if (path.isAbsolute(c)) {
+      if (fs.existsSync(c)) return c;
+      continue;
+    }
     try {
       const r = spawnSync(probeCmd, [c], { encoding: "utf8", timeout: 3000, windowsHide: true });
       if (r.status === 0 && r.stdout && r.stdout.trim()) {
@@ -296,8 +308,10 @@ function startMcpServer() {
   child.on("exit", (code, signal) => {
     if (mcpChild === child) mcpChild = null;
     if (code === EADDRINUSE_EXIT_CODE) {
-      console.error(`[hub-daemon] MCP port ${port} is already in use (exit code ${EADDRINUSE_EXIT_CODE}). Exiting daemon instead of entering a restart loop.`);
-      shutdown("EADDRINUSE", 0);
+      console.error(`[hub-daemon] MCP port ${port} is already in use (exit code ${EADDRINUSE_EXIT_CODE}). Checking whether another healthy Hub owns the port...`);
+      isHubAlreadyHealthy().then((healthy) => {
+        shutdown("EADDRINUSE", healthy ? 0 : 1);
+      }).catch(() => shutdown("EADDRINUSE", 1));
       return;
     }
     scheduleMcpRestart(`code=${code}, signal=${signal}`);
@@ -370,24 +384,12 @@ function startTunnel() {
   }
 
   let child;
-  const protocol = cfg.tunnelProtocol || "http2";
+  let permanentTunnelError = false;
+  const protocol = readLiveCfg().tunnelProtocol || "http2";
 
   if (TUNNEL_MODE === "tailscale-funnel") {
     const dnsName = getTailscaleDnsName();
-    if (dnsName) {
-      const origin = `https://${dnsName}`;
-      const ep = formatActiveEndpoint(origin);
-      try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
-      console.log(`[hub-daemon] Starting permanent Tailscale Funnel (${origin}) -> 127.0.0.1:${port}...`);
-      if (ep.isOAuth) {
-        console.log(`[READY] Permanent OAuth 2.1 MCP Endpoint: ${ep.endpoint}`);
-      } else {
-        console.log(`[READY] Permanent SecretPath MCP Endpoint: ${ep.masked} (full URL saved to ${URL_FILE})`);
-      }
-      setTimeout(() => selfCheckExternalHttps(origin).catch(() => {}), 3500).unref();
-    } else {
-      console.log(`[hub-daemon] Starting Tailscale Funnel -> 127.0.0.1:${port} (ensure Tailscale is logged in with MagicDNS & Funnel enabled)...`);
-    }
+    console.log(`[hub-daemon] Starting Tailscale Funnel${dnsName ? ` (https://${dnsName})` : ""} -> 127.0.0.1:${port}...`);
     child = spawn(tsBin, ["funnel", String(port)], {
       cwd: ROOT,
       stdio: ["ignore", "pipe", "pipe"],
@@ -395,22 +397,42 @@ function startTunnel() {
       detached: !IS_WIN
     });
     let tsBuf = "";
-    let lastTsUrl = dnsName ? `https://${dnsName}` : "";
+    let lastTsUrl = "";
+    let tsExited = false;
+    child.once("exit", () => { tsExited = true; });
+    const recordTailscaleReady = (origin) => {
+      if (!origin || origin === lastTsUrl) return;
+      lastTsUrl = origin;
+      const ep = formatActiveEndpoint(origin);
+      try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
+      if (ep.isOAuth) {
+        console.log(`[READY] Permanent Tailscale Funnel OAuth 2.1 MCP Endpoint: ${ep.endpoint}`);
+      } else {
+        console.log(`[READY] Permanent Tailscale Funnel MCP Endpoint: ${ep.masked} (full URL saved to ${URL_FILE})`);
+      }
+      setTimeout(() => selfCheckExternalHttps(origin).catch(() => {}), 2500).unref();
+    };
     const onTsData = (buf) => {
       const text = buf.toString("utf8");
       process.stdout.write(text);
       tsBuf = (tsBuf + text).slice(-4096);
+      if (/funnel (?:is )?not (?:available|enabled)|not logged in|tailscale is stopped|access denied|permission denied/i.test(tsBuf)) {
+        permanentTunnelError = true;
+      }
       const m = tsBuf.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i);
-      if (m && m[0] !== lastTsUrl) {
-        lastTsUrl = m[0];
-        const ep = formatActiveEndpoint(m[0]);
-        try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
-        console.log(`[READY] Permanent Tailscale Funnel MCP Endpoint: ${ep.masked}`);
-        setTimeout(() => selfCheckExternalHttps(m[0]).catch(() => {}), 2500).unref();
+      if (m && m[0]) {
+        recordTailscaleReady(m[0]);
       }
     };
     child.stdout.on("data", onTsData);
     child.stderr.on("data", onTsData);
+    if (dnsName) {
+      setTimeout(() => {
+        if (!tsExited && !shuttingDown && !permanentTunnelError && !lastTsUrl) {
+          recordTailscaleReady(`https://${dnsName}`);
+        }
+      }, 3000).unref();
+    }
   } else if (TUNNEL_MODE === "ngrok") {
     const ngBin = resolveBinary(IS_WIN ? ["ngrok.exe", "ngrok"] : ["ngrok"]);
     if (!ngBin) {
@@ -422,6 +444,7 @@ function startTunnel() {
     if (liveNg.ngrokDomain) ngArgs.push(`--domain=${liveNg.ngrokDomain}`);
     console.log(`[hub-daemon] Starting ngrok tunnel -> 127.0.0.1:${port}${liveNg.ngrokDomain ? ` (${liveNg.ngrokDomain})` : ""}...`);
     child = spawn(ngBin, ngArgs, { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: !IS_WIN });
+    child.stdout?.on("data", (buf) => process.stdout.write(buf));
     child.stderr?.on("data", (buf) => process.stderr.write(buf));
     let ngExited = false;
     child.once("exit", () => { ngExited = true; });
@@ -433,7 +456,10 @@ function startTunnel() {
           const res = await fetch("http://127.0.0.1:4040/api/tunnels", { signal: AbortSignal.timeout(1500) });
           if (res.ok) {
             const data = await res.json();
-            const pub = data?.tunnels?.find((t) => /^https:/i.test(t.public_url))?.public_url;
+            const httpsTunnels = (data?.tunnels || []).filter((t) => /^https:/i.test(t.public_url));
+            const portSuffixRe = new RegExp(`:${port}(?:$|/)`);
+            const matched = httpsTunnels.find((t) => portSuffixRe.test(String(t?.config?.addr || ""))) || httpsTunnels[0];
+            const pub = matched?.public_url;
             if (pub) {
               const ep = formatActiveEndpoint(pub);
               try { fs.writeFileSync(URL_FILE, ep.endpoint, "utf8"); } catch {}
@@ -476,7 +502,7 @@ function startTunnel() {
       const text = buf.toString("utf8");
       process.stdout.write(text);
       quickBuf = (quickBuf + text).slice(-4096);
-      const allMatches = [...quickBuf.matchAll(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi)];
+      const allMatches = [...quickBuf.matchAll(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/gi)];
       const latestUrl = allMatches.length ? allMatches[allMatches.length - 1][0] : "";
       if (latestUrl && latestUrl !== lastQuickUrl) {
         lastQuickUrl = latestUrl;
@@ -514,6 +540,10 @@ function startTunnel() {
   });
   child.on("exit", (code, signal) => {
     if (tunnelChild === child) tunnelChild = null;
+    if (permanentTunnelError) {
+      console.error(`[hub-daemon] Tunnel (${TUNNEL_MODE}) hit a permanent configuration/auth error (code=${code}); not retrying automatically. Local MCP remains online on 127.0.0.1:${port}.`);
+      return;
+    }
     scheduleTunnelRestart(`code=${code}, signal=${signal}`);
   });
 }
@@ -522,8 +552,8 @@ function killTree(child) {
   if (!child?.pid) return;
   if (IS_WIN) {
     try {
-      spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
-      return;
+      const r = spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: 5000 });
+      if (!r.error && r.status === 0) return;
     } catch {}
   } else {
     try {
@@ -630,7 +660,7 @@ process.on("unhandledRejection", (reason) => {
 
 if (await isHubAlreadyHealthy()) {
   console.log(`[hub-daemon] Healthy gemini-local-master-hub is already listening on 127.0.0.1:${port}. Skipping duplicate startup.`);
-  if (process.argv.includes("--open-ui") || process.argv.includes("--gui")) {
+  if ((process.argv.includes("--open-ui") || process.argv.includes("--gui")) && !cfg.disableAdminConsole) {
     openBrowserUrl(`http://127.0.0.1:${adminPort}`);
   }
   process.exit(0);
@@ -646,7 +676,11 @@ tunnelTimer = setTimeout(() => {
   startTunnel();
 }, 1500);
 
-if (process.argv.includes("--open-ui") || process.argv.includes("--gui")) {
+if (
+  (process.argv.includes("--open-ui") || process.argv.includes("--gui")) &&
+  !cfg.disableAdminConsole &&
+  String(cfg.autoOpenStudio || "").toLowerCase() !== "on-start"
+) {
   setTimeout(() => openBrowserUrl(`http://127.0.0.1:${adminPort}`), 2200).unref();
 }
 }

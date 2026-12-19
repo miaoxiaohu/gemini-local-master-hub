@@ -8,7 +8,7 @@
 
 *同时原生兼容 Meta Muse、Today、Manus Cue、Claude、ChatGPT、Open WebUI 等常见云端 AI，一台电脑一套服务全打通*
 
-*支持 Windows / macOS / Linux · 内置 53 个本地工具（9 大功能组按需开关）· 开箱即用可视控制台 · 免费永久公网直连*
+*支持 Windows / macOS / Linux · 内置 53 个本地工具（9 大功能组按需开关）· ~9ms Win32 桌面引擎 · 可视控制面板 · 免费永久公网直连*
 
 <p>
   <a href="https://wool.softsky.site/?sort=new"><img src="https://img.shields.io/badge/SoftSky%20%E5%85%A8%E7%90%83%E7%BE%8A%E6%AF%9B%E7%BD%91-19200%2B%20%E5%85%8D%E8%B4%B9%20AI%2F%E4%BA%91%E8%B5%84%E6%BA%90-ff6b00?style=flat-square&logo=cloudflare&logoColor=white" alt="SoftSky 全球 AI & 云全免费资源雷达" /></a>
@@ -105,7 +105,7 @@
 | **Today** | 远程 MCP | 直接填 HTTPS 远程地址即可连接，也支持在连接卡片里加专属密钥（Bearer Token）双重上锁 ✅ |
 | **Manus Cue** | 远程 MCP | 独立专属入口，可在控制台只勾选需要的工具分组，帮云端省下 60%+ 上下文额度 ✅ |
 | **Claude.ai（网页/手机）& ChatGPT（开发者模式）** | 远程 MCP（支持 OAuth 2.1 + 一次性 PIN） | 控制台一键切到 OAuth 模式，授权时输入电脑本机弹出的一次性 PIN 码放行 ✅ |
-| **ChatGPT Custom GPT / Open WebUI / Dify / Coze** | 内建 OpenAPI 3.1 接口 | 直接填 `<你的主地址>/openapi.json` 自动导入勾选的工具，不用额外部署转换器 ✅ |
+| **ChatGPT Custom GPT / Open WebUI / Dify / Coze** | 内建 OpenAPI 3.1 接口 | 直接填 `<已授权入口>/openapi.json`（SecretPath 模式填 `https://<域名><secretPath>/openapi.json`，OAuth 模式填 `https://<域名>/mcp/openapi.json`）自动导入勾选的工具，不用额外部署转换器 ✅ |
 | **纯网页端 AI（配合扩展如 MCP-SuperAssistant）** | 远程接口 + 域名白名单 | 在配置里把网页域名加入白名单即可安全桥接（默认拒绝 `*` 通配符） ✅ |
 | **本地 IDE / 桌面端（Cursor / Claude Desktop / VS Code / Antigravity）** | 标准本地模式（`--stdio`） | 一行命令 `npx -y gemini-local-master-hub --stdio` 直接跑，不需要公网穿透 ✅ |
 
@@ -126,12 +126,12 @@
    - **`browser_cua`**：像真人一样点击、输入、选下拉框、下载和上传文件；
    - **`browser_ask_user`**：遇到扫码登录、双重验证或图形验证码时，弹电脑桌面通知请你手动处理，绝不越权绕过。
 4. **控制任意桌面软件 + 离线识字找图（`desktop` 15 工具）**
-   - 12 个桌面操控工具：自动复用本机已有的驱动通道（不重复多开悬浮窗），窗口控件树完整不丢内容，支持键鼠、拖拽、剪贴板图文文件和多步连招；
+   - 12 个桌面操控工具：自动复用本机已有的 `cua-driver` 驱动通道（不重复多开悬浮窗），未装驱动时自动降级为内置 **~9ms 常驻 Win32 原生桌面引擎**（支持多屏与窗口坐标自动还原、键鼠/拖拽/剪贴板与多步连招）；
    - 三套视觉方案：`desktop_ocr_find`（系统自带离线识字，Windows/macOS/Linux 全支持）、`desktop_find_image`（纯系统组件找固定图标）、`vision_inspect`（区域截图识图定位坐标，支持单独走代理且报错信息透明）。
 5. **一眼看懂的本地控制台与全套安全防线**
-   - **本机 Studio 控制台（`http://127.0.0.1:28791`）**：查看每个工具的调用次数、出错率和响应耗时（Avg / P95 / Max）、勾选开启哪些功能分组、管理多端入口和防抢锁、一键还原代码检查点，改配置时还会自动帮你防呆拦截危险设置；
+   - **本机 Studio 控制台（`http://127.0.0.1:28791`）**：升级随机 Nonce CSP + Origin/CSRF 双守卫，内置可视化 **Permission Center** 多端权限中心、单工具 P95 延迟/错误率看板、9 大功能组开关、资源防抢锁管理与一键还原代码检查点；
    - **拼错工具名自动提醒**：AI 偶尔拼错工具名时自动提示最相近的正确名字，少走冤枉路；
-   - **多层防越狱**：严防软链接、快捷方式、敏感文件 `.tmp`/`.bak` 旁车副本和 Windows 各种偏门路径绕过目录白名单，拼错权限档位自动 fail-closed 降级只读，全局+按来源双层防暴力试探，并配有 31 项自动化回归测试守护。
+   - **多层防越狱**：严防软链接/Junction、8.3 短路径、浏览器凭证目录删改、敏感文件旁车副本绕过目录白名单，拼错权限档位自动 fail-closed 降级只读，配有 **87/87** 自动化安全与功能回归测试守护。
 
 ---
 
@@ -139,7 +139,8 @@
 
 | 版本 | 新增 / 修复核心项 | 解决什么痛点 & 有什么作用 |
 | :--- | :--- | :--- |
-| **v2.12.0**（最新） | **Mission Control 可视化分析升级 + 浅色/深色主题 + 客户端备注 + 多维柱状图（`69/69` 自动化测试全绿）**：<br>1. **一键浅色/深色主题**：控制台右上角随时切换并记住偏好（`localStorage`），卡片/标签/提示条/弹窗/按钮全套浅色样式与中英双语；<br>2. **客户端备注**：新增 `POST /api/clients/note`（严格校验 `clientId`、单行 120 字、留空即清除），持久化到 `clientNotes` 并广播实时事件；「谁在控制」卡片与工具栏可一键备注/改备注/清除，直观区分主号、手机端、公司电脑等通道；<br>3. **执行可视化柱状图**：实时执行雷达新增 4 种柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势），审计页新增 Top 10 工具堆叠柱状图与 Avg/P95 耗时 & 时段趋势切换；`computeToolMetrics()` 补充按客户端聚合与时间分桶趋势数据；实时快照补齐 `clientNotes` 与 `legacy` 虚拟客户端。 | 多端共用一台电脑时一眼分辨「这条通道是谁在用」，谁在调什么、耗时多少、趋势如何都用柱状图直观看懂，白天看也不刺眼。 |
+| **v2.12.0**（最新） | **Mission Control 可视化分析升级 + 浅色/深色主题 + 客户端备注 + 多维柱状图（`87/87` 自动化测试全绿，已合并上游 v2.11.2 的 86 项与本地新增回归）**：<br>1. **一键浅色/深色主题**：控制台右上角随时切换并记住偏好（`localStorage`），卡片/标签/提示条/弹窗/按钮全套浅色样式与中英双语；<br>2. **客户端备注**：新增 `POST /api/clients/note`（严格校验 `clientId`、单行 120 字、留空即清除），持久化到 `clientNotes` 并广播实时事件；「谁在控制」卡片与工具栏可一键备注/改备注/清除，直观区分主号、手机端、公司电脑等通道；<br>3. **执行可视化柱状图**：实时执行雷达新增 4 种柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势），审计页新增 Top 10 工具堆叠柱状图与 Avg/P95 耗时 & 时段趋势切换；`computeToolMetrics()` 补充按客户端聚合与时间分桶趋势数据；实时快照补齐 `clientNotes` 与 `legacy` 虚拟客户端。 | 多端共用一台电脑时一眼分辨「这条通道是谁在用」，谁在调什么、耗时多少、趋势如何都用柱状图直观看懂，白天看也不刺眼。 |
+| **v2.11.2** | **跨端联合全量深审收口 + 持久 Win32 桌面加速（`86/86` 自动化测试全绿）**：<br>1. **删除/软链安全闭环与分级隔离**：`fs_manage(delete)` 补齐子目录递归敏感检查、`checkContainsSensitivePath` 纳入 Chrome/Edge/Brave/Firefox 凭证目录与 `realpathSync` 软链/Junction 解析；OAuth / 子客户端 / `mcp_hub(scan)` 严守 `allowedRoots` 同时保主入口跨端记忆与技能顺手可用；Secret Shield 不再误伤源码模板变量；控制台升级随机 Nonce CSP、`Origin` 守卫与全局工具组继承准确展示；OAuth 授权页桌面弹窗生效；<br>2. **Win32 桌面常驻引擎（~9ms 热响应）与坐标修复**：新增持久 NDJSON Win32 Worker；修复 OCR/找图/视觉 1:1 截图后桌面点击二次放大、大窗口缩略图点击坐标偏移及 `desktop_hotkey` 空格键丢失；<br>3. **DevTools / 终端 / OpenAPI / 视觉 / 读文件全面精修**：DevTools 默认页自动归属防抢占、兼容旧版 `<1.0` 与 `pageIdx`、关闭防竞态；`read_file` 补默认 32000 上限与截断真实行号防分页漏行；终端分页防跨块泄密并修正 `list` `unreadChars`；视觉备用网关兼容数组响应；`/openapi.json` 零域名隧道默认 `https://` 并识别 `ngrok.dev`；修正交接摘要字段、`uncaughtException` 清理子进程树及 `ask-gemini-mcp`/`verify.mjs` IPv6/工具组体检。 | 彻底堵住软链删浏览器目录、Win32 桌面点偏、分页漏行、DevTools 抢标签与控制台权限展示等全仓深层边界，并将原生桌面响应速度提升百倍。 |
 | **v2.11.1** | **两轮全量深度体检清零收口（`68/68` 自动化测试全绿）**：<br>1. **沙箱与单客户端隔离闭环**：`batch_search`/`project_diagnostics`/`project_bootstrap`/`system_inspect(dir_size)` 全面透传敏感路径守卫；`git_inspect`/`git_action(add/commit -a)` 补齐软链与敏感文件拦截；单客户端 `allowedRoots` 覆盖会话/技能读取与默认工作目录；面板新增可视化 **Permission Center** 且 0 分组勾选严格 fail-closed；`assertSafeRegex` 兼容 IPv4/IPv6 有界量词；<br>2. **`ask-gemini-mcp` v0.2.3 加固**：支持 npm 全局软链入口、`stdio` EOF 在途请求优雅排空、`allowedRoots` 回执目录自适应、170s 总时限控制与 `--result` 失败非零退出码；<br>3. **桌面/视觉/桥接与脚本完善**：Win32 降级补齐多屏 `VirtualScreen`、缩放坐标换算、`desktop_drag` 降级与截图定期清理；修复 JPEG `0xFF` 解析与 Linux/macOS 裁剪；`cua-bridge`/`devtools-bridge` 补齐握手超时与自愈；OAuth 2.1 原生识别 `ngrok` 域名；OpenAPI `dual` 补齐 `bearerAuth`；补齐 `.gitattributes` 防跨平台换行符污染。 | 彻底清零两轮交叉深审抓出的全部安全边界、跨平台细节与极端竞态隐患，开箱即稳。 |
 | **v2.11.0** | **新增 `ask-gemini-mcp` 反向派单省额度桥接 + 配套 Antigravity 三大官方插件**：<br>1. **内置 `ask-gemini-mcp`（`hub/ask-gemini-mcp.mjs`，同步注册 npm `bin`）**：支持 Antigravity 等本地 MCP 客户端把大仓摸底、批量审计/重构、长日志与生图反向派给本机 Gemini Desktop 后台执行（无抢焦点 UIA 注入 + 文件回执防上下文爆炸 + 150s 超时保护 + `waitSec` 异步续接 + 7 天旧回执自动清理）；<br>2. **同步开源 3 款配套 Antigravity 插件**：[agy-ask-gemini](https://github.com/441777523/agy-ask-gemini)（反向派单技能+MCP）、[agy-quota-guard](https://github.com/441777523/agy-quota-guard)（调用前 0 扣费额度保护 Hook）、[agy-memory](https://github.com/441777523/agy-memory)（跨会话持久记忆，与本 Hub `MEMORY.handoff.md` 互通）。 | 打通「Gemini 调动本机 Agent」与「Antigravity 反向调动本地 Gemini 省额度」双向闭环，并配齐额度守卫与跨端记忆插件。 |
 | **v2.10.2** | **全仓深度体检 28 项安全与稳定性收口（`53/53` 自动化测试全绿）**：<br>1. **安全防线补齐**：`notifyDesktop()` 改用环境变量传参彻底消除 PowerShell 弯引号注入；补全混合斜杠 UNC / `\\?\` / 递归符号链接 / 父目录 `fs_manage` / 递归 `grep`/`find` 敏感路径守卫；补齐浏览器 WAL 与 macOS/Linux 凭证规则、行号前缀 Secret Shield、多层嵌套 ReDoS 与工具路径键名（`destination_root`/`output_dir`/`dir`/`launch_path`）；<br>2. **OAuth 2.1 与多端稳定**：修复 `/oauth/authorize` CSP `form-action` 阻断 Chrome/Safari 跨源 302 回调、修复 `resolveAuthorizedClient` 认证穿透、修复 `admin-console` `dual` 模式 UI 与 SSE 防崩、修复 `run-all.mjs` `"local"` fail-open 开公网隧道；<br>3. **执行与跨平台体验**：4 大子进程管理器关机异步收口防孤儿进程；修复 `devtools-bridge` `--isolated` 恢复死代码与 `list_pages` 串台、`run_pipeline` `missingIds`、`winrt-ocr.ps1` 语言回退类缺失、`git_action(add)` `extraArgs`、`setup.ps1` 中文路径编码等。 | 全面补齐开源版安全护栏、OAuth 2.1 浏览器回调、优雅关机与 Windows/跨平台边界稳定性。 |
@@ -210,7 +211,7 @@
 | **`browser`（3）** | `browser_devtools` | 桥接 `chrome-devtools-mcp` 全 33 动作（自动附着 9222、独立 Profile、**按端标签页隔离**） | 多端同时深度调试网页、查报错与抓包 |
 |  | `browser_cua` | 桥接 `cua-driver 0.73.1+` 拟人控制本地浏览器（导航/点击/输入/下拉/弹窗/下载/上传） | 操作日常已登录浏览器页面 |
 |  | `browser_ask_user` *(v2.0 新增)* | **人机接力桌面提醒**：遇登录/2FA/验证码时弹桌面通知请人工操作 | 合规接力，绝不绕过安全检查 |
-| **`desktop`（15）** | `desktop_list_windows` 等 12 个 GUI 工具 | 常驻桥接 `cua-driver 0.73.1+`（共享管道复用 + 单文本块合并）：窗口/UIA/键鼠/拖拽/剪贴板/多步连招/录制 | 操作任意桌面软件与窗口 |
+| **`desktop`（15）** | `desktop_list_windows` 等 12 个 GUI 工具 | 常驻桥接 `cua-driver 0.73.1+`（未装时自动降级为内置 **~9ms 常驻 Win32 引擎**）：窗口/UIA/键鼠/拖拽/剪贴板/多步连招/录制 | 操作任意桌面软件与窗口 |
 |  | `desktop_ocr_find` | 离线文字定位（Windows WinRT OCR / macOS Apple Vision / Linux tesseract） | 找常规桌面软件或画布文字按钮 |
 |  | `desktop_find_image` | 纯 `.NET` C# 两阶段 NCC 模板找图（零 Python/OpenCV 依赖） | 精准找固定图标、红点与自绘按钮 |
 |  | `vision_inspect` | 本地视觉识图并输出真实像素坐标（`crop`、`visionProxyUrl`、`curl -K` 隐密钥、兜底透传） | 识别复杂图形或花体字 |
@@ -293,15 +294,15 @@ npx -y gemini-local-master-hub --stdio
    ```
 6. **接入 Gemini 并开启「始终允许」（主力推荐）**：
    - 打开 **Gemini 网页版（`gemini.google.com`）或 Gemini 桌面端 → 设置 → 关联应用（Apps / Custom apps）→ 添加自定义应用**；
-   - 粘贴 `hub/current-public-url.txt` 里的完整链接并保存；
+   - 粘贴 `hub/current-public-url.txt` 里的完整链接并保存（使用自有域名 Cloudflare Named Tunnel 时直接拼 `https://<publicDomain><secretPath>`）；
    - **开启「始终允许」免反复弹窗**：
      1. 保存后，在 **关联应用** 列表中点进 **`Gemini Local Master Hub`**；
      2. 把工具权限设为 **「始终允许（Always allow）」**，平时干活就不会每步都弹窗要你点确认；
      3. **小提醒**：每次更新本工具（工具数量有变动并刷新列表）后，Gemini 可能会重置权限，重新点一次「始终允许」即可。
    - **手机远程用**：电脑上开过的对话，切到**手机 Gemini App** 里可以接着调用你电脑；如果想在手机上**新开对话**控电脑，用**手机浏览器登录网页版 Gemini**（`gemini.google.com`）即可。
 7. **（可选）顺带把 Meta Muse / Today / Manus Cue / ChatGPT 等云端 AI 也接进来**：
-   - **支持远程 MCP 的产品（Meta Muse / Today / Manus Cue / Claude / ChatGPT 开发者模式等）**：在本地控制台给它开一条独立入口（或直接用主入口链接），把地址填进对应产品的远程 MCP / 自定义连接器里就能直接用；如果对方限制工具总数，在控制台只勾 2–3 个常用分组即可。
-   - **只支持接口 / Actions 的产品（ChatGPT Custom GPT / Open WebUI / Dify 等）**：直接把内建接口描述地址 `<你的主地址>/openapi.json` 填进去就能自动导入全部勾选的工具，不用额外部署转换器。
+   - **支持远程 MCP 的产品（Meta Muse / Today / Manus Cue / Claude / ChatGPT 开发者模式等）**：在本地控制台「安全与接入 → 权限中心」一键新增独立专属通道（或直接用主入口链接），把地址填进对应产品的远程 MCP / 自定义连接器里就能直接用；如果对方限制工具总数，在控制台只勾 2–3 个常用分组即可。
+   - **只支持接口 / Actions 的产品（ChatGPT Custom GPT / Open WebUI / Dify 等）**：直接把内建接口描述地址 `<已授权入口>/openapi.json`（例如 `https://<域名><secretPath>/openapi.json` 或 OAuth 模式 `https://<域名>/mcp/openapi.json`）填进去就能自动导入全部勾选的工具，不用额外部署转换器。
 
 ---
 

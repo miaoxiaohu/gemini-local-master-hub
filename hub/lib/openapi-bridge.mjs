@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { TOOL_GROUPS } from "../tools/tool-groups.mjs";
 
 export function levenshteinDistance(a, b) {
   const s = String(a || "").toLowerCase();
@@ -234,6 +235,8 @@ const VALID_ORIGIN_RE = /^(?:https?:\/\/(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d+)?|
 const VALID_AUTH_MODES = new Set(["legacy", "oauth2", "dual"]);
 const VALID_TUNNEL_MODES = new Set(["", "none", "tailscale-funnel", "cloudflare-quick", "cloudflare-named", "ngrok"]);
 const VALID_SECURITY_PROFILES = new Set(["power", "standard", "readonly"]);
+const KNOWN_TOOL_NAMES = new Set(Object.values(TOOL_GROUPS).flat());
+const VALID_EXT_TOOL_RE = /^mcp_ext_[a-zA-Z0-9_-]{1,128}$/;
 const BOOLEAN_POLICY_KEYS = [
   "readOnlyMode",
   "disableShell",
@@ -359,6 +362,28 @@ export function validatePolicyPatch(patch = {}, currentConfig = {}) {
         const s = String(orig || "").trim();
         if (!isValidCorsOriginString(s)) {
           errors.push(`Invalid or wildcard CORS origin rejected: "${s}". Specify explicit http(s)/chrome-extension/moz-extension origins.`);
+        }
+      }
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "nonDestructiveTools")) {
+    if (!Array.isArray(patch.nonDestructiveTools)) {
+      errors.push("nonDestructiveTools must be an array of valid tool name strings.");
+    } else if (patch.nonDestructiveTools.length > 200) {
+      errors.push("nonDestructiveTools exceeds maximum length (200).");
+    } else {
+      for (const item of patch.nonDestructiveTools) {
+        if (typeof item !== "string" || !item.trim()) {
+          errors.push("nonDestructiveTools entries must be non-empty tool name strings.");
+          break;
+        }
+        const name = item.trim();
+        if (!KNOWN_TOOL_NAMES.has(name) && !VALID_EXT_TOOL_RE.test(name)) {
+          const hints = suggestClosestTools(name, [...KNOWN_TOOL_NAMES], 3);
+          const hintStr = hints.length ? ` Did you mean: ${hints.join(", ")}?` : "";
+          const shown = name.length > 64 ? `${name.slice(0, 64)}...` : name;
+          errors.push(`Unknown tool in nonDestructiveTools: "${shown}".${hintStr}`);
         }
       }
     }

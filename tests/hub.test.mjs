@@ -2351,3 +2351,135 @@ test("config.nonDestructiveTools downgrades listed tools without escalating to r
   assert.deepEqual(customMap.get("run_shell"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
   assert.deepEqual(customMap.get("fs_manage"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
 });
+
+test("validatePolicyPatch and Admin Console /api/policy validate, normalize & persist nonDestructiveTools", async () => {
+  const baseCfg = { authMode: "legacy", secretPath: "/mcp-policy1234567890" };
+
+  // 1) validatePolicyPatch unit checks
+  const okBuiltin = validatePolicyPatch({ nonDestructiveTools: [" run_script ", "edit_file", "mcp_ext_demo__ping"] }, baseCfg);
+  assert.equal(okBuiltin.ok, true);
+  assert.deepEqual(okBuiltin.restartRequired, []);
+
+  const okEmpty = validatePolicyPatch({ nonDestructiveTools: [] }, baseCfg);
+  assert.equal(okEmpty.ok, true);
+
+  const badType = validatePolicyPatch({ nonDestructiveTools: "run_script" }, baseCfg);
+  assert.equal(badType.ok, false);
+  assert.match(badType.errors.join("; "), /must be an array/i);
+
+  const badEntry = validatePolicyPatch({ nonDestructiveTools: ["run_script", ""] }, baseCfg);
+  assert.equal(badEntry.ok, false);
+  assert.match(badEntry.errors.join("; "), /non-empty/i);
+
+  const badUnknown = validatePolicyPatch({ nonDestructiveTools: ["run_scrpt"] }, baseCfg);
+  assert.equal(badUnknown.ok, false);
+  assert.match(badUnknown.errors.join("; "), /Unknown tool.*run_scrpt/i);
+  assert.match(badUnknown.errors.join("; "), /run_script/i);
+
+  const badWildcard = validatePolicyPatch({ nonDestructiveTools: ["*"] }, baseCfg);
+  assert.equal(badWildcard.ok, false);
+
+  const longBadName = "x".repeat(120);
+  const badLong = validatePolicyPatch({ nonDestructiveTools: [longBadName] }, baseCfg);
+  assert.equal(badLong.ok, false);
+  const badLongMsg = badLong.errors.join("; ");
+  assert.ok(badLongMsg.includes(`${"x".repeat(64)}...`), "Overlong unknown tool name must be truncated at 64 chars");
+  assert.ok(!badLongMsg.includes(longBadName), "Full 120-char unknown tool name must not be echoed verbatim");
+
+  // 2) Admin Console /api/policy & /api/state integration checks
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-test-policy-nd-"));
+  let cfg = {
+    secretPath: "/mcp-policy1234567890",
+    authMode: "legacy",
+    allowedRoots: [dir],
+    nonDestructiveTools: [" run_script ", "run_script", "edit_file", "", 123]
+  };
+  const handle = startAdminConsole({
+    port: 0,
+    mcpPort: 29989,
+    version: "2.12.0-test",
+    dataDir: dir,
+    getConfig: () => cfg,
+    updateConfig: (p) => { cfg = { ...cfg, ...p }; return cfg; },
+    getOAuthStatus: () => ({ enabled: false, pin: "AAAA-BBBB-CCCC", activeTokens: [] }),
+    rotatePin: () => "AAAA-BBBB-CCCC",
+    revokeAllTokens: () => ({ revokedTokens: 0 }),
+    revokeToken: () => false,
+    getAgents: () => [],
+    setAgentEnabled: () => {},
+    readAuditRecent: () => [],
+    validatePolicyPatch,
+    toolGroupsCatalog: TOOL_GROUPS,
+    maskSecretPath: (p) => p
+  });
+  await new Promise((r) => handle.server.once("listening", r));
+  const base = `http://127.0.0.1:${handle.server.address().port}`;
+  try {
+    // /api/state trims, filters invalid entries, and deduplicates manually-edited config entries
+    const st0 = await (await fetch(`${base}/api/state`, { headers: { "X-CSRF-Token": handle.csrfToken } })).json();
+    assert.deepEqual(st0.policy?.nonDestructiveTools, ["run_script", "edit_file"]);
+
+    // Reject oversized array (>200) BEFORE deduplication even when all entries are duplicates
+    const rTooMany = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: Array(201).fill("run_script") })
+    });
+    assert.equal(rTooMany.status, 400);
+    assert.match(((await rTooMany.json()).error || ""), /maximum length/i);
+
+    // Reject non-array
+    const rBadType = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: "run_script" })
+    });
+    assert.equal(rBadType.status, 400);
+
+    // Reject empty/non-string element
+    const rBadItem = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: ["edit_file", 42] })
+    });
+    assert.equal(rBadItem.status, 400);
+
+    // Reject unknown tool via validatePolicyPatch
+    const rUnknown = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: ["run_scrpt"] })
+    });
+    assert.equal(rUnknown.status, 400);
+    const rUnknownBody = await rUnknown.json();
+    assert.match(rUnknownBody.error || "", /run_script/);
+
+    // Accept valid list, trim & deduplicate, persist & expose in /api/state
+    const rOk = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: [" run_script ", "edit_file", "run_script", "mcp_ext_demo__ping"] })
+    });
+    assert.equal(rOk.status, 200);
+    const rOkBody = await rOk.json();
+    assert.equal(rOkBody.ok, true);
+    assert.deepEqual(rOkBody.restartRequired, []);
+    assert.deepEqual(rOkBody.nonDestructiveTools, ["run_script", "edit_file", "mcp_ext_demo__ping"]);
+    assert.deepEqual(cfg.nonDestructiveTools, ["run_script", "edit_file", "mcp_ext_demo__ping"]);
+
+    const st1 = await (await fetch(`${base}/api/state`, { headers: { "X-CSRF-Token": handle.csrfToken } })).json();
+    assert.deepEqual(st1.policy?.nonDestructiveTools, ["run_script", "edit_file", "mcp_ext_demo__ping"]);
+
+    // Clear with empty array
+    const rClr = await fetch(`${base}/api/policy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": handle.csrfToken },
+      body: JSON.stringify({ nonDestructiveTools: [] })
+    });
+    assert.equal(rClr.status, 200);
+    assert.deepEqual(cfg.nonDestructiveTools, []);
+  } finally {
+    handle.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -2963,6 +2963,9 @@ export function startAdminConsole({
             allowAllPaths: Boolean(cfg.allowAllPaths),
             allowedRoots: Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [],
             enabledToolGroups: Array.isArray(cfg.enabledToolGroups) ? cfg.enabledToolGroups : [],
+            nonDestructiveTools: Array.isArray(cfg.nonDestructiveTools)
+              ? [...new Set(cfg.nonDestructiveTools.filter((n) => typeof n === "string").map((n) => n.trim()).filter(Boolean))]
+              : [],
             externalMcpServers: (cfg.externalMcpServers && typeof cfg.externalMcpServers === "object") ? cfg.externalMcpServers : {},
             autoOpenStudio: ["on-client", "on-start", "off"].includes(String(cfg.autoOpenStudio || "").toLowerCase())
               ? String(cfg.autoOpenStudio).toLowerCase()
@@ -2997,8 +3000,8 @@ export function startAdminConsole({
         const allowedKeys = [
           "readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard",
           "authMode", "allowAllPaths", "allowedRoots", "tunnelMode", "securityProfile",
-          "pauseWrites", "externalMcpServers", "enabledToolGroups", "visionProxyUrl",
-          "allowedOrigins", "autoOpenStudio", "studioWindowMode"
+          "pauseWrites", "externalMcpServers", "enabledToolGroups", "nonDestructiveTools",
+          "visionProxyUrl", "allowedOrigins", "autoOpenStudio", "studioWindowMode"
         ];
         const patch = {};
         const boolKeys = new Set(["readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard", "allowAllPaths", "pauseWrites"]);
@@ -3038,6 +3041,29 @@ export function startAdminConsole({
                 return;
               }
               patch[k] = w;
+            } else if (k === "nonDestructiveTools") {
+              if (!Array.isArray(body[k])) {
+                writeJson(res, 400, { ok: false, error: "nonDestructiveTools must be an array of valid tool name strings." });
+                return;
+              }
+              if (body[k].length > 200) {
+                writeJson(res, 400, { ok: false, error: "nonDestructiveTools exceeds maximum length (200)." });
+                return;
+              }
+              const seen = new Set();
+              const cleaned = [];
+              for (const item of body[k]) {
+                if (typeof item !== "string" || !item.trim()) {
+                  writeJson(res, 400, { ok: false, error: "nonDestructiveTools entries must be non-empty tool name strings." });
+                  return;
+                }
+                const trimmed = item.trim();
+                if (!seen.has(trimmed)) {
+                  seen.add(trimmed);
+                  cleaned.push(trimmed);
+                }
+              }
+              patch[k] = cleaned;
             } else {
               patch[k] = body[k];
             }
@@ -3049,7 +3075,15 @@ export function startAdminConsole({
           return;
         }
         const updated = updateConfig(patch);
-        writeJson(res, 200, { ok: true, policy: patch, version, updatedKeys: Object.keys(patch), restartRequired: validation.restartRequired || [], allowedRoots: updated.allowedRoots });
+        writeJson(res, 200, {
+          ok: true,
+          policy: patch,
+          version,
+          updatedKeys: Object.keys(patch),
+          restartRequired: validation.restartRequired || [],
+          allowedRoots: updated.allowedRoots,
+          nonDestructiveTools: Array.isArray(updated.nonDestructiveTools) ? updated.nonDestructiveTools : []
+        });
         return;
       }
 

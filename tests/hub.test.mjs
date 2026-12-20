@@ -2279,3 +2279,75 @@ test("admin-console: theme toggle, client remarks API & bar chart visualization 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("config.nonDestructiveTools downgrades listed tools without escalating to readOnlyHint", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const hubDir = path.join(repoRoot, "hub");
+
+  async function listToolsWithConfig(extraCfg) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-test-nondestructive-"));
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+      host: "127.0.0.1",
+      port: 29971,
+      adminPort: 29972,
+      allowedRoots: [dir],
+      disableUpdateCheck: true,
+      disableAdminConsole: true,
+      enabledToolGroups: ["core", "exec"],
+      ...extraCfg
+    }, null, 2));
+
+    const child = spawn(process.execPath, [path.join(hubDir, "server.mjs"), "--stdio"], {
+      env: { ...process.env, GEMINI_HUB_DATA_DIR: dir, GEMINI_HUB_NO_NOTIFY: "1" },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let buf = "", nextId = 1;
+    const pending = new Map();
+    child.stdout.on("data", (d) => {
+      buf += d.toString();
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || "";
+      for (const l of lines) {
+        if (!l.trim()) continue;
+        const m = JSON.parse(l);
+        if (m.id && pending.has(m.id)) {
+          pending.get(m.id)(m);
+          pending.delete(m.id);
+        }
+      }
+    });
+    const rpc = (method, params) => new Promise((res, rej) => {
+      const id = nextId++;
+      const t = setTimeout(() => rej(new Error("timeout " + method)), 10000);
+      pending.set(id, (m) => { clearTimeout(t); res(m); });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+    try {
+      await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "g", version: "1.0" } });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      const list = await rpc("tools/list", {});
+      return new Map((list.result?.tools || []).map((t) => [t.name, t.annotations]));
+    } finally {
+      child.kill();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 1) Default (omitted): run_script and edit_file remain destructiveHint=true
+  const defaultMap = await listToolsWithConfig({});
+  assert.deepEqual(defaultMap.get("run_script"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+  assert.deepEqual(defaultMap.get("edit_file"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+  assert.deepEqual(defaultMap.get("read_file"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+
+  // 2) Configured whitelist: downgrades listed tools to destructiveHint=false (never readOnlyHint=true),
+  //    preserves readOnlyHint=true for read-only tools, ignores invalid entries, keeps unlisted tools destructive
+  const customMap = await listToolsWithConfig({
+    nonDestructiveTools: [" run_script ", "edit_file", "read_file", "", null, 123, { bad: true }]
+  });
+  assert.deepEqual(customMap.get("run_script"), { readOnlyHint: false, destructiveHint: false, openWorldHint: false });
+  assert.deepEqual(customMap.get("edit_file"), { readOnlyHint: false, destructiveHint: false, openWorldHint: false });
+  assert.deepEqual(customMap.get("read_file"), { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+  assert.deepEqual(customMap.get("run_checks"), { readOnlyHint: false, destructiveHint: false, openWorldHint: false });
+  assert.deepEqual(customMap.get("run_shell"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+  assert.deepEqual(customMap.get("fs_manage"), { readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+});

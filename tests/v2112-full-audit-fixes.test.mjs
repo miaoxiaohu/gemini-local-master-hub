@@ -471,7 +471,9 @@ test("v2.11.2 P1/Opt: Admin Console CSP nonce, Origin guard, computeEndpoints, s
   await new Promise((r) => handle.server.once("listening", r));
   const port = handle.port;
   const base = `http://127.0.0.1:${port}`;
+  const prevTunnelOverride = process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
   try {
+    delete process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
     const htmlRes = await fetch(`${base}/`);
     assert.equal(htmlRes.status, 200);
     const csp = htmlRes.headers.get("content-security-policy") || "";
@@ -528,6 +530,8 @@ test("v2.11.2 P1/Opt: Admin Console CSP nonce, Origin guard, computeEndpoints, s
     assert.equal(deleted.status, 200);
     assert.equal((await deleted.json()).ok, true);
   } finally {
+    if (prevTunnelOverride === undefined) delete process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
+    else process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE = prevTunnelOverride;
     handle.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -965,7 +969,9 @@ test("v2.11.2 Gemini cross-audit #1, #4, #5, #6, #7, #8, #13, #14 source invaria
     maskSecretPath: (p) => `${String(p).slice(0, 9)}****`
   });
   await new Promise((r) => handle.server.once("listening", r));
+  const prevTunnelOverride = process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
   try {
+    delete process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
     const base = `http://127.0.0.1:${handle.port}`;
     const stRes = await fetch(`${base}/api/state`, { headers: { "X-CSRF-Token": handle.csrfToken } });
     const st = await stRes.json();
@@ -976,6 +982,8 @@ test("v2.11.2 Gemini cross-audit #1, #4, #5, #6, #7, #8, #13, #14 source invaria
     assert.match(html, /const rawRoots =/);
     assert.match(html, /全局已关/);
   } finally {
+    if (prevTunnelOverride === undefined) delete process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE;
+    else process.env.GEMINI_HUB_TUNNEL_MODE_OVERRIDE = prevTunnelOverride;
     handle.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

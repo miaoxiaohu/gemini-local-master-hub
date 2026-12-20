@@ -4327,13 +4327,22 @@ function createMcpServer(requestContext = {}) {
     const origList = handlers.get("tools/list");
     if (typeof origList === "function") {
       handlers.set("tools/list", async (request, extra) => {
+        syncConfigFromDiskIfChanged();
         const res = await origList(request, extra);
+        const extraNonDestructive = new Set(
+          Array.isArray(config.nonDestructiveTools)
+            ? config.nonDestructiveTools
+                .filter((n) => typeof n === "string")
+                .map((n) => n.trim())
+                .filter(Boolean)
+            : []
+        );
         for (const t of res?.tools || []) {
           if (t?.inputSchema && typeof t.inputSchema === "object") delete t.inputSchema.$schema;
           if (t?.name && !t.annotations) {
             if (READ_ONLY_ANNOTATION_TOOLS.has(t.name)) {
               t.annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-            } else if (NON_DESTRUCTIVE_MIXED_TOOLS.has(t.name)) {
+            } else if (NON_DESTRUCTIVE_MIXED_TOOLS.has(t.name) || extraNonDestructive.has(t.name)) {
               t.annotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
             } else {
               t.annotations = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };

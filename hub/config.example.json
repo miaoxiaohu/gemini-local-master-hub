@@ -10,6 +10,7 @@
   "securityProfile": "power",
   "pauseWrites": false,
   "enabledToolGroups": [],
+  "nonDestructiveTools": [],
   "clientPaths": {},
   "allowedOrigins": [],
   "oauthAccessTtlSec": 2592000,

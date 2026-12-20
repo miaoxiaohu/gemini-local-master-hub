@@ -2415,6 +2415,21 @@ test("validatePolicyPatch and Admin Console /api/policy validate, normalize & pe
   await new Promise((r) => handle.server.once("listening", r));
   const base = `http://127.0.0.1:${handle.server.address().port}`;
   try {
+    // Verify Admin Console HTML renders nonDestructiveTools UI without inline onclick & with valid JS
+    const htmlRes = await fetch(`${base}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('id="nonDestructiveToolsCard"'), "Expected nonDestructiveToolsCard in console HTML");
+    assert.ok(html.includes('id="nonDestructiveToolsBox"'), "Expected nonDestructiveToolsBox in console HTML");
+    assert.ok(html.includes('id="nonDestructiveExtraInput"'), "Expected nonDestructiveExtraInput in console HTML");
+    assert.ok(html.includes('id="ndPresetBtn"'), "Expected ndPresetBtn in console HTML");
+    assert.ok(html.includes('id="ndClearBtn"'), "Expected ndClearBtn in console HTML");
+    assert.ok(html.includes('id="saveNonDestructiveBtn"'), "Expected saveNonDestructiveBtn in console HTML");
+    assert.ok(!html.includes('onclick="'), "Admin Console HTML must not contain inline onclick handlers");
+    const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1].includes("renderNonDestructiveToolsUi"), "Expected renderNonDestructiveToolsUi in inline script");
+    assert.doesNotThrow(() => new Function(scriptMatch[1]), "Rendered Admin Console <script> must parse cleanly");
+
     // /api/state trims, filters invalid entries, and deduplicates manually-edited config entries
     const st0 = await (await fetch(`${base}/api/state`, { headers: { "X-CSRF-Token": handle.csrfToken } })).json();
     assert.deepEqual(st0.policy?.nonDestructiveTools, ["run_script", "edit_file"]);

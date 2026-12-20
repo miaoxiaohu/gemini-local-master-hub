@@ -1176,6 +1176,26 @@ function renderConsoleHtml(csrfToken, cspNonce = "") {
           </div>
         </div>
 
+        <div class="card" style="margin-bottom:16px;" id="nonDestructiveToolsCard">
+          <div class="card-head">
+            <div>
+              <div class="card-title" data-i18n="nonDestructiveTitle">免高危确认白名单 (nonDestructiveTools)</div>
+              <div class="row-desc">勾选后将该工具的 MCP 注解从 destructiveHint=true 降为 false（仍保持 readOnlyHint=false 及服务端安全策略不变）；保存后请在 Gemini 重连刷新工具列表</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="tag off" id="nonDestructiveCountTag">已选 0 项</span>
+              <button id="ndPresetBtn">推荐预设</button>
+              <button id="ndClearBtn">清空</button>
+              <button class="primary" id="saveNonDestructiveBtn">保存白名单</button>
+            </div>
+          </div>
+          <div id="nonDestructiveToolsBox" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="row-desc" style="white-space:nowrap;">外部扩展工具 (mcp_ext_*):</span>
+            <input type="text" id="nonDestructiveExtraInput" class="mono" style="flex:1;min-width:200px;font-size:11.5px;" placeholder="可选，多个工具名用逗号或空格分隔（如 mcp_ext_demo__ping）">
+          </div>
+        </div>
+
         <div class="card" style="margin-bottom:16px;" id="permissionCenterCard">
           <div class="card-head">
             <div>
@@ -1411,7 +1431,7 @@ const I18N = {
     agentsTitle: "本机可插拔多智能体", mcpHubTitle: "外部 stdio MCP 聚合", scanMcp: "扫描本机 IDE",
     popupTitle: "桌面面板弹出与更新", autoOpenLabel: "自动弹出时机", autoOpenDesc: "每次启动最多自动弹 1 次，绝不重复叠开窗口",
     winModeLabel: "窗口形态", winModeDesc: "独立小窗使用无地址栏 App 窗口", endpointsTitle: "MCP 接入端点与穿透",
-    secTitle: "实时安全策略", permCenterTitle: "客户端精细权限中心（Permission Center）",
+    secTitle: "实时安全策略", nonDestructiveTitle: "免高危确认白名单 (nonDestructiveTools)", permCenterTitle: "客户端精细权限中心（Permission Center）",
     auditCallsChartTitle: "Top 10 工具调用量（柱状图）", auditRightChartTitle: "耗时与趋势（柱状图）",
     metricsTitle: "单工具调用统计与耗时（P95 / 错误率）", auditTitle: "工具调用审计日志（已脱敏）"
   },
@@ -1424,7 +1444,7 @@ const I18N = {
     agentsTitle: "Pluggable Local Agents", mcpHubTitle: "External stdio MCP Hub", scanMcp: "Scan Local IDEs",
     popupTitle: "Desktop Window & Updates", autoOpenLabel: "Auto-Open Trigger", autoOpenDesc: "Opens at most once per session — never stacks windows",
     winModeLabel: "Window Mode", winModeDesc: "App mode opens a frameless desktop window", endpointsTitle: "Endpoints & Tunnel",
-    secTitle: "Live Security Policy", permCenterTitle: "Per-Client Permission Center",
+    secTitle: "Live Security Policy", nonDestructiveTitle: "Non-Destructive Tools Whitelist", permCenterTitle: "Per-Client Permission Center",
     auditCallsChartTitle: "Top 10 Tools Volume (Bar Chart)", auditRightChartTitle: "Latency & Trend (Bar Chart)",
     metricsTitle: "Tool Latency & Error Rate (P95)", auditTitle: "Tool Audit Log (Redacted)"
   }
@@ -1842,6 +1862,8 @@ async function refreshAll() {
     '<div class="row" style="padding:6px 0;"><span class="mono" style="font-size:12px;word-break:break-all;">' + esc(r) + '</span><button class="danger" data-action="remove-root" data-val="' + encodeURIComponent(r) + '">×</button></div>'
   ).join("") || '<div class="row-desc">暂无白名单目录</div>';
 
+  renderNonDestructiveToolsUi(s.policy, s.toolGroupsCatalog);
+
   document.getElementById("agentsGrid").innerHTML = (s.agents || []).map((a) =>
     '<div class="agent-item"><div class="agent-top"><strong style="font-size:13px;color:var(--text-strong);">' + esc(a.label) + '</strong><label class="switch"><input type="checkbox" ' + (a.enabled ? "checked" : "") + ' data-action="toggle-agent" data-val="' + encodeURIComponent(a.id) + '"><span class="slider"></span></label></div>' +
     '<div><span class="tag ' + (a.installed ? "ok" : "off") + '">' + (a.installed ? "已安装" : "未找到") + '</span> <span class="mono" style="font-size:11px;color:var(--text-3);">' + esc(a.id) + '</span></div>' +
@@ -2229,6 +2251,116 @@ document.getElementById("revokeAllBtn").onclick = async () => {
   if (!confirm("吊销全部 OAuth 2.1 Token？")) return;
   const r = await apiPost("/api/oauth/revoke-all");
   toast("已吊销 " + r.revokedTokens + " 个 Token");
+  await refreshAll();
+};
+
+const ND_READ_ONLY_TOOLS = new Set([
+  "list_dir", "read_file", "find_files", "grep_search", "code_outline",
+  "batch_read", "batch_outline", "batch_search", "project_bootstrap", "git_inspect",
+  "system_inspect",
+  "list_antigravity_conversations", "read_conversation_transcript",
+  "get_task_status", "list_tasks",
+  "desktop_list_windows", "desktop_get_window_state", "desktop_get_desktop_state"
+]);
+const ND_BUILTIN_MIXED_TOOLS = new Set([
+  "run_checks", "project_diagnostics", "local_memory", "mcp_hub",
+  "run_pipeline", "terminal_session", "browser_ask_user",
+  "desktop_bring_to_front", "desktop_clipboard",
+  "wait_task", "desktop_ocr_find", "desktop_find_image", "vision_inspect"
+]);
+const ND_RECOMMENDED_TOOLS = ["edit_file", "batch_edit", "run_script", "cancel_task", "desktop_scroll"];
+const ND_RECOMMENDED_SET = new Set(ND_RECOMMENDED_TOOLS);
+
+function collectNonDestructiveSelection() {
+  const seen = new Set();
+  const list = [];
+  document.querySelectorAll('input[data-nd-tool]:checked').forEach((cb) => {
+    const v = String(cb.value || "").trim();
+    if (v && !seen.has(v)) { seen.add(v); list.push(v); }
+  });
+  const extraInput = document.getElementById("nonDestructiveExtraInput");
+  const rawExtra = extraInput ? String(extraInput.value || "") : "";
+  for (const part of rawExtra.split(/[\\s,，]+/)) {
+    const v = part.trim();
+    if (v && !seen.has(v)) { seen.add(v); list.push(v); }
+  }
+  return list;
+}
+
+function updateNonDestructiveCount() {
+  const tag = document.getElementById("nonDestructiveCountTag");
+  if (!tag) return;
+  const count = collectNonDestructiveSelection().length;
+  tag.textContent = "已选 " + count + " 项";
+  tag.className = "tag " + (count > 0 ? "ok" : "off");
+}
+
+function renderNonDestructiveToolsUi(policy, catalog) {
+  const box = document.getElementById("nonDestructiveToolsBox");
+  if (!box) return;
+  const currentList = Array.isArray(policy?.nonDestructiveTools)
+    ? [...new Set(policy.nonDestructiveTools.filter((n) => typeof n === "string").map((n) => n.trim()).filter(Boolean))]
+    : [];
+  const currentSet = new Set(currentList);
+  const groups = (catalog && typeof catalog === "object") ? catalog : {};
+  const renderedBuiltins = new Set();
+  const rowsHtml = [];
+
+  for (const [groupName, tools] of Object.entries(groups)) {
+    if (!Array.isArray(tools)) continue;
+    const destructiveTools = tools.filter((t) => !ND_READ_ONLY_TOOLS.has(t) && !ND_BUILTIN_MIXED_TOOLS.has(t));
+    if (!destructiveTools.length) continue;
+    const chips = destructiveTools.map((t) => {
+      renderedBuiltins.add(t);
+      const checked = currentSet.has(t) ? " checked" : "";
+      const recBadge = ND_RECOMMENDED_SET.has(t) ? ' <span style="font-size:10px;color:var(--ok);">推荐</span>' : "";
+      return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;padding:3px 7px;border:1px solid var(--border);border-radius:6px;cursor:pointer;">' +
+        '<input type="checkbox" data-nd-tool="1" value="' + escAttr(t) + '"' + checked + '> <span class="mono">' + esc(t) + '</span>' + recBadge + '</label>';
+    }).join(" ");
+    rowsHtml.push(
+      '<div style="display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--border);border-radius:8px;">' +
+        '<span class="tag off mono" style="min-width:68px;text-align:center;margin-top:2px;">' + esc(groupName) + '</span>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:6px;flex:1;">' + chips + '</div>' +
+      '</div>'
+    );
+  }
+
+  box.innerHTML = rowsHtml.length
+    ? rowsHtml.join("")
+    : '<div class="row-desc">暂无可降级的高危工具目录</div>';
+
+  const extraItems = currentList.filter((t) => !renderedBuiltins.has(t));
+  const extraInput = document.getElementById("nonDestructiveExtraInput");
+  if (extraInput) extraInput.value = extraItems.join(", ");
+  updateNonDestructiveCount();
+}
+
+document.getElementById("nonDestructiveToolsBox").addEventListener("change", (e) => {
+  if (e.target && e.target.matches('input[data-nd-tool]')) updateNonDestructiveCount();
+});
+document.getElementById("nonDestructiveExtraInput").addEventListener("input", () => updateNonDestructiveCount());
+document.getElementById("ndPresetBtn").onclick = () => {
+  document.querySelectorAll('input[data-nd-tool]').forEach((cb) => {
+    cb.checked = ND_RECOMMENDED_SET.has(cb.value);
+  });
+  updateNonDestructiveCount();
+  toast("已勾选 " + ND_RECOMMENDED_TOOLS.length + " 项推荐预设，点击「保存白名单」生效");
+};
+document.getElementById("ndClearBtn").onclick = () => {
+  document.querySelectorAll('input[data-nd-tool]').forEach((cb) => { cb.checked = false; });
+  const extraInput = document.getElementById("nonDestructiveExtraInput");
+  if (extraInput) extraInput.value = "";
+  updateNonDestructiveCount();
+  toast("已清空选择，点击「保存白名单」生效");
+};
+document.getElementById("saveNonDestructiveBtn").onclick = async () => {
+  const nextList = collectNonDestructiveSelection();
+  const r = await apiPost("/api/policy", { nonDestructiveTools: nextList });
+  if (!r || r.ok === false) {
+    toast(r?.error || "保存白名单失败");
+    return;
+  }
+  toast("已保存 " + (r.nonDestructiveTools?.length ?? nextList.length) + " 项白名单；请在 Gemini 重连刷新工具列表");
   await refreshAll();
 };
 async function refreshClientPermissions() {

@@ -233,7 +233,9 @@ function boundMemoryTail(text, { maxChars = 12000, tailLines = 0 } = {}) {
 
 export function localMemorySafe({ action = "read", query = "", entry = "", memoryPath, sidecarPath, handoffPath = "", authorLabel = "", maxMainLines = 100, maxChars = 12000, tailLines = 0 }) {
   const readIfExists = (p) => (p && fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "");
-  const resolvedHandoffPath = handoffPath || (memoryPath ? path.join(path.dirname(memoryPath), "MEMORY.handoff.md") : "");
+  const resolvedHandoffPath = handoffPath === null
+    ? ""
+    : (handoffPath || (memoryPath ? path.join(path.dirname(memoryPath), "MEMORY.handoff.md") : ""));
 
   if (action === "read") {
     const mainText = readIfExists(memoryPath);

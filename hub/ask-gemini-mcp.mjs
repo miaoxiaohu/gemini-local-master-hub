@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ask-gemini-mcp.mjs (v0.2.3)
+ * ask-gemini-mcp.mjs (v0.2.4)
  * Lightweight MCP stdio server + CLI bridge allowing Antigravity (or any MCP client)
  * to offload heavy tasks to local Gemini Desktop (connected to gemini-local-master-hub)
  * using background UIA injection + Hub write_file receipt protocol (zero Agent Room dependency).
@@ -83,11 +83,11 @@ function readHubConfigSafe(hubDir = HUB_DIR) {
   }
 }
 
-function isDirAllowedByHubConfig(dirPath, cfg) {
+export function isDirAllowedByHubConfig(dirPath, cfg) {
   if (!cfg || typeof cfg !== "object") return true;
   if (cfg.allowAllPaths) return true;
   const roots = Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots.filter((r) => typeof r === "string" && r.trim()) : [];
-  if (roots.length === 0) return true;
+  if (roots.length === 0) return false;
   const isCaseInsens = process.platform === "win32" || process.platform === "darwin";
   const norm = (p) => {
     const r = path.resolve(p);
@@ -1049,7 +1049,7 @@ export async function handleRpc(msg) {
         result: {
           protocolVersion: params?.protocolVersion || "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "ask-gemini", version: "0.2.3" }
+          serverInfo: { name: "ask-gemini", version: "0.2.4" }
         }
       });
     }

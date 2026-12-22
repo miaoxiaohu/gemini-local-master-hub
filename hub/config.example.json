@@ -24,6 +24,8 @@
   "readOnlyMode": false,
   "disableShell": false,
   "allowAllPaths": false,
+  "strictBuiltInPaths": false,
+  "allowBuiltInMcpScan": false,
   "allowedRoots": [
     "D:\\projects"
   ],

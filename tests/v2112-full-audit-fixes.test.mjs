@@ -912,9 +912,10 @@ test("v2.11.2 Gemini cross-audit #1, #4, #5, #6, #7, #8, #13, #14 source invaria
   const scanCheckIdx = srvSrc.indexOf("if (sensitiveScan) return config.allowBuiltInMcpScan !== true;");
   assert.ok(oauthCheckIdx > 0 && scanCheckIdx > oauthCheckIdx, "OAuth/sub-client restriction must run BEFORE allowBuiltInMcpScan check");
 
-  // #4 DevTools default tab binding, legacy <1.0 detection, pageIdx normalization, closeDevtoolsBridge generation bump
+  // #4 DevTools default tab binding, legacy <1.0 detection, pageIdx scoped to select_page/close_page only, closeDevtoolsBridge generation bump
   assert.match(dtSrc, /function scriptSupportsNoPageIdRouting/);
-  assert.match(dtSrc, /rawExplicitPageId = cleanArgs\.pageId !== undefined \? cleanArgs\.pageId : cleanArgs\.pageIdx/);
+  assert.match(dtSrc, /const acceptsLegacyPageIdx = toolName === "select_page" \|\| toolName === "close_page";/);
+  assert.match(dtSrc, /acceptsLegacyPageIdx \? cleanArgs\.pageIdx : undefined/);
   assert.match(dtSrc, /Query list_pages directly rather than parsing untrusted webpage DOM\/console output/);
   assert.match(dtSrc, /export function closeDevtoolsBridge\(\)\s*\{\s*connectGeneration \+= 1;\s*connectingPromise = null;\s*return resetClient\(\);/s);
 

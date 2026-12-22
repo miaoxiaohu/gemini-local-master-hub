@@ -35,6 +35,7 @@ export function registerAgentTaskTools(server, ctx) {
     activeTaskCancels,
     tasks,
     isSensitivePathSafe,
+    assertPathNotSensitiveSafe,
     hasRestrictedClientRoots,
     getEffectiveDefaultWorkspace,
     localMemorySafe,
@@ -123,6 +124,8 @@ export function registerAgentTaskTools(server, ctx) {
       const p = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
       if (typeof hasRestrictedClientRoots === "function" && hasRestrictedClientRoots()) {
         resolvePathSafe(p);
+      } else if (typeof assertPathNotSensitiveSafe === "function") {
+        assertPathNotSensitiveSafe(p);
       }
       if (typeof isSensitivePathSafe === "function" && isSensitivePathSafe(p)) {
         return { content: [{ type: "text", text: "Access denied: conversation transcript is inside a blocked sensitive path." }], isError: true };
@@ -656,8 +659,13 @@ export function registerAgentTaskTools(server, ctx) {
         if (typeof hasRestrictedClientRoots === "function" && hasRestrictedClientRoots()) {
           resolvePathSafe(memoryPath);
           resolvePathSafe(sidecarPath);
+          if (handoffPath) resolvePathSafe(handoffPath);
+        } else if (typeof assertPathNotSensitiveSafe === "function") {
+          assertPathNotSensitiveSafe(memoryPath);
+          assertPathNotSensitiveSafe(sidecarPath);
+          if (handoffPath) assertPathNotSensitiveSafe(handoffPath);
         }
-        if (typeof isSensitivePathSafe === "function" && (isSensitivePathSafe(memoryPath) || isSensitivePathSafe(sidecarPath))) {
+        if (typeof isSensitivePathSafe === "function" && (isSensitivePathSafe(memoryPath) || isSensitivePathSafe(sidecarPath) || (handoffPath && isSensitivePathSafe(handoffPath)))) {
           return { content: [{ type: "text", text: "[local_memory security] Access denied: memory path is inside a blocked sensitive path." }], isError: true };
         }
         const res = localMemorySafe({

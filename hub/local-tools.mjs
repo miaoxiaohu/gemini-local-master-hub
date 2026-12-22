@@ -1230,14 +1230,72 @@ export function fsManageSafe({
   }
 
   const verifyDirectoryTreeSafe = (rootSrc, rootDst, opName) => {
+    const isCaseInsens = process.platform === "win32" || process.platform === "darwin";
+    const normKey = (p) => (isCaseInsens ? path.resolve(p).toLowerCase() : path.resolve(p));
+    const isSameOrAncestorKey = (ancestorKey, descendantKey) => {
+      if (descendantKey === ancestorKey) return true;
+      const pref = ancestorKey.endsWith(path.sep) ? ancestorKey : ancestorKey + path.sep;
+      return descendantKey.startsWith(pref);
+    };
+    const canonReal = (p) => {
+      return (process.platform === "win32" && typeof fs.realpathSync?.native === "function")
+        ? fs.realpathSync.native(p)
+        : fs.realpathSync(p);
+    };
+    let cycleFound = null;
+    const verifySymlinkPostDestination = (srcLinkPath, dstLinkPath) => {
+      if (!dstLinkPath) return;
+      let rawTarget;
+      try {
+        rawTarget = fs.readlinkSync(srcLinkPath);
+      } catch {
+        throw new Error(`Access denied: unreadable symbolic link "${srcLinkPath}" during ${opName}.`);
+      }
+      const cleanedTarget = process.platform === "win32" ? rawTarget.replace(/^\\\\\?\\/, "") : rawTarget;
+      if (!path.isAbsolute(cleanedTarget)) {
+        const postDestTarget = path.resolve(path.dirname(dstLinkPath), cleanedTarget);
+        resolvePathSafe(postDestTarget);
+        const postParentHit = checkSensitiveParent(postDestTarget);
+        if (postParentHit && postParentHit.blocked) {
+          throw new Error(`Access denied (SensitivePathGuard): ${postParentHit.reason}`);
+        }
+      }
+    };
     let rootLstat;
     try { rootLstat = fs.lstatSync(rootSrc); } catch { return; }
-    if (!rootLstat.isDirectory()) return;
+    let walkRoot = rootSrc;
+    let rootIsSymlink = false;
+    if (rootLstat.isSymbolicLink()) {
+      rootIsSymlink = true;
+      verifySymlinkPostDestination(rootSrc, rootDst);
+      let realTarget;
+      try {
+        realTarget = canonReal(rootSrc);
+      } catch {
+        // Dangling symlink: resolvePathSafe(rootSrc) & verifySymlinkPostDestination already verified target syntax/root/sensitivity
+        return;
+      }
+      resolvePathSafe(realTarget);
+      const targetParentHit = checkSensitiveParent(realTarget);
+      if (targetParentHit && targetParentHit.blocked) {
+        throw new Error(`Access denied (SensitivePathGuard): ${targetParentHit.reason}`);
+      }
+      let targetStat;
+      try { targetStat = fs.statSync(realTarget); } catch { return; }
+      if (!targetStat.isDirectory()) return;
+      walkRoot = realTarget;
+    } else if (!rootLstat.isDirectory()) {
+      return;
+    }
     const MAX_VERIFY_ENTRIES = 50000;
-    const stack = [[rootSrc, rootDst]];
+    const visitedDirs = new Set();
+    let rootRealKey;
+    try { rootRealKey = normKey(canonReal(walkRoot)); } catch { rootRealKey = normKey(walkRoot); }
+    visitedDirs.add(rootRealKey);
+    const stack = [[walkRoot, rootDst, rootIsSymlink, rootRealKey]];
     let visited = 0;
     while (stack.length > 0) {
-      const [curSrc, curDst] = stack.pop();
+      const [curSrc, curDst, insideSymlink, curRealKey] = stack.pop();
       const entries = fs.readdirSync(curSrc, { withFileTypes: true });
       for (const e of entries) {
         visited++;
@@ -1257,15 +1315,38 @@ export function fsManageSafe({
           childDst = path.join(curDst, e.name);
           resolvePathSafe(childDst);
         }
-        if (!e.isSymbolicLink() && e.isDirectory()) {
-          stack.push([childSrc, childDst]);
+        if (e.isSymbolicLink()) {
+          if (!insideSymlink) {
+            verifySymlinkPostDestination(childSrc, childDst);
+          }
+          try {
+            const realChild = canonReal(childSrc);
+            if (fs.statSync(realChild).isDirectory()) {
+              const k = normKey(realChild);
+              if (isSameOrAncestorKey(k, curRealKey) || isSameOrAncestorKey(k, rootRealKey)) {
+                if (!cycleFound) cycleFound = { link: childSrc, target: realChild };
+              }
+              if (!visitedDirs.has(k)) {
+                visitedDirs.add(k);
+                stack.push([realChild, childDst, true, k]);
+              }
+            }
+          } catch {}
+        } else if (e.isDirectory()) {
+          let k;
+          try { k = normKey(canonReal(childSrc)); } catch { k = normKey(childSrc); }
+          if (!visitedDirs.has(k)) {
+            visitedDirs.add(k);
+            stack.push([childSrc, childDst, insideSymlink, k]);
+          }
         }
       }
     }
+    return { cycleFound };
   };
 
   if (action === "delete") {
-    verifyDirectoryTreeSafe(src, null, "delete");
+    const deleteTreeInfo = verifyDirectoryTreeSafe(src, null, "delete");
     if (backupOnDelete && trashDir) {
       const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
       const normCmp = (p) => (isCaseInsensitive ? p.toLowerCase() : p);
@@ -1286,6 +1367,9 @@ export function fsManageSafe({
         fs.renameSync(src, trashTarget);
       } catch (err) {
         if (err?.code === "EXDEV") {
+          if (deleteTreeInfo?.cycleFound) {
+            throw new Error(`Refusing cross-device backup-delete of directory containing cyclic symlink/junction "${deleteTreeInfo.cycleFound.link}" -> "${deleteTreeInfo.cycleFound.target}".`);
+          }
           try {
             fs.cpSync(src, trashTarget, { recursive: true });
             fs.rmSync(src, { recursive: true, force: true });
@@ -1316,7 +1400,7 @@ export function fsManageSafe({
     throw new Error(`Access denied (SensitivePathGuard): ${dstParentHit.reason}`);
   }
   // If copying/moving a directory, verify no descendant resolves to a sensitive path or escapes via symlink (fail-closed)
-  verifyDirectoryTreeSafe(src, dst, action);
+  const srcTreeInfo = verifyDirectoryTreeSafe(src, dst, action);
   const isCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
   const samePathExact = src === dst;
   let samePathFolded = isCaseInsensitive ? src.toLowerCase() === dst.toLowerCase() : samePathExact;
@@ -1357,6 +1441,9 @@ export function fsManageSafe({
     if (samePathFolded) {
       throw new Error(`Cannot copy a file onto itself: ${src}`);
     }
+    if (srcTreeInfo?.cycleFound) {
+      throw new Error(`Refusing recursive copy: directory contains cyclic symlink/junction "${srcTreeInfo.cycleFound.link}" -> "${srcTreeInfo.cycleFound.target}".`);
+    }
     fs.cpSync(src, dst, { recursive: true, force: overwrite });
     return { ok: true, action, source: src, destination: dst };
   }
@@ -1374,6 +1461,9 @@ export function fsManageSafe({
         fs.renameSync(src, dst);
       } catch (err) {
         if (err?.code === "EXDEV") {
+          if (srcTreeInfo?.cycleFound) {
+            throw new Error(`Refusing cross-device move: directory contains cyclic symlink/junction "${srcTreeInfo.cycleFound.link}" -> "${srcTreeInfo.cycleFound.target}".`);
+          }
           // Stage copy onto destination device first so a midway EXDEV copy error never leaves dst corrupted
           stageDst = `${dst}.hub_move_stage_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
           fs.cpSync(src, stageDst, { recursive: true, force: true });
@@ -1827,10 +1917,42 @@ export async function projectBootstrapSafe(projectDir, { memoryPath, sidecarPath
   }
 
   let memoryHits = [];
-  try {
-    const mem = localMemorySafe({ action: "search", query: projectName, memoryPath, sidecarPath });
-    memoryHits = (mem.matches || []).slice(0, 15);
-  } catch {}
+  if (memoryPath || sidecarPath) {
+    try {
+      const isSensResolved = (p) => {
+        if (!p) return false;
+        if (isSens(p)) return true;
+        try {
+          const real = (process.platform === "win32" && typeof fs.realpathSync?.native === "function")
+            ? fs.realpathSync.native(p)
+            : fs.realpathSync(p);
+          if (real && isSens(real)) return true;
+        } catch {
+          try {
+            const rawLink = fs.readlinkSync(p);
+            const cleanedLink = process.platform === "win32" ? rawLink.replace(/^\\\\\?\\/, "") : rawLink;
+            const resolvedLink = path.resolve(path.dirname(p), cleanedLink);
+            if (isSens(resolvedLink)) return true;
+          } catch {}
+        }
+        return false;
+      };
+      const safeMemPath = memoryPath && !isSensResolved(memoryPath) ? memoryPath : "";
+      const safeSidecarPath = sidecarPath && !isSensResolved(sidecarPath) ? sidecarPath : "";
+      const candidateHandoff = memoryPath ? path.join(path.dirname(memoryPath), "MEMORY.handoff.md") : "";
+      const safeHandoffPath = candidateHandoff && !isSensResolved(candidateHandoff) ? candidateHandoff : null;
+      if (safeMemPath || safeSidecarPath || safeHandoffPath) {
+        const mem = localMemorySafe({
+          action: "search",
+          query: projectName,
+          memoryPath: safeMemPath,
+          sidecarPath: safeSidecarPath,
+          handoffPath: safeHandoffPath
+        });
+        memoryHits = (mem.matches || []).slice(0, 15);
+      }
+    } catch {}
+  }
 
   const out = {
     projectDir,

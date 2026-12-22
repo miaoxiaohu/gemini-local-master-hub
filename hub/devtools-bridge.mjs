@@ -558,22 +558,58 @@ function checkPageOwnershipError(who, rawPageId, toolName) {
 }
 
 async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, { clientId = "" } = {}) {
-  const cleanArgs = stripUndefined(rawArgs);
+  const baseArgs = stripUndefined(rawArgs);
   const who = String(clientId || "").trim();
   const invokeOnce = async (forceIsolated = false) => {
+    const cleanArgs = { ...baseArgs };
     recentStderr = "";
     const c = await ensureConnected({ forceIsolated });
-    const rawExplicitPageId = cleanArgs.pageId !== undefined ? cleanArgs.pageId : cleanArgs.pageIdx;
-    const explicitPageId = (rawExplicitPageId !== undefined && rawExplicitPageId !== null && String(rawExplicitPageId).trim() !== "" && Number.isFinite(Number(rawExplicitPageId)))
-      ? Number(rawExplicitPageId)
-      : undefined;
-    if (who && (toolName === "select_page" || toolName === "close_page" || PAGE_SCOPED_TOOLS.has(toolName)) && explicitPageId !== undefined) {
+    const acceptsLegacyPageIdx = toolName === "select_page" || toolName === "close_page";
+    const effectivePageIdRouting = Boolean(configuredPageIdRouting && !connectedUsesLegacyPageIdx);
+    if (!effectivePageIdRouting && PAGE_SCOPED_TOOLS.has(toolName) && cleanArgs.pageId !== undefined) {
+      delete cleanArgs.pageId;
+    }
+    const rawExplicitPageId = cleanArgs.pageId !== undefined
+      ? cleanArgs.pageId
+      : (acceptsLegacyPageIdx ? cleanArgs.pageIdx : undefined);
+    let explicitPageId;
+    if (rawExplicitPageId !== undefined) {
+      const s = rawExplicitPageId === null ? "" : String(rawExplicitPageId).trim();
+      const parsed = s !== "" ? Number(s) : NaN;
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        return {
+          content: [{ type: "text", text: `[browser_devtools] Invalid pageId "${String(rawExplicitPageId)}" for ${toolName}. Expected a non-negative integer.` }],
+          isError: true
+        };
+      }
+      explicitPageId = parsed;
+    }
+    let resolvedClosePageId = explicitPageId;
+    if (toolName === "close_page") {
+      if (resolvedClosePageId === undefined) {
+        if (who && clientPageBindings.has(who)) {
+          resolvedClosePageId = clientPageBindings.get(who);
+          const ownerErr = checkPageOwnershipError(who, resolvedClosePageId, toolName);
+          if (ownerErr) return ownerErr;
+          if (connectedUsesLegacyPageIdx) cleanArgs.pageIdx = resolvedClosePageId;
+          else cleanArgs.pageId = resolvedClosePageId;
+        } else {
+          return {
+            content: [{ type: "text", text: `[browser_devtools] close_page requires an explicit integer pageId (or an active tab bound to client "${who || "unknown"}"). Call list_pages first to confirm your tab ID.` }],
+            isError: true
+          };
+        }
+      }
+    }
+    if (who && (toolName === "select_page" || toolName === "close_page" || (effectivePageIdRouting && PAGE_SCOPED_TOOLS.has(toolName))) && explicitPageId !== undefined) {
       const ownerErr = checkPageOwnershipError(who, explicitPageId, toolName);
       if (ownerErr) return ownerErr;
     }
+    const skipActiveTabSwitch = effectivePageIdRouting && explicitPageId !== undefined;
     if (
       who &&
       PAGE_SCOPED_TOOLS.has(toolName) &&
+      !skipActiveTabSwitch &&
       lastActiveDevtoolsClient &&
       lastActiveDevtoolsClient !== who
     ) {
@@ -633,7 +669,7 @@ async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, 
         isError: Boolean(res.isError)
       };
     if (who && !wrapped.isError) {
-      if (PAGE_SCOPED_TOOLS.has(toolName) || toolName === "select_page" || toolName === "new_page") {
+      if ((PAGE_SCOPED_TOOLS.has(toolName) && !skipActiveTabSwitch) || toolName === "select_page" || toolName === "new_page") {
         lastActiveDevtoolsClient = who;
       }
       if (toolName === "select_page" && explicitPageId !== undefined) {
@@ -648,26 +684,39 @@ async function callDevtoolsToolInner(toolName, rawArgs = {}, timeoutMs = 60000, 
           clientPageBindings.set(who, pid);
           pageOwners.set(pid, who);
         }
-      } else if (toolName === "close_page" && explicitPageId !== undefined) {
-        const pid = Number(explicitPageId);
+      } else if (toolName === "close_page" && resolvedClosePageId !== undefined) {
+        const pid = Number(resolvedClosePageId);
         if (Number.isFinite(pid)) {
           pageOwners.delete(pid);
           for (const [k, v] of clientPageBindings.entries()) {
             if (v === pid) clientPageBindings.delete(k);
           }
+          const nextSelectedPid = extractPageIdFromResult(wrapped);
+          if (nextSelectedPid !== null && pageOwners.has(nextSelectedPid)) {
+            lastActiveDevtoolsClient = pageOwners.get(nextSelectedPid);
+          } else if (lastActiveDevtoolsClient === who && !clientPageBindings.has(who)) {
+            let fallbackOwner = null;
+            for (const owner of pageOwners.values()) {
+              if (owner && owner !== who) { fallbackOwner = owner; break; }
+            }
+            lastActiveDevtoolsClient = fallbackOwner;
+          }
         }
-      } else if (PAGE_SCOPED_TOOLS.has(toolName) && !clientPageBindings.has(who)) {
-        let pid = explicitPageId !== undefined ? explicitPageId : null;
-        if (pid === null) {
+      } else if (PAGE_SCOPED_TOOLS.has(toolName)) {
+        if (effectivePageIdRouting && explicitPageId !== undefined && Number.isFinite(explicitPageId)) {
+          if (!pageOwners.has(explicitPageId)) pageOwners.set(explicitPageId, who);
+          if (!clientPageBindings.has(who)) clientPageBindings.set(who, explicitPageId);
+        } else if (!clientPageBindings.has(who)) {
+          let pid = null;
           // Query list_pages directly rather than parsing untrusted webpage DOM/console output
           try {
             const listRes = await c.callTool({ name: "list_pages", arguments: {} }, undefined, { timeout: 5000 });
             pid = extractPageIdFromResult(listRes);
           } catch {}
-        }
-        if (pid !== null && Number.isFinite(pid) && !pageOwners.has(pid)) {
-          clientPageBindings.set(who, pid);
-          pageOwners.set(pid, who);
+          if (pid !== null && Number.isFinite(pid) && !pageOwners.has(pid)) {
+            clientPageBindings.set(who, pid);
+            pageOwners.set(pid, who);
+          }
         }
       }
     }

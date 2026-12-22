@@ -244,6 +244,8 @@ const BOOLEAN_POLICY_KEYS = [
   "secretShield",
   "sensitivePathGuard",
   "allowAllPaths",
+  "strictBuiltInPaths",
+  "allowBuiltInMcpScan",
   "requireBearerHeader",
   "disableUpdateCheck",
   "sharedMemorySync",

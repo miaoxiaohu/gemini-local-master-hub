@@ -219,36 +219,73 @@ export function registerDesktopTools(server, ctx) {
     async (args) => {
       audit("desktop_get_window_state", { pid: args.pid, window_id: args.window_id, include_screenshot: args.include_screenshot, query: args.query });
       if (
-        args.include_screenshot &&
         typeof getCuaStatus === "function" &&
         !getCuaStatus().binaryExists &&
         typeof canUseWin32DesktopFallback === "function" &&
         canUseWin32DesktopFallback()
       ) {
         try {
-          const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${clientTag}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
-          const psArgs = ["-Action", "capture", "-TargetPid", String(args.pid), "-WindowId", String(args.window_id), "-OutPath", outFile];
-          if (args.max_image_dimension > 0) psArgs.push("-MaxDimension", String(args.max_image_dimension));
-          const info = await runWin32DesktopFallback(psArgs, 20000);
-          pruneClientDesktopCaptures(TMP_CAPTURES_DIR, clientTag, 20);
-          recordWindowScale(args.pid, args.window_id, info?.scaleX, info?.scaleY);
-          const content = [
-            {
+          if (args.include_screenshot) {
+            const outFile = path.join(TMP_CAPTURES_DIR, `desktop_${clientTag}_${Date.now()}_${crypto.randomBytes(3).toString("hex")}.png`);
+            const psArgs = ["-Action", "capture", "-TargetPid", String(args.pid), "-WindowId", String(args.window_id), "-OutPath", outFile];
+            if (args.max_image_dimension > 0) psArgs.push("-MaxDimension", String(args.max_image_dimension));
+            const info = await runWin32DesktopFallback(psArgs, 20000);
+            pruneClientDesktopCaptures(TMP_CAPTURES_DIR, clientTag, 20);
+            recordWindowScale(args.pid, args.window_id, info?.scaleX, info?.scaleY);
+            const content = [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ...info,
+                  imagePath: outFile,
+                  backend: "win32-fallback",
+                  note: "Captured window screenshot via Win32 fallback (cua-driver is not installed so UIA accessibility tree is unavailable)."
+                }, null, 2)
+              }
+            ];
+            try {
+              if (fs.existsSync(outFile)) {
+                content.push({ type: "image", data: fs.readFileSync(outFile).toString("base64"), mimeType: "image/png" });
+              }
+            } catch {}
+            return { content };
+          }
+          const targetPid = Number(args.pid) || 0;
+          const targetWid = Number(args.window_id) || 0;
+          const listed = await runWin32DesktopFallback(["-Action", "list-windows", "-TargetPid", String(targetPid), "-OnScreenOnly", "0"], 15000);
+          const windows = Array.isArray(listed?.windows) ? listed.windows : [];
+          let matched = targetWid > 0
+            ? (windows.find((w) => Number(w.window_id) === targetWid) || null)
+            : (targetPid > 0 ? (windows[0] || null) : null);
+          if (!matched && targetWid > 0 && targetPid > 0) {
+            const allListed = await runWin32DesktopFallback(["-Action", "list-windows", "-TargetPid", "0", "-OnScreenOnly", "0"], 15000);
+            const allWindows = Array.isArray(allListed?.windows) ? allListed.windows : [];
+            matched = allWindows.find((w) => Number(w.window_id) === targetWid) || null;
+          }
+          if (!matched) {
+            return {
+              content: [{ type: "text", text: `[desktop_get_window_state win32 fallback] Target window not found for pid=${args.pid}, window_id=${args.window_id}. Call desktop_list_windows to refresh handles.` }],
+              isError: true
+            };
+          }
+          return {
+            content: [{
               type: "text",
               text: JSON.stringify({
-                ...info,
-                imagePath: outFile,
+                ok: true,
                 backend: "win32-fallback",
-                note: "Captured window screenshot via Win32 fallback (cua-driver is not installed so UIA accessibility tree is unavailable)."
+                pid: matched.pid ?? args.pid,
+                window_id: matched.window_id ?? args.window_id,
+                app_name: matched.app_name || "",
+                title: matched.title || "",
+                bounds: matched.bounds || null,
+                visible: Boolean(matched.visible),
+                minimized: Boolean(matched.minimized),
+                accessibilityTreeAvailable: false,
+                note: "Returned window geometry and state via Win32 fallback (cua-driver is not installed so UIA accessibility tree is unavailable; pass include_screenshot=true for a window screenshot)."
               }, null, 2)
-            }
-          ];
-          try {
-            if (fs.existsSync(outFile)) {
-              content.push({ type: "image", data: fs.readFileSync(outFile).toString("base64"), mimeType: "image/png" });
-            }
-          } catch {}
-          return { content };
+            }]
+          };
         } catch (err) {
           return { content: [{ type: "text", text: `[desktop_get_window_state win32 fallback error] ${err?.message || err}` }], isError: true };
         }
@@ -646,7 +683,7 @@ export function registerDesktopTools(server, ctx) {
       query: z.string().optional().default("").describe("Substring to find (case-insensitive, supports 'a|b' for multiple keywords; omit to dump all detected text lines)"),
       pid: z.number().int().optional().describe("Target window PID (pair with window_id; omit both to OCR full desktop)"),
       window_id: z.number().int().optional().describe("Target window HWND"),
-      click: z.boolean().optional().default(false).describe("If true and a match is found, immediately click match[matchIndex]"),
+      click: z.boolean().optional().default(false).describe("If true (live capture only; ignored when imagePath is set) and a match is found, immediately click match[matchIndex]"),
       matchIndex: z.number().int().min(0).optional().default(0).describe("Which match index to click when multiple matches exist (default 0)"),
       delivery_mode: z.enum(["background", "foreground"]).optional().describe("Click delivery mode when click=true (auto-falls back to foreground if background_unavailable)"),
       imagePath: z.string().optional().describe("Optional local image file path to OCR directly (supports offline tesseract/Apple Vision OCR on Linux/macOS)")
@@ -708,7 +745,10 @@ export function registerDesktopTools(server, ctx) {
         );
         const parsed = JSON.parse(stdout.trim());
         let clicked = null;
-        if (click && Array.isArray(parsed.matches) && parsed.matches[matchIndex]) {
+        let clickSkippedReason = null;
+        if (click && imagePath) {
+          clickSkippedReason = "Auto-click is disabled when imagePath is provided (static images may be scaled or stale; omit imagePath to OCR and click the live screen).";
+        } else if (click && !imagePath && Array.isArray(parsed.matches) && parsed.matches[matchIndex]) {
           const m = parsed.matches[matchIndex];
           const clickX = (!pid && !window_id) ? (m.cx + captureOrigin.originX) : m.cx;
           const clickY = (!pid && !window_id) ? (m.cy + captureOrigin.originY) : m.cy;
@@ -720,7 +760,7 @@ export function registerDesktopTools(server, ctx) {
           };
         }
         return {
-          content: [{ type: "text", text: JSON.stringify({ ...parsed, clicked }, null, 2) }]
+          content: [{ type: "text", text: JSON.stringify({ ...parsed, clicked, ...(clickSkippedReason ? { clickSkippedReason } : {}) }, null, 2) }]
         };
       } catch (err) {
         return {
@@ -749,6 +789,13 @@ export function registerDesktopTools(server, ctx) {
       delivery_mode: z.enum(["background", "foreground"]).optional()
     },
     async ({ templatePath, pid, window_id, threshold, scales, click, delivery_mode }) => {
+      if (!IS_WIN) {
+        audit("desktop_find_image", { templatePath, pid, window_id, threshold, scales, click, unsupportedPlatform: process.platform });
+        return {
+          content: [{ type: "text", text: `[desktop_find_image] Local .NET C# template matching uses Windows System.Drawing / PowerShell and requires Windows 10/11. Not supported on ${process.platform}.` }],
+          isError: true
+        };
+      }
       const resolvedTemplate = resolveScreenshotOrPathSafe(templatePath);
       audit("desktop_find_image", { templatePath: resolvedTemplate, pid, window_id, threshold, scales, click });
       if (!fs.existsSync(resolvedTemplate)) {
@@ -877,7 +924,10 @@ export function registerDesktopTools(server, ctx) {
           }
         }
         let clicked = null;
-        if (click && !imagePath && pixelCoords) {
+        let clickSkippedReason = null;
+        if (click && imagePath) {
+          clickSkippedReason = "Auto-click is disabled when imagePath is provided (static images may be scaled or stale; omit imagePath to inspect and click the live screen).";
+        } else if (click && !imagePath && pixelCoords) {
           const clickX = (!pid && !window_id) ? (pixelCoords.x + captureOrigin.originX) : pixelCoords.x;
           const clickY = (!pid && !window_id) ? (pixelCoords.y + captureOrigin.originY) : pixelCoords.y;
           const clickRes = await clickWithFallback({ pid, window_id, x: clickX, y: clickY, delivery_mode });
@@ -888,7 +938,7 @@ export function registerDesktopTools(server, ctx) {
             result: clickRes.content?.map((c) => c.text).filter(Boolean).join(" ") || "ok"
           };
         }
-        const out = { ...res, pixelCoords, ...(allPixelCoords ? { allPixelCoords } : {}), clicked };
+        const out = { ...res, pixelCoords, ...(allPixelCoords ? { allPixelCoords } : {}), clicked, ...(clickSkippedReason ? { clickSkippedReason } : {}) };
         return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
       } catch (err) {
         return { content: [{ type: "text", text: `[vision_inspect error] ${err?.message || err}` }], isError: true };

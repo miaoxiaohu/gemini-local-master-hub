@@ -2165,7 +2165,10 @@ if (new URLSearchParams(location.search).get("debug") === "1") {
 document.getElementById("createClientBtn").onclick = async () => {
   const id = (document.getElementById("newClientIdInput")?.value || "").trim();
   const profile = document.getElementById("newClientProfileSel")?.value || "standard";
-  const rawRoots = (document.getElementById("newClientRootsInput")?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const newRootsText = (document.getElementById("newClientRootsInput")?.value || "").trim();
+  const rawRoots = newRootsText.toLowerCase() === "none"
+    ? []
+    : (newRootsText ? newRootsText.split(",").map((x) => x.trim()).filter(Boolean) : null);
   if (!id) { toast("请输入客户端 ID"); return; }
   const r = await apiPost("/api/clients/create", { clientId: id, securityProfile: profile, allowedRoots: rawRoots });
   if (!r?.ok) { toast(r?.error || "创建失败"); return; }
@@ -2385,7 +2388,8 @@ async function refreshClientPermissions() {
         ? (c.enabledToolGroups.includes("none") ? [] : c.enabledToolGroups.filter((g) => globalEnabledGroups.includes(g)))
         : globalEnabledGroups;
       const origCustomAttr = hasCustomGroups ? esc(c.enabledToolGroups.join(",")) : "";
-      const rootsVal = (c.allowedRoots || []).join(", ");
+      const isDenyAllRoots = Array.isArray(c.allowedRoots) && c.allowedRoots.length === 0;
+      const rootsVal = isDenyAllRoots ? "none" : (Array.isArray(c.allowedRoots) ? c.allowedRoots.join(", ") : "");
       const groupChips = allGroups.map((g) => {
         const globallyAllowed = globalEnabledGroups.includes(g);
         const checked = globallyAllowed && activeGroups.includes(g) ? "checked" : "";
@@ -2418,7 +2422,7 @@ async function refreshClientPermissions() {
         '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">' + groupChips + '</div>' +
         '<div style="display:flex;gap:6px;align-items:center;">' +
           '<span class="row-desc" style="white-space:nowrap;">专属目录白名单:</span>' +
-          '<input type="text" class="mono" style="flex:1;font-size:11.5px;" data-client-roots="' + cid + '" placeholder="留空继承全局 allowedRoots，多个绝对路径用逗号分隔" value="' + esc(rootsVal) + '">' +
+          '<input type="text" class="mono" style="flex:1;font-size:11.5px;" data-client-roots="' + cid + '" placeholder="留空继承全局 allowedRoots，填 none 禁止全部路径，多个绝对路径用逗号分隔" value="' + esc(rootsVal) + '">' +
         '</div>' +
       '</div>';
     }).join("");
@@ -2530,7 +2534,10 @@ document.addEventListener("click", (e) => {
     const enabledInGlobalEls = groupEls.filter((el) => el.getAttribute("data-global-enabled") !== "0");
     const disabledInGlobalSet = new Set(groupEls.filter((el) => el.getAttribute("data-global-enabled") === "0").map((el) => el.value));
     const checkedGroups = enabledInGlobalEls.filter((el) => el.checked).map((el) => el.value);
-    const rawRoots = (rootsEl?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const rootsText = (rootsEl?.value || "").trim();
+    const rawRoots = rootsText.toLowerCase() === "none"
+      ? []
+      : (rootsText ? rootsText.split(",").map((x) => x.trim()).filter(Boolean) : null);
     const patch = {
       securityProfile: profEl?.value || "power",
       readOnlyMode: Boolean(roEl?.checked),
@@ -3093,6 +3100,8 @@ export function startAdminConsole({
               ? String(cfg.authMode).trim().toLowerCase()
               : "legacy",
             allowAllPaths: Boolean(cfg.allowAllPaths),
+            strictBuiltInPaths: Boolean(cfg.strictBuiltInPaths),
+            allowBuiltInMcpScan: Boolean(cfg.allowBuiltInMcpScan),
             allowedRoots: Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [],
             enabledToolGroups: Array.isArray(cfg.enabledToolGroups) ? cfg.enabledToolGroups : [],
             nonDestructiveTools: Array.isArray(cfg.nonDestructiveTools)
@@ -3131,12 +3140,13 @@ export function startAdminConsole({
         const body = await readJsonBody(req);
         const allowedKeys = [
           "readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard",
-          "authMode", "allowAllPaths", "allowedRoots", "tunnelMode", "securityProfile",
+          "authMode", "allowAllPaths", "strictBuiltInPaths", "allowBuiltInMcpScan",
+          "allowedRoots", "tunnelMode", "securityProfile",
           "pauseWrites", "externalMcpServers", "enabledToolGroups", "nonDestructiveTools",
           "visionProxyUrl", "allowedOrigins", "autoOpenStudio", "studioWindowMode"
         ];
         const patch = {};
-        const boolKeys = new Set(["readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard", "allowAllPaths", "pauseWrites"]);
+        const boolKeys = new Set(["readOnlyMode", "disableShell", "secretShield", "sensitivePathGuard", "allowAllPaths", "strictBuiltInPaths", "allowBuiltInMcpScan", "pauseWrites"]);
         for (const k of allowedKeys) {
           if (Object.prototype.hasOwnProperty.call(body, k)) {
             if (k === "authMode") {

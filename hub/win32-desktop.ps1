@@ -1177,7 +1177,8 @@ if ($Action -eq "worker") {
       if ($null -ne $req.IncludeText) { $invokeParams.IncTxtArg = [int]$req.IncludeText }
       if ($null -ne $req.ImagePath) { $invokeParams.ImgPathArg = [string]$req.ImagePath }
       if ($null -ne $req.FilePath) { $invokeParams.FilePathArg = [string]$req.FilePath }
-      $res = Invoke-DesktopAction @invokeParams
+      $rawRes = @(Invoke-DesktopAction @invokeParams)
+      $res = if ($rawRes.Count -gt 0) { $rawRes[-1] } else { $null }
       ([ordered]@{ id = $reqId; ok = $true; result = $res } | ConvertTo-Json -Depth 6 -Compress)
     } catch {
       ([ordered]@{ id = $reqId; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Depth 4 -Compress)
@@ -1187,7 +1188,7 @@ if ($Action -eq "worker") {
   exit 0
 }
 
-$singleResult = Invoke-DesktopAction `
+$singleRaw = @(Invoke-DesktopAction `
   -Act $Action `
   -AppArg $App `
   -PidArg $TargetPid `
@@ -1212,5 +1213,6 @@ $singleResult = Invoke-DesktopAction `
   -ByArg $By `
   -IncTxtArg $IncludeText `
   -ImgPathArg $ImagePath `
-  -FilePathArg $FilePath
+  -FilePathArg $FilePath)
+$singleResult = if ($singleRaw.Count -gt 0) { $singleRaw[-1] } else { $null }
 $singleResult | ConvertTo-Json -Depth 5 -Compress

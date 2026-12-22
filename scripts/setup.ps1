@@ -1,4 +1,4 @@
-﻿param(
+param(
   [string]$PublicDomain = "",
   [string]$TunnelName = "gemini-hub",
   [ValidateSet("", "tailscale-funnel", "cloudflare-quick", "cloudflare-named", "ngrok", "none")]

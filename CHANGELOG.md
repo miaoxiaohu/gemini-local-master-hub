@@ -6,17 +6,53 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
 
 ## [2.12.0] - 2026-12-20
 
-### Mission Control Visual Analytics: Light/Dark Theme Toggle, Client Remarks & Bar Charts (`87/87` Tests · Merged Upstream v2.11.2)
-- **Upstream Merge (`441777523/gemini-local-master-hub` `v2.11.2`)**: Integrated the cross-agent deep audit & performance release (sensitive delete/symlink/browser-profile guards, balanced `allowedRoots` isolation, Nonce CSP + Origin/CSRF hardening, persistent NDJSON Win32 desktop worker ~9ms warm latency, DevTools/terminal/vision/OpenAPI fixes — `86/86` tests) while preserving all local Mission Control analytics changes.
+### Mission Control Visual Analytics: Light/Dark Theme Toggle, Client Remarks, Bar Charts & `nonDestructiveTools` (`101/101` Tests · Merged Upstream v2.11.5)
+- **Upstream Merge (`441777523/gemini-local-master-hub` `v2.11.2`–`v2.11.5`)**: Integrated the cross-agent deep audit & performance releases (sensitive delete/symlink/browser-profile guards, cyclic symlink/junction copy crash guard, balanced `allowedRoots` isolation, fail-closed `allowedRoots: []` & `createClientPath` validation, `saveClientPermission` profile transition fixes, `desktop_find_image` OS guard, Nonce CSP + Origin/CSRF hardening, persistent NDJSON Win32 desktop worker ~9ms warm latency, DevTools/terminal/vision/OpenAPI fixes — `98/98` upstream tests) while preserving all local Mission Control analytics and `nonDestructiveTools` customizations.
 - **Mission Control Console (`hub/admin-console.mjs`)**:
   - Added a one-click **light/dark theme toggle** (`#themeBtn`) persisted in `localStorage` (`hub_studio_theme`), with full light-theme CSS overrides for cards, tags, banners, modals, and action buttons plus bilingual (zh/en) labels.
   - Added **client remarks (notes)**: new `POST /api/clients/note` endpoint with strict `clientId` validation (`1–64` chars, allowed charset), single-line note sanitization (max 120 chars; empty deletes), config persistence via `clientNotes`, an audit/live event hook, a note modal (save / clear / cancel / Esc / Enter) and per-client remark badges + "备注 / 已备注" actions in the "Who Is In Control" cards.
   - Added **bar-chart analytics**: live "Execution Analytics" card with 4 switchable views (tool call volume, latency comparison, by user/client, execution trend) and audit-page charts (Top-10 tool volume stacked bars + Avg/P95 latency & time-bucket trend tabs), with legends, client note labels, and zh/en i18n.
+  - Added **`nonDestructiveTools` whitelist** support across `config.nonDestructiveTools` (`toolAnnotations`), `validatePolicyPatch`, `/api/policy`, and Admin Console UI.
 - **Metrics API (`hub/lib/openapi-bridge.mjs`)**:
   - Extended `computeToolMetrics()` with per-client aggregation (`clients`: calls, ok/error/blocked counts, avgMs; normalizes `client:` / `oauth:` principals and maps `legacy:secretPath` → `legacy`, empty → `local`) and time-bucketed `timeline` series (up to 12 buckets, date-aware labels for >24h spans, single-bucket for identical timestamps).
 - **Live Snapshot & Events (`hub/server.mjs`)**:
   - `getLiveSnapshot()` now includes `clientNotes` (and note-only clients), exposes the `legacy` pseudo-client whenever auth mode is not `oauth2`, and attaches `note` to each client; `onClientNoteUpdated` logs `client_note_updated` audit and emits the SSE live event.
-- **Tests (`tests/hub.test.mjs`)**: Added admin console coverage (theme button, note modal, chart containers, note API validation/set/clear round-trip) and extended metrics assertions for per-client stats and timeline buckets — `87/87` passing (86 from merged upstream `v2.11.2` + 1 new admin-console test, plus extended metrics assertions).
+- **Tests (`tests/hub.test.mjs`)**: Added admin console coverage (theme button, note modal, chart containers, note API validation/set/clear round-trip), `nonDestructiveTools` coverage, and extended metrics assertions for per-client stats and timeline buckets — `101/101` passing (`98` from merged upstream `v2.11.5` + `3` local regression tests).
+
+---
+
+## [2.11.5] - 2026-12-21
+
+### Permission Center Profile Transitions, Fail-Closed `createClientPath` Roots & `desktop_find_image` OS Guard (`98/98` Tests)
+- **Per-Client `securityProfile` Transitions (`hub/server.mjs`)**: Fixed `saveClientPermission` to track both `wasReadonly` and `wasStandard` (with legacy profile inference) so upgrading `standard → power` cleanly resets `disableShell` to `false` (unless explicitly set), switching `power → standard` or `readonly → standard` applies `disableShell: true` by default (instead of leaving stale `false` or clearing `disableShell`), and staying within the same profile preserves explicit `disableShell` overrides; aligned `createClientPath` to honor explicit `opts.disableShell` on `standard` while defaulting to `true`.
+- **Fail-Closed `createClientPath` `allowedRoots` Validation (`hub/server.mjs`)**: Aligned `createClientPath` with `saveClientPermission` so non-array values (other than `null`/`undefined`) and arrays containing empty, whitespace-only, or non-string entries are rejected with HTTP 400 (`{ ok: false }`) instead of silently falling back to global `allowAllPaths` / `allowedRoots`, while explicit `[]` continues to fail closed.
+- **Cross-Platform Defense-in-Depth for `desktop_find_image` (`hub/tools/desktop-tools.mjs`)**: Added an upfront `if (!IS_WIN)` guard inside `desktop_find_image` matching `desktop_ocr_find` so direct `registerDesktopTools` invocations on macOS/Linux return a clear platform-capability error before resolving paths, capturing screenshots, or invoking PowerShell.
+- **Regression Suite (`tests/permission-and-desktop-guards.test.mjs`)**: Added end-to-end Admin Console API tests covering all profile transitions, fail-closed `createClientPath` inputs, Admin Console `select[data-client-profile]` UI listener verification, and non-Windows `desktop_find_image` fast-fail (`98/98` tests passing).
+
+---
+
+## [2.11.4] - 2026-12-21
+
+### Hotfix: Prevent Node 22.24+/24.x Windows Native Crash (`0xC0000409`) on Cyclic Symlink/Junction Copy (`96/96` Tests on Ubuntu + Windows)
+- **Cyclic Symlink/Junction Copy Guard (`hub/local-tools.mjs`)**: Detected directory symlink/NTFS junction cycles pointing to self or an ancestor during `verifyDirectoryTreeSafe` and cleanly rejected `fs_manage(action="copy")` (and `EXDEV` cross-device `fs.cpSync` fallbacks) with a descriptive error before invoking Node.js's native C++ `fs.cpSync`, preventing an uncatchable `STATUS_STACK_BUFFER_OVERRUN` (`0xC0000409`) crash on Windows Node v22.24+ / v24.x while keeping same-device `move` and `delete` cycle-safe.
+- **Cross-Platform CI Parity (`tests/v2113-audit-regression.test.mjs`)**: Replaced Windows-only sample paths with `path.join(os.tmpdir(), ...)` and verified all **96/96** tests pass on both Linux (`ubuntu-latest`) and Windows (Node 22 & Node 24).
+
+---
+
+## [2.11.3] - 2026-12-21
+
+### Deep Adversarial Audit Closure: DevTools Tab Ownership, Relative-Symlink Move Guard, Win32 Exact Window Matching, Deep Sensitive Guards & Fail-Closed Client Roots (`96/96` Tests)
+- **Chrome DevTools Multi-Client Isolation (`hub/devtools-bridge.mjs`)**:
+  - Scoped legacy `pageIdx` handling strictly to `select_page` / `close_page` (eliminating pagination `pageIdx` collisions in `list_network_requests`, `list_console_messages`, and `get_css_styles`), validated non-negative integer `pageId` values, and enforced bound-tab resolution + cleanup on `close_page` without explicit `pageId`.
+  - Prevented phantom tab ownership locking under default `--no-page-id-routing` mode by stripping/ignoring `pageId` on page-scoped tools when routing is inactive, and bypassed active-tab pre-switch refusals when `pageIdRouting=true` receives an explicit valid unowned `pageId`.
+- **Filesystem Sandbox, Sensitive Path Guard & Per-Client Isolation (`hub/local-tools.mjs`, `hub/server.mjs`, `hub/tools/agent-task-tools.mjs`, `hub/tools/system-tools.mjs`, `hub/admin-console.mjs`, `hub/lib/openapi-bridge.mjs`)**:
+  - Hardened `fs_manage(move/copy/delete)` with root symlink/Junction traversal, cycle tracking (`visitedDirs`), and post-destination target resolution (`verifySymlinkPostDestination`) so moving a relative symlink to a shallower directory can never escape `allowedRoots` or `SensitivePathGuard`.
+  - Upgraded `local_memory`, `canClientAccessSharedMemory()`, `project_bootstrap`, and `read_conversation_transcript` to enforce full symlink & Windows 8.3 short-path canonicalization (`resolvePathWithSecurity`) even under `allowAllPaths: true`, and gated `project_bootstrap` / `_sharedMemorySync` by `local_memory` tool-group & `allowedRoots` permissions.
+  - Enforced fail-closed semantics for explicit `clientPaths.<id>.allowedRoots: []` (denying all paths instead of falling back to global roots) while keeping Admin Console blank input mapped to `null` (inherit global) and supporting `none` for explicit deny-all; added `strictBuiltInPaths` and `allowBuiltInMcpScan` to `/api/state`, `/api/policy`, `validatePolicyPatch`, and `hub/config.example.json`; sandboxed `manage_process(safe_cleanup)` script paths via `resolvePathSafe`.
+- **Win32 Desktop, Vision, Worker Stability, `ask-gemini-mcp` v0.2.4 & Packaging (`hub/tools/desktop-tools.mjs`, `hub/win32-desktop.ps1`, `hub/ask-gemini-mcp.mjs`, `Dockerfile`)**:
+  - Added Win32 `list-windows` no-screenshot fallback for `desktop_get_window_state(include_screenshot=false)` with strict `window_id` exact matching (no `windows[0]` fallback when target window is closed) and cross-PID child-window lookup matching `ResolveHwnd`.
+  - Blocked live-screen clicking when static `imagePath` is passed to `desktop_ocr_find` and `vision_inspect`, returning an explicit `clickSkippedReason`; fixed single-element PowerShell array unwrapping in `win32-desktop.ps1` and malformed/null-id worker frame fast-fail in `server.mjs`.
+  - Hardened `ask-gemini-mcp` (`v0.2.4`) `isDirAllowedByHubConfig` to fail closed on `allowedRoots: []`, included all 3 `.ps1` helpers in `Dockerfile`, normalized repository EOLs per `.gitattributes`, and added comprehensive regression tests (`tests/v2113-audit-regression.test.mjs`, `96/96` passing).
 
 ---
 

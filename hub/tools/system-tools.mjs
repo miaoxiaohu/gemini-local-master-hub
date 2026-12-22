@@ -289,11 +289,12 @@ export function registerSystemTools(server, ctx) {
           if (!cleanupScript) {
             return { content: [{ type: "text", text: "safeCleanupScript is not configured in config.json." }], isError: true };
           }
-          if (!fs.existsSync(cleanupScript)) {
-            return { content: [{ type: "text", text: `Safe cleanup script not found: ${cleanupScript}` }], isError: true };
+          const resolvedCleanup = resolvePathSafe(cleanupScript);
+          if (!fs.existsSync(resolvedCleanup)) {
+            return { content: [{ type: "text", text: `Safe cleanup script not found: ${resolvedCleanup}` }], isError: true };
           }
           const runnerExe = IS_WIN ? "powershell.exe" : (fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh");
-          const runnerArgs = IS_WIN ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cleanupScript] : [cleanupScript];
+          const runnerArgs = IS_WIN ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", resolvedCleanup] : [resolvedCleanup];
           const { stdout, stderr } = await execFileAsync(runnerExe, runnerArgs, { timeout: 20000 });
           return { content: [{ type: "text", text: (stdout || stderr || "safe_cleanup completed").trim() }] };
         }

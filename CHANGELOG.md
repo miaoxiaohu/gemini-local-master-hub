@@ -17,6 +17,8 @@ All notable changes to **Gemini Local Master Hub** are documented in this file.
   - Extended `computeToolMetrics()` with per-client aggregation (`clients`: calls, ok/error/blocked counts, avgMs; normalizes `client:` / `oauth:` principals and maps `legacy:secretPath` → `legacy`, empty → `local`) and time-bucketed `timeline` series (up to 12 buckets, date-aware labels for >24h spans, single-bucket for identical timestamps).
 - **Live Snapshot & Events (`hub/server.mjs`)**:
   - `getLiveSnapshot()` now includes `clientNotes` (and note-only clients), exposes the `legacy` pseudo-client whenever auth mode is not `oauth2`, and attaches `note` to each client; `onClientNoteUpdated` logs `client_note_updated` audit and emits the SSE live event.
+- **Windows Tray & Taskbar Launcher (`tray-launcher/`)**:
+  - Added a zero-dependency, source-only Windows tray/taskbar launcher compiled via built-in `.NET Framework 4.x csc.exe` (`tray-launcher/build.ps1`, keeping Git free of `.exe`/`.ico`/`.lnk` binaries via `tray-launcher/.gitignore`), with 3-state icons (`IconGen.cs`), precise parent-first Hub process management (`run-all.mjs` / `server.mjs` only), tunnel-mode switching, `GEMINI_HUB_DATA_DIR` & global npm discovery, folder picker, headless `--self-test`, and bilingual docs (`tray-launcher/README.md` & `README_EN.md`).
 - **Tests (`tests/hub.test.mjs`)**: Added admin console coverage (theme button, note modal, chart containers, note API validation/set/clear round-trip), `nonDestructiveTools` coverage, and extended metrics assertions for per-client stats and timeline buckets — `101/101` passing (`98` from merged upstream `v2.11.5` + `3` local regression tests).
 
 ---

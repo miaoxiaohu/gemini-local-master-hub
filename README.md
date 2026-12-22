@@ -86,6 +86,14 @@
   - **审计与性能**：单工具 P95/Avg/Max 耗时与错误率看板 + 按控制方（Client）追踪的脱敏审计日志 + 一键浅色/深色主题切换、客户端自定义备注（按通道标记「主号 Gemini / 手机端 / 公司电脑」等）与多维度柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势）。
 - **克制的新版本更新提示**：每 2 小时自动双源检查（GitHub Releases + npm registry 兜底），有新版时在面板顶部显示一次轻量提示条，侧边栏随时可点 **「检查更新」** 决定「立即更新 / 暂不更新 / 跳过此版本」。
 
+### 🪟 Windows 托盘与任务栏启动器（[tray-launcher/](./tray-launcher/README.md)）
+
+- **零依赖纯源码构建**：无需 Electron / Visual Studio / .NET SDK，直接使用 Windows 10/11 内置 `.NET Framework 4.x csc.exe` 一键编译（仓库仅提交纯源码，不含 `.exe` / `.ico` 二进制产物）：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\tray-launcher\build.ps1
+  ```
+- **开箱即用的桌面管理**：支持三态状态图标（运行中 / 已停止 / 切换中）、双击或点击固定任务栏图标直达 Mission Control、右键一键启停/重启（仅精准管理当前 Hub 进程，不误杀 `--stdio` / `ask-gemini-mcp` / 测试进程）、隧道模式切换、日志查看、开机自启，并完整兼容 `GEMINI_HUB_DATA_DIR` 与全局 npm 安装目录。详细说明见 [tray-launcher/README.md](./tray-launcher/README.md)（[English](./tray-launcher/README_EN.md)）。
+
 ### 官方收录与第三方安全/质量评级
 
 | 权威平台 / 榜单 | 收录与评级状态 | 实测亮点 |
@@ -139,7 +147,7 @@
 
 | 版本 | 新增 / 修复核心项 | 解决什么痛点 & 有什么作用 |
 | :--- | :--- | :--- |
-| **v2.12.0**（最新） | **Mission Control 可视化分析升级 + 浅色/深色主题 + 客户端备注 + 多维柱状图 + `nonDestructiveTools` 白名单（`101/101` 自动化测试全绿，已合并上游 v2.11.5 的 98 项与本地新增回归）**：<br>1. **一键浅色/深色主题**：控制台右上角随时切换并记住偏好（`localStorage`），卡片/标签/提示条/弹窗/按钮全套浅色样式与中英双语；<br>2. **客户端备注**：新增 `POST /api/clients/note`（严格校验 `clientId`、单行 120 字、留空即清除），持久化到 `clientNotes` 并广播实时事件；「谁在控制」卡片与工具栏可一键备注/改备注/清除，直观区分主号、手机端、公司电脑等通道；<br>3. **执行可视化柱状图**：实时执行雷达新增 4 种柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势），审计页新增 Top 10 工具堆叠柱状图与 Avg/P95 耗时 & 时段趋势切换；`computeToolMetrics()` 补充按客户端聚合与时间分桶趋势数据；实时快照补齐 `clientNotes` 与 `legacy` 虚拟客户端；<br>4. **非破坏性工具白名单**：支持通过 `config.nonDestructiveTools` 与控制台界面配置 `toolAnnotations` 非破坏性工具白名单。 | 多端共用一台电脑时一眼分辨「这条通道是谁在用」，谁在调什么、耗时多少、趋势如何都用柱状图直观看懂，白天看也不刺眼，并同步上游 v2.11.5 全部安全与稳定性加固。 |
+| **v2.12.0**（最新） | **Mission Control 可视化分析升级 + 浅色/深色主题 + 客户端备注 + 多维柱状图 + `nonDestructiveTools` 白名单 + Windows 托盘启动器（`101/101` 自动化测试全绿，已合并上游 v2.11.5 的 98 项与本地新增回归）**：<br>1. **一键浅色/深色主题**：控制台右上角随时切换并记住偏好（`localStorage`），卡片/标签/提示条/弹窗/按钮全套浅色样式与中英双语；<br>2. **客户端备注**：新增 `POST /api/clients/note`（严格校验 `clientId`、单行 120 字、留空即清除），持久化到 `clientNotes` 并广播实时事件；「谁在控制」卡片与工具栏可一键备注/改备注/清除，直观区分主号、手机端、公司电脑等通道；<br>3. **执行可视化柱状图**：实时执行雷达新增 4 种柱状图（工具调用量 / 耗时对比 / 按用户 / 执行趋势），审计页新增 Top 10 工具堆叠柱状图与 Avg/P95 耗时 & 时段趋势切换；`computeToolMetrics()` 补充按客户端聚合与时间分桶趋势数据；实时快照补齐 `clientNotes` 与 `legacy` 虚拟客户端；<br>4. **非破坏性工具白名单**：支持通过 `config.nonDestructiveTools` 与控制台界面配置 `toolAnnotations` 非破坏性工具白名单；<br>5. **Windows 托盘启动器（`tray-launcher/`）**：新增零依赖纯源码 Windows 托盘/任务栏启动器（内置 `.NET 4.x csc.exe` 一键构建、三态图标、一键启停重启、隧道切换、`GEMINI_HUB_DATA_DIR` 与 `--self-test` 支持）。 | 多端共用一台电脑时一眼分辨「这条通道是谁在用」，谁在调什么、耗时多少、趋势如何都用柱状图直观看懂，白天看也不刺眼；Windows 桌面托盘一键掌控启停与控制面板，并同步上游 v2.11.5 全部安全与稳定性加固。 |
 | **v2.11.5** | **权限中心档位切换一致性 + `createClientPath` Fail-Closed 校验 + `desktop_find_image` 跨平台守卫（`98/98` 全绿）**：<br>1. **权限档位全向切换闭环**：修复 `saveClientPermission` 在 `standard → power` 残留 `disableShell: true`、`power → standard` 未默认禁用 Shell 以及 `readonly → standard` 误清 `disableShell` 的逻辑缺口，同时保留同档位显式覆写；<br>2. **新建子客户端白名单防 Fail-Open**：`createClientPath` 与 `saveClientPermission` 校验对齐，拒绝纯空白/非字符串/非数组 `allowedRoots`，杜绝静默退回继承全局路径权限；<br>3. **跨平台纵深守卫**：为 `desktop_find_image` 补齐入口 `if (!IS_WIN)` 守卫，非 Windows 跳过截图与 PowerShell 直接返回友好提示，并新增端到端与单元回归测试。 | 消除多端权限中心档位升降级后 Shell 权限错位、新建子通道传入空白白名单意外放宽为全局权限，以及非 Windows 直接调用模板找图报错的问题。 |
 | **v2.11.4** | **Windows Node 22.24+/24.x 循环软链/Junction 崩溃防护（Ubuntu + Windows `96/96` 全绿）**：<br>在 `fs_manage(copy)` 及跨盘 `EXDEV` `fs.cpSync` 回退前主动检测指向自身或祖先目录的循环软链/Junction 并优雅报错，彻底阻断 Windows Node v22.24+/v24.x C++ `fs.cpSync` 进程级 `0xC0000409` 崩溃，同时保持同盘 `move`/`delete` 安全无死循环。 | 消除新版本 Node.js 在 Windows 下复制含循环 Junction 目录直接炸毁主进程的原生 DoS 崩溃风险。 |
 | **v2.11.3** | **全盘对抗复查 16 项边界彻底闭环（`96/96` 自动化测试全绿）**：<br>1. **DevTools 标签页隔离零死角**：分页 `pageIdx` 仅限 `select_page`/`close_page` 不再与网络/控制台分页碰撞；修补 `close_page` 缺参校验与清理、默认 `--no-page-id-routing` 下无主标签页“幽灵抢占”以及 `pageIdRouting=true` 显式无主 `pageId` 误拦；<br>2. **相对软链搬移防逃逸 + 深度敏感路径守卫 + 空数组 Fail-Closed**：`fs_manage(move)` 搬移目录/单文件时按目标目录深度重算相对软链落点防逃逸出沙箱；`local_memory`/`project_bootstrap`/`_sharedMemorySync`/`read_conversation_transcript` 在无 `allowedRoots` 限制模式下同步走 `realpathSync.native` 阻断软链与 8.3 短路径；显式 `clientPaths.<id>.allowedRoots: []` 严格 fail-closed（管理台留空继承、填 `none` 全禁）；补齐 `strictBuiltInPaths`/`allowBuiltInMcpScan` 热更新与 `safe_cleanup` 沙箱校验；<br>3. **Win32 免截图精准匹配与打包同步**：`desktop_get_window_state(include_screenshot=false)` 接入 Win32 精确 `window_id` 匹配（禁用 `windows[0]` 误回退，对齐跨 PID 子窗口）；`desktop_ocr_find` 与 `vision_inspect` 传入静态 `imagePath` 时安全跳过实屏点击并返回 `clickSkippedReason`；修复 `win32-desktop.ps1` 单元素解包与异常帧快失败；内置 `ask-gemini-mcp` 升级至 `v0.2.4`（空 `allowedRoots` fail-closed）且 `Dockerfile` 补全 `.ps1`。 | 彻底消除多端标签页抢占/误拦、相对软链搬移逃逸、关闭窗口误匹配、软链穿透记忆守卫及子客户端空目录白名单 fail-open 等全部深层边界。 |
